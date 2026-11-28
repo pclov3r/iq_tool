@@ -109,6 +109,9 @@ register_module(WITH_SDRPLAY     "Enable SDRplay device support"        "SDRplay
 register_module(WITH_HACKRF      "Enable HackRF device support"         "HackRF Support:     "    HackRF       input/hackrf.c      TRUE       FALSE)       # NONE
 register_module(WITH_BLADERF     "Enable BladeRF device support"        "BladeRF Support:    "    BladeRF      input/bladerf.c     TRUE       FALSE)       # NONE
 register_module(WITH_NRSC5       "Enable NRSC5 output support"          "NRSC5 Support:      "    NRSC5        output/nrsc5.c      FALSE      TRUE         "${CMAKE_DL_LIBS}")
+if(WITH_NRSC5)
+    list(APPEND MODULE_FFAST_MATH_SOURCES src/output/wfmhd.c)
+endif()
 
 if(ANY_MODULE_REQUIRES_LIBUSB)
     find_package(LibUSB REQUIRED)
