@@ -213,6 +213,107 @@ static void _invert_to_highpass_or_notch(liquid_float_complex *taps,
   taps[(taps_length - 1) / 2] += 1.0f + 0.0f * I;
 }
 
+static bool _is_filter_chain_complex(const AppConfig *config) {
+  for (int i = 0; i < config->dsp.filter.count; i++) {
+    const FilterRequest *request = &config->dsp.filter.requests[i];
+    if ((request->type == FILTER_TYPE_PASSBAND ||
+         request->type == FILTER_TYPE_STOPBAND) &&
+        fabsf(request->freq1_hz) > 1e-9f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static FilterTypeRequest _resolve_filter_type(const AppConfig *config,
+                                              bool is_complex) {
+  if (config->dsp.filter.type_req != FILTER_TYPE_AUTO) {
+    return config->dsp.filter.type_req;
+  }
+  return is_complex ? FILTER_TYPE_FFT : FILTER_TYPE_FIR;
+}
+
+static unsigned int _compute_stage_taps(const AppConfig *config,
+                                        const FilterRequest *request,
+                                        double sample_rate) {
+  if (config->dsp.filter.args.taps > 0) {
+    unsigned int taps = (unsigned int)config->dsp.filter.args.taps;
+    if (taps % 2 == 0)
+      taps++;
+    return taps;
+  }
+
+  unsigned int max_stage_taps =
+      (FILTER_MAXIMUM_AUTO_TAPS - 1) / (unsigned int)config->dsp.filter.count;
+  if (max_stage_taps % 2 == 0)
+    max_stage_taps--;
+  if (max_stage_taps < FILTER_MINIMUM_TAPS)
+    max_stage_taps = FILTER_MINIMUM_TAPS;
+
+  if (sample_rate <= 0.0) {
+    return max_stage_taps;
+  }
+
+  float tw_hz = config->dsp.filter.args.transition_width;
+  if (tw_hz <= 0.0f) {
+    float ref_freq = (request->type == FILTER_TYPE_LOWPASS ||
+                      request->type == FILTER_TYPE_HIGHPASS)
+                         ? request->freq1_hz
+                         : request->freq2_hz;
+    tw_hz = fabsf(ref_freq) * DEFAULT_FILTER_TRANSITION_FACTOR;
+  }
+  if (tw_hz < 1.0f)
+    tw_hz = 1.0f;
+
+  float atten = config->dsp.filter.args.attenuation;
+  unsigned int taps =
+      estimate_req_filter_len(tw_hz / (float)sample_rate, atten);
+  if (taps % 2 == 0)
+    taps++;
+  if (taps < FILTER_MINIMUM_TAPS)
+    taps = FILTER_MINIMUM_TAPS;
+  if (taps > max_stage_taps)
+    taps = max_stage_taps;
+
+  return taps;
+}
+
+static size_t _estimate_combined_taps(const AppConfig *config,
+                                      double sample_rate) {
+  if (config->dsp.filter.count <= 0) {
+    return 0;
+  }
+
+  if (config->dsp.filter.args.taps <= 0 && sample_rate <= 0.0) {
+    return FILTER_SAFETY_DEFAULT_TAPS;
+  }
+
+  size_t total_taps = 1;
+  for (int i = 0; i < config->dsp.filter.count; i++) {
+    unsigned int stage_taps = _compute_stage_taps(
+        config, &config->dsp.filter.requests[i], sample_rate);
+    total_taps += (size_t)stage_taps - 1;
+  }
+  return total_taps;
+}
+
+static size_t _compute_fft_block_size(const AppConfig *config,
+                                      size_t master_taps_length) {
+  if (config->dsp.filter.args.fft_size > 0) {
+    return (size_t)config->dsp.filter.args.fft_size / 2;
+  }
+
+  size_t block_size = 1;
+  size_t min_block = (master_taps_length > 1) ? (master_taps_length - 1) : 1;
+  while (block_size < min_block) {
+    block_size *= 2;
+  }
+  if (block_size < master_taps_length * 2) {
+    block_size *= 2;
+  }
+  return block_size;
+}
+
 static liquid_float_complex *
 _compound_filter_stages(AppConfig *config, double sample_rate,
                         int *master_length, bool *out_is_complex,
@@ -234,43 +335,9 @@ _compound_filter_stages(AppConfig *config, double sample_rate,
       *out_norm_peak = true;
     }
 
-    unsigned int current_taps_length;
     float atten = config->dsp.filter.args.attenuation;
-
-    if (config->dsp.filter.args.taps > 0) {
-      current_taps_length = (unsigned int)config->dsp.filter.args.taps;
-      if (current_taps_length % 2 == 0)
-        current_taps_length++;
-    } else {
-      float tw_hz = config->dsp.filter.args.transition_width;
-      if (tw_hz <= 0.0f) {
-        float ref_freq = (request->type == FILTER_TYPE_LOWPASS ||
-                          request->type == FILTER_TYPE_HIGHPASS)
-                             ? request->freq1_hz
-                             : request->freq2_hz;
-        tw_hz = fabsf(ref_freq) * DEFAULT_FILTER_TRANSITION_FACTOR;
-      }
-      if (tw_hz < 1.0f)
-        tw_hz = 1.0f;
-      current_taps_length =
-          estimate_req_filter_len(tw_hz / (float)sample_rate, atten);
-      if (current_taps_length % 2 == 0)
-        current_taps_length++;
-      if (current_taps_length < FILTER_MINIMUM_TAPS)
-        current_taps_length = FILTER_MINIMUM_TAPS;
-
-      unsigned int max_stage_taps =
-          (FILTER_MAXIMUM_AUTO_TAPS - 1) /
-          (unsigned int)config->dsp.filter.count;
-      if (max_stage_taps % 2 == 0)
-        max_stage_taps--;
-      if (max_stage_taps < FILTER_MINIMUM_TAPS)
-        max_stage_taps = FILTER_MINIMUM_TAPS;
-
-      if (current_taps_length > max_stage_taps) {
-        current_taps_length = max_stage_taps;
-      }
-    }
+    unsigned int current_taps_length =
+        _compute_stage_taps(config, request, sample_rate);
 
     bool is_complex = ((request->type == FILTER_TYPE_PASSBAND ||
                         request->type == FILTER_TYPE_STOPBAND) &&
@@ -367,11 +434,9 @@ static bool _compile_filter_object(AppConfig *config, FilterState *state,
     }
   }
 
-  FilterTypeRequest final_choice;
-  if (config->dsp.filter.args.type_str != NULL) {
-    final_choice = config->dsp.filter.type_req;
-  } else {
-    final_choice = is_final_filter_complex ? FILTER_TYPE_FFT : FILTER_TYPE_FIR;
+  FilterTypeRequest final_choice =
+      _resolve_filter_type(config, is_final_filter_complex);
+  if (config->dsp.filter.type_req == FILTER_TYPE_AUTO) {
     log_info(is_final_filter_complex
                  ? "Automatically choosing efficient FFT method by default."
                  : "Symmetric filter detected. Using default low-latency FIR "
@@ -380,22 +445,15 @@ static bool _compile_filter_object(AppConfig *config, FilterState *state,
 
   if (final_choice == FILTER_TYPE_FFT) {
     log_info("Preparing FFT-based filter object (this may take a moment)...");
-    unsigned int block_size;
-    if (config->dsp.filter.args.fft_size > 0) {
-      block_size = (unsigned int)config->dsp.filter.args.fft_size / 2;
-      if (block_size < (unsigned int)master_taps_length - 1) {
-        log_error("--filter-fft-size (%d) is too small for the combined filter "
-                  "length (%d taps). Minimum FFT size is %u.",
-                  config->dsp.filter.args.fft_size, master_taps_length,
-                  (unsigned int)master_taps_length * 2);
-        return false;
-      }
-    } else {
-      block_size = 1;
-      while (block_size < (unsigned int)master_taps_length - 1)
-        block_size *= 2;
-      if (block_size < (unsigned int)master_taps_length * 2)
-        block_size *= 2;
+    unsigned int block_size = (unsigned int)_compute_fft_block_size(
+        config, (size_t)master_taps_length);
+    if (config->dsp.filter.args.fft_size > 0 &&
+        block_size < (unsigned int)master_taps_length - 1) {
+      log_error("--filter-fft-size (%d) is too small for the combined filter "
+                "length (%d taps). Minimum FFT size is %u.",
+                config->dsp.filter.args.fft_size, master_taps_length,
+                (unsigned int)master_taps_length * 2);
+      return false;
     }
     if (block_size > alloc_size_samples) {
       log_error("FFT filter block size (%u) exceeds allocated chunk capacity "
@@ -492,25 +550,27 @@ static unsigned int _execute_fft_filter_pass(FilterState *state,
   if (chunk_state == CHUNK_STATE_END_OF_STREAM &&
       (total_frames_to_process > processed_frames)) {
     unsigned int final_tail_length = total_frames_to_process - processed_frames;
+    ComplexFloat *tail_buffer = state->fft_scratch_buffer + processed_frames;
 
     // Zero-pad the remaining samples up to block_size
-    memset(state->fft_scratch_buffer + processed_frames + final_tail_length, 0,
+    memset(tail_buffer + final_tail_length, 0,
            (state->block_size - final_tail_length) * sizeof(ComplexFloat));
 
-    // Force one final FFT execution
+    // Execute the final FFT block in-place in scratch, then copy only the
+    // valid tail samples so output_buffer is never written past
+    // total_frames_to_process.
     if (state->type_actual == FILTER_IMPL_FFT_SYMMETRIC) {
-      fftfilt_crcf_execute(
-          state->fft_crcf,
-          (liquid_float_complex *)(state->fft_scratch_buffer +
-                                   processed_frames),
-          (liquid_float_complex *)(output_buffer + total_output_frames));
+      fftfilt_crcf_execute(state->fft_crcf,
+                           (liquid_float_complex *)tail_buffer,
+                           (liquid_float_complex *)tail_buffer);
     } else {
-      fftfilt_cccf_execute(
-          state->fft_cccf,
-          (liquid_float_complex *)(state->fft_scratch_buffer +
-                                   processed_frames),
-          (liquid_float_complex *)(output_buffer + total_output_frames));
+      fftfilt_cccf_execute(state->fft_cccf,
+                           (liquid_float_complex *)tail_buffer,
+                           (liquid_float_complex *)tail_buffer);
     }
+
+    memcpy(output_buffer + total_output_frames, tail_buffer,
+           final_tail_length * sizeof(ComplexFloat));
 
     processed_frames += final_tail_length;
     total_output_frames += final_tail_length;
@@ -994,37 +1054,20 @@ static SampleChunk *dsp_filter_process(void *state, SampleChunk *chunk) {
 }
 
 static size_t dsp_filter_get_chunk_size(AppConfig *config) {
-  if (config->dsp.filter.count == 0) {
+  if (!config || config->dsp.filter.count == 0) {
     return 0;
   }
 
-  size_t estimated_taps = 0;
-  if (config->dsp.filter.args.taps > 0) {
-    size_t count = (size_t)config->dsp.filter.count;
-    size_t per_stage_taps = (size_t)config->dsp.filter.args.taps;
-    if (per_stage_taps % 2 == 0)
-      per_stage_taps++;
-    estimated_taps = count * per_stage_taps - (count - 1);
-  } else {
-    estimated_taps = FILTER_SAFETY_DEFAULT_TAPS;
+  bool is_complex = _is_filter_chain_complex(config);
+  if (_resolve_filter_type(config, is_complex) != FILTER_TYPE_FFT) {
+    return 0;
   }
 
-  size_t req_block_size = 1;
-  while (req_block_size < estimated_taps - 1) {
-    req_block_size *= 2;
-  }
-  if (req_block_size < estimated_taps * 2) {
-    req_block_size *= 2;
-  }
-
-  if (config->dsp.filter.args.fft_size > 0) {
-    size_t user_block_size = (size_t)config->dsp.filter.args.fft_size / 2;
-    if (user_block_size > req_block_size) {
-      req_block_size = user_block_size;
-    }
-  }
-
-  return req_block_size;
+  double sample_rate = config->dsp.filter.apply_post_resample
+                           ? config->output_sample_rate.rate_hz
+                           : config->input_sample_rate_hz;
+  size_t estimated_taps = _estimate_combined_taps(config, sample_rate);
+  return _compute_fft_block_size(config, estimated_taps);
 }
 
 static bool dsp_filter_is_active(AppContext *app, const char *stage_tag) {
