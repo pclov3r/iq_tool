@@ -144,6 +144,36 @@ static bool parse_sdr_metadata_chunks(SNDFILE *infile, const SF_INFO *sfinfo,
 static bool parse_sdr_metadata_from_filename(const char *base_filename,
                                              SdrMetadata *metadata);
 
+static bool is_supported_wav_container(int sf_format) {
+  int major_type = sf_format & SF_FORMAT_TYPEMASK;
+  int endianness = sf_format & SF_FORMAT_ENDMASK;
+
+  if (major_type != SF_FORMAT_WAV && major_type != SF_FORMAT_WAVEX &&
+      major_type != SF_FORMAT_RF64) {
+    return false;
+  }
+
+  // input_wav_read_chunk() uses sf_read_raw() and expects little-endian PCM
+  // data, so reject big-endian RIFX WAV files.
+  if (endianness == SF_ENDIAN_BIG) {
+    return false;
+  }
+
+  return true;
+}
+
+static const char *get_sf_major_format_name(int sf_format) {
+  SF_FORMAT_INFO format_info;
+  memset(&format_info, 0, sizeof(format_info));
+  format_info.format = sf_format & SF_FORMAT_TYPEMASK;
+  if (sf_command(NULL, SFC_GET_FORMAT_INFO, &format_info,
+                 sizeof(format_info)) == 0 &&
+      format_info.name) {
+    return format_info.name;
+  }
+  return "Unknown";
+}
+
 static const char *sdr_software_type_to_string(SdrSoftwareType type) {
   switch (type) {
   case SDR_SOFTWARE_UNKNOWN:
@@ -633,6 +663,13 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
     SNDFILE *temp_file =
         sf_open(wav_input->file_list[file_index], SFM_READ, &temp_file_info);
     if (temp_file) {
+      if (!is_supported_wav_container(temp_file_info.format)) {
+        log_fatal("Unsupported container format '%s' in split WAV sequence: %s",
+                  get_sf_major_format_name(temp_file_info.format),
+                  wav_input->file_list[file_index]);
+        sf_close(temp_file);
+        return false;
+      }
       cumulative_frames += temp_file_info.frames;
       sf_close(temp_file);
     } else {
@@ -712,6 +749,24 @@ static bool input_wav_validate_options(AppContext *app) {
   if (!private_data->infile) {
     log_error("Error opening input file: %s",
               sf_strerror(private_data->infile));
+    return false;
+  }
+
+  if (!is_supported_wav_container(private_data->sfinfo.format)) {
+    int major_type = private_data->sfinfo.format & SF_FORMAT_TYPEMASK;
+    if ((major_type == SF_FORMAT_WAV || major_type == SF_FORMAT_WAVEX ||
+         major_type == SF_FORMAT_RF64) &&
+        (private_data->sfinfo.format & SF_FORMAT_ENDMASK) == SF_ENDIAN_BIG) {
+      log_error("Error: Big-endian WAV (RIFX) files are not supported by the "
+                "WAV input module.");
+    } else {
+      log_error("Error: Unsupported container format '%s' (0x%06X). The WAV "
+                "input module only supports WAV, WAVEX, and RF64 files.",
+                get_sf_major_format_name(private_data->sfinfo.format),
+                major_type);
+    }
+    sf_close(private_data->infile);
+    private_data->infile = NULL;
     return false;
   }
 
@@ -881,13 +936,19 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
         }
 
         // Strict format validation across boundaries
-        if ((double)new_sfinfo.samplerate !=
+        if (!is_supported_wav_container(new_sfinfo.format) ||
+            (new_sfinfo.format & SF_FORMAT_SUBMASK) !=
+                (wav_input->sfinfo.format & SF_FORMAT_SUBMASK) ||
+            (double)new_sfinfo.samplerate !=
                 context->config->input_sample_rate_hz ||
             new_sfinfo.channels != wav_input->sfinfo.channels) {
           log_fatal("Next split file format mismatch! (Expected Rate: %.15g, "
-                    "Chans: %d)",
+                    "Chans: %d, Subtype: 0x%04X)",
                     context->config->input_sample_rate_hz,
-                    wav_input->sfinfo.channels);
+                    wav_input->sfinfo.channels,
+                    wav_input->sfinfo.format & SF_FORMAT_SUBMASK);
+          sf_close(wav_input->infile);
+          wav_input->infile = NULL;
           request_forceful_shutdown("Format mismatch during rollover.", app);
           return 0;
         }
@@ -911,13 +972,19 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
         }
 
         // Strict format validation across boundaries
-        if ((double)new_sfinfo.samplerate !=
+        if (!is_supported_wav_container(new_sfinfo.format) ||
+            (new_sfinfo.format & SF_FORMAT_SUBMASK) !=
+                (wav_input->sfinfo.format & SF_FORMAT_SUBMASK) ||
+            (double)new_sfinfo.samplerate !=
                 context->config->input_sample_rate_hz ||
             new_sfinfo.channels != wav_input->sfinfo.channels) {
           log_fatal("Format mismatch on loop reopen! (Expected Rate: %.15g, "
-                    "Chans: %d)",
+                    "Chans: %d, Subtype: 0x%04X)",
                     context->config->input_sample_rate_hz,
-                    wav_input->sfinfo.channels);
+                    wav_input->sfinfo.channels,
+                    wav_input->sfinfo.format & SF_FORMAT_SUBMASK);
+          sf_close(wav_input->infile);
+          wav_input->infile = NULL;
           request_forceful_shutdown("Format mismatch during loop.", app);
           return 0;
         }
