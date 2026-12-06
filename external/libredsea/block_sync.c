@@ -35,7 +35,6 @@
  */
 
 #include "block_sync.h"
-#include "rds_demodulator_fec_table.h"
 #include <string.h>
 
 #define MAX_TOLERABLE_BLER 85
@@ -43,6 +42,22 @@
 #define BLOCK_LENGTH 26
 #define BLOCK_BITMASK ((1U << BLOCK_LENGTH) - 1U)
 #define CHECKWORD_LENGTH 10
+#define RDS_NUM_OFFSETS 5
+#define RDS_MAX_FEC_BURST_LENGTH 5
+
+_Static_assert(RDS_OFFSET_A == 0 && RDS_OFFSET_B == 1 && RDS_OFFSET_C == 2 &&
+                   RDS_OFFSET_CPRIME == 3 && RDS_OFFSET_D == 4 && RDS_OFFSET_INVALID == RDS_NUM_OFFSETS,
+               "RdsOffset enum order must match k_offset_syndromes");
+
+// Expected 10-bit syndromes for error-free blocks (calculate_syndrome() of IEC 62106
+// offset words A=0x0FC, B=0x198, C=0x168, C'=0x350, D=0x1B4).
+static const uint32_t k_offset_syndromes[RDS_NUM_OFFSETS] = {
+    0x3D8, // RDS_OFFSET_A
+    0x3D4, // RDS_OFFSET_B
+    0x25C, // RDS_OFFSET_C
+    0x3CC, // RDS_OFFSET_CPRIME
+    0x258  // RDS_OFFSET_D
+};
 
 static RdsOffset get_offset_for_syndrome(uint32_t syndrome) {
     switch (syndrome) {
@@ -62,35 +77,65 @@ static RdsOffset get_offset_for_syndrome(uint32_t syndrome) {
 }
 
 static uint32_t calculate_syndrome(uint32_t input_vector) {
-    // 16 Information Data Bits (Reversed to map directly to k = 0..15)
-    static const uint32_t generator_matrix[16] = {
+    // Bottom 16 rows of the IEC 62106 parity-check matrix, reversed for k = 0..15.
+    static const uint32_t parity_matrix_low[16] = {
         0x31B, 0x38F, 0x2A7, 0x0F7,
         0x1EE, 0x3DC, 0x201, 0x1BB,
         0x376, 0x355, 0x313, 0x39F,
         0x287, 0x0B7, 0x16E, 0x2DC
     };
 
-    // The top 10 parity bits map exactly to the 0x001 -> 0x200 identity matrix.
-    // We can extract them directly without looping.
-    uint32_t result = (input_vector >> 16) & 0x3FF;
+    // The upper 10 rows (bits 16..25) are the 10x10 identity matrix (0x001..0x200).
+    uint32_t result = (input_vector >> 16) & 0x3FFU;
 
-    // Only loop through the 16 data bits
     for (int k = 0; k < 16; k++) {
         if ((input_vector >> k) & 1U) {
-            result ^= generator_matrix[k];
+            result ^= parity_matrix_low[k];
         }
     }
 
     return result;
 }
 
-static bool correct_burst_errors(uint32_t raw, RdsOffset expected_offset, uint32_t *corrected_bits) {
-    if (expected_offset == RDS_OFFSET_INVALID)
-        return false;
-    uint32_t syndrome = calculate_syndrome(raw);
+static void init_fec_lookup_table(uint32_t fec_lut[RDS_FEC_SYNDROME_TABLE_SIZE]) {
+    memset(fec_lut, 0, RDS_FEC_SYNDROME_TABLE_SIZE * sizeof(uint32_t));
 
-    uint32_t error_vector = rds_fec_lookup_table[expected_offset][syndrome];
-    if (error_vector != 0) {
+    // Precompute error vectors for all burst lengths 1..5 across the 26-bit block.
+    // All 367 patterns map to unique non-zero 10-bit syndromes; shorter bursts are
+    // inserted first so they always take precedence if max burst length is ever raised.
+    for (unsigned int length = 1; length <= RDS_MAX_FEC_BURST_LENGTH; length++) {
+        unsigned int internal_bits = (length > 2U) ? (length - 2U) : 0U;
+        unsigned int num_patterns = 1U << internal_bits;
+
+        for (unsigned int shift = 0; shift <= BLOCK_LENGTH - length; shift++) {
+            for (unsigned int p = 0; p < num_patterns; p++) {
+                uint32_t pattern = 1U;
+                if (length > 1U) {
+                    pattern |= (p << 1U);
+                    pattern |= (1U << (length - 1U));
+                }
+
+                uint32_t error_vector = pattern << shift;
+                uint32_t syndrome = calculate_syndrome(error_vector);
+
+                if (fec_lut[syndrome] == 0U) {
+                    fec_lut[syndrome] = error_vector;
+                }
+            }
+        }
+    }
+}
+
+static bool correct_burst_errors(const RdsBlockStream *stream, uint32_t raw, uint32_t syndrome,
+                                 RdsOffset expected_offset, uint32_t *corrected_bits) {
+    if ((unsigned int)expected_offset >= RDS_NUM_OFFSETS) {
+        *corrected_bits = raw;
+        return false;
+    }
+
+    uint32_t error_syndrome = syndrome ^ k_offset_syndromes[expected_offset];
+    uint32_t error_vector = stream->fec_lut[error_syndrome];
+    if (error_vector != 0U) {
         *corrected_bits = raw ^ error_vector;
         return true;
     }
@@ -132,6 +177,7 @@ void rds_block_stream_init(RdsBlockStream *stream) {
     memset(stream, 0, sizeof(RdsBlockStream));
     stream->num_bits_until_next_block = 1;
     stream->expected_offset = RDS_OFFSET_A;
+    init_fec_lookup_table(stream->fec_lut);
 }
 
 static void acquire_sync(RdsBlockStream *stream, RdsOffset offset) {
@@ -158,7 +204,8 @@ static void find_block_in_input_register(RdsBlockStream *stream) {
     acquire_sync(stream, offset);
 
     if (stream->is_in_sync) {
-        if (stream->expected_offset == RDS_OFFSET_C && offset == RDS_OFFSET_CPRIME) {
+        if (!stream->current_group.blocks[RDS_BLOCK_2].is_received &&
+            stream->expected_offset == RDS_OFFSET_C && offset == RDS_OFFSET_CPRIME) {
             stream->expected_offset = RDS_OFFSET_CPRIME;
         }
 
@@ -166,7 +213,7 @@ static void find_block_in_input_register(RdsBlockStream *stream) {
 
         if (had_errors) {
             uint32_t corrected_bits;
-            if (correct_burst_errors(raw, stream->expected_offset, &corrected_bits)) {
+            if (correct_burst_errors(stream, raw, syndrome, stream->expected_offset, &corrected_bits)) {
                 raw = corrected_bits;
                 offset = stream->expected_offset;
             }
@@ -184,9 +231,11 @@ static void find_block_in_input_register(RdsBlockStream *stream) {
             return;
         }
 
-        RdsBlock block;
+        RdsBlock block = {0};
         block.data_raw = raw;
         block.data = (uint16_t)(raw >> CHECKWORD_LENGTH);
+        block.bitcount = stream->bitcount;
+        block.had_errors = had_errors;
         block.is_received = false;
 
         if (offset == stream->expected_offset) {
@@ -195,6 +244,9 @@ static void find_block_in_input_register(RdsBlockStream *stream) {
         }
 
         RdsOffset next_offset = rds_get_next_offset(stream->expected_offset);
+        if (stream->expected_offset == RDS_OFFSET_B && block.is_received) {
+            next_offset = rds_get_c_offset(((block.data >> 11) & 1U) != 0);
+        }
         if (next_offset == RDS_OFFSET_A) {
             stream->ready_group = stream->current_group;
             stream->has_group_ready = true;

@@ -39,6 +39,8 @@
 
 #include "group_types.h"
 
+#define RDS_FEC_SYNDROME_TABLE_SIZE 1024
+
 typedef struct {
     RdsOffset offset;
     uint32_t bit_position;
@@ -64,6 +66,8 @@ typedef struct {
     bool has_group_ready;
     uint32_t num_bits_since_sync_lost;
     RdsSyncPulseBuffer sync_buffer;
+
+    uint32_t fec_lut[RDS_FEC_SYNDROME_TABLE_SIZE];
 } RdsBlockStream;
 
 void rds_block_stream_init(RdsBlockStream *stream);
