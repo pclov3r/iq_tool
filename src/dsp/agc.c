@@ -1,9 +1,8 @@
 /**
  * @file agc.c
- * @brief Implements the Output Automatic Gain Control module.
+ * @brief Implements the baseband/output Automatic Gain Control module.
  *
- * This module provides a digital Automatic Gain Control (AGC) implementation
- * directly following the theory and architecture documented in:
+ * Implements a logarithmic AGC directly following:
  *
  *   Richard G. Lyons, "Understanding Digital Signal Processing", 3rd ed.,
  *   Section 13.30, Figure 13-77(a) (Logarithmic AGC circuit).
@@ -13,323 +12,156 @@
  *   Performance of a Microprocessor-Controlled AGC System for a Digital
  *   Receiver", IEEE MILCOM, 1988.
  *
- * The deadband and block-level adaptation for software SDR were informed by
- * Chris Gianakopoulos's open-source AGC implementation for RTL-SDR:
- * https://github.com/wizardyesterday/AutomaticGainControl
+ * Deadband and block-level adaptation informed by Chris Gianakopoulos:
+ *   https://github.com/wizardyesterday/AutomaticGainControl
  *
  * Lyons Fig. 13-77(a) Logarithmic AGC Block Diagram:
  *
- *   x(n) ───────>[ x ]───────────────────────────────────┬────────> y(n)
- *                 ▲                                      │
- *          Gain   │                                      ▼
- *             ┌───────┐                              ┌───────┐
- *             │Antilog│                              │   x   │ (squarer: |y(n)|²)
- *             └───────┘                              └───────┘
- *                 ▲                                      │
- *                 │                                      ▼
- *               ┌───┐                                ┌───────┐
- *          ┌───>│z⁻¹├───┐                            │  LPF  │ (mean power)
- *          │    └───┘   │                            └───────┘
- *          │            │                                │
- *          │            ▼                                ▼
- *          │          ┌───┐          ┌───┐           ┌───────┐
- *          └──────────┤ + │<─────────┤ x │<── (-) ───┤  Log  │
- *                     └───┘          └───┘           └───────┘
- *                                      ▲                 ▲ (+)
- *                                      │ α               │
- *                                                    2 log(R)
+ *   x(n) ───────>[ x ]──────────────────────────────────────┬────────> y(n)
+ *                 ▲                                         │
+ *          Gain   │                                         ▼
+ *             ┌───────┐                                 ┌───────┐
+ *             │Antilog│                                 │   x   │ (|y(n)|²)
+ *             └───────┘                                 └───────┘
+ *                 ▲                                         │
+ *                 │                                         ▼
+ *               ┌───┐                                   ┌───────┐
+ *          ┌───>│z⁻¹├───┐                               │  LPF  │ (mean power)
+ *          │    └───┘   │                               └───────┘
+ *          │            │                                   │
+ *          │            ▼                                   ▼
+ *          │          ┌───┐        ┌───┐        ┌───┐   ┌───────┐
+ *          └──────────┤ + │<───────┤ x │<───────┤ + │<──┤  Log  │
+ *                     └───┘        └───┘        └───┘(-)└───────┘
+ *                                    ▲            ▲ (+)
+ *                                    │ α          │ 2 log(R)
  *
- * In this software-defined radio implementation (with block adaptation and
- * deadband informed by Chris Gianakopoulos):
- *
- *   1. Power Measurement & LPF:
- *      The squarer + LPF + Log stages are computed across each block of N samples
- *      using double-precision RMS accumulation:
- *        P_dB = 10 * log10( (1/N) * sum(|x[i]|²) )
- *      Estimated output power: y_dB = P_dB + gain_db.
- *
- *   2. Error Detection & Deadband:
- *      error = R_target_db - y_dB
- *      If |error| <= deadband_db, error = 0 (signal passes through untouched).
- *
- *   3. Loop Integrator (LMS Update) & Gain Rails:
- *      gain_db(k+1) = clamp(gain_db(k) + alpha * error, gain_min_db, gain_max_db)
- *      target_gain_linear = 10^(gain_db / 20)
- *
- *   4. Continuous Slew Ramping (Antilog & Multiplier):
- *      To preserve Lyons' continuous-time feedback behavior and eliminate
- *      block-boundary step discontinuities, the linear gain is smoothly ramped
- *      sample-by-sample across the block from gain_linear_previous to target_gain_linear:
- *        samples[i] *= (gain_start + i * gain_step)
+ * Per sub-block of N samples (duration dt = N / fs, capped at <= 50 ms):
+ *   1. Mean power LPF:  mean_square = (1/N) * sum(|x[i]|²)
+ *      Non-finite blocks or digital silence (< -100 dBFS) hold current gain.
+ *   2. Log error & deadband:
+ *      error = target_db - (10*log10(mean_square) + gain_db)
+ *      If |error| <= deadband_db, gain is held constant.
+ *   3. Time-invariant symmetric integrator & rails:
+ *      alpha = 1 - exp(-dt / tau)
+ *      gain_db = clamp(gain_db + alpha * error, gain_min_db, gain_max_db)
+ *   4. Continuous exponential (linear-in-dB) slew ramp across the sub-block:
+ *      Ramps gain_linear_previous -> 10^(gain_db / 20) sample-by-sample,
+ *      skipping the multiply loop completely at steady unity gain (0 dB).
  */
 
 #include "app_context.h"
-#include "config/constants.h"
 #include "log.h"
+#include "mem_arena.h"
 #include "module.h"
 #include "module_registry.h"
 #include "process_chain_types.h"
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
 
 // --- Default Configuration ---
 
-/**
- * @def AGC_HARRIS_TARGET_DBFS
- * @brief Target RMS output level in dBFS for the Harris/LMS AGC.
- *
- * -18 dBFS gives high-PAPR signals with high peak-to-average power ratios
- * comfortable headroom below full scale. A signal arriving at -14 dBFS with a 1
- * dB deadband has an error of +4 dB which falls outside the deadband, so the
- * gain attenuates by 4 dB * alpha towards the target.
- */
-#define AGC_HARRIS_TARGET_DBFS -18.0f
+// -18 dBFS leaves 18 dB linear headroom for high-PAPR signals (OFDM / HD Radio).
+#define AGC_TARGET_DBFS          -18.0f
+#define AGC_DEADBAND_DB           1.0f
+// Symmetric 200 ms time constant (~0.8 Hz corner, safe for OFDM symbols & AM).
+#define AGC_TIME_CONSTANT_SEC     0.200
+#define AGC_MAX_SUBBLOCK_SEC      0.050
+#define AGC_MIN_SUBBLOCK_SAMPLES  64U
+// -100 dBFS (below 16-bit noise floor): hold gain during digital silence.
+#define AGC_SILENCE_FLOOR_PWR     1e-10
+#define AGC_GAIN_MIN_DB          -20.0f
+#define AGC_GAIN_MAX_DB           40.0f
+#define AGC_LOG_INTERVAL_SEC      5.0
 
-/**
- * @def AGC_HARRIS_DEADBAND_DB
- * @brief Deadband half-width in dB for the Harris/LMS AGC.
- *
- * If |error| <= deadband, gain is frozen and samples pass through with
- * the current gain unchanged. Signals within [TARGET-DEADBAND, TARGET+DEADBAND]
- * dBFS receive no gain adjustment at all.
- *
- * With the default target of -18 dBFS and deadband of 1 dB, signals
- * in the range [-19, -17] dBFS are passed through untouched. This covers
- * the natural volume variations of most signals without constant intervention.
- *
- * Harris's original paper used 1 dB for discrete hardware VGA steps.
- * While software AGC has infinite gain resolution, using a tight 1 dB
- * deadband ensures weak signals are properly amplified to the target, while
- * still saving CPU cycles when the signal is stable.
- */
-#define AGC_HARRIS_DEADBAND_DB 1.0f
-
-/**
- * @def AGC_HARRIS_ALPHA
- * @brief LMS loop filter coefficient for the Harris/LMS AGC (0 < alpha < 1).
- *
- * Controls convergence speed. Smaller = slower and more stable.
- *
- * This AGC operates once per block rather than once per sample, so it
- * ticks many times per second at typical block sizes. A much smaller
- * value than Harris's original 0.8 (for infrequently-called hardware
- * VGA) is therefore appropriate.
- *
- * At alpha 0.2 and a 20 dB error (very weak signal), gain moves 4 dB
- * per block — converging in roughly 5 blocks. For a 6 dB error (just
- * outside the deadband), gain moves 1.2 dB per block.
- */
-#define AGC_HARRIS_ALPHA 0.2f
-
-/**
- * @def AGC_HARRIS_GAIN_MIN_DB
- * @brief Minimum gain the Harris/LMS AGC may apply, in dB.
- *
- * Negative values allow attenuation of hot signals.
- * -20 dB allows meaningful attenuation without the loop going to extremes.
- */
-#define AGC_HARRIS_GAIN_MIN_DB -20.0f
-
-/**
- * @def AGC_HARRIS_GAIN_MAX_DB
- * @brief Maximum gain the Harris/LMS AGC may apply, in dB.
- *
- * +40 dB (100x linear) is enough to rescue a genuinely weak signal.
- * Caps gain to prevent amplifying a noise floor into something a decoder
- * mistakes for a signal.
- */
-#define AGC_HARRIS_GAIN_MAX_DB 40.0f
-
-// How often to emit periodic AGC runtime status at debug level (seconds).
-// Applies to all profiles. 5 seconds is frequent enough to observe gain
-// riding during a fade without flooding the log during normal operation.
-#define AGC_LOG_INTERVAL_SEC 5.0f
-
-/* =========================================================================
- * Harris/LMS AGC — internal state block
- * ======================================================================= */
-
-typedef struct harris_agc_s {
-  float gain_db;              /* Current gain in dB. Updated once per block.     */
-  float gain_linear;          /* Cached linear scalar derived from gain_db.      */
-  float gain_linear_previous; /* Linear scalar at start of block for slew ramp.  */
-  float target_db;            /* Target RMS level in dBFS.                       */
-  float deadband_db;          /* Deadband half-width in dB.                      */
-  float alpha;                /* LMS loop filter coefficient (0 < alpha < 1).    */
-  float gain_min_db;          /* Minimum permitted gain in dB.                   */
-  float gain_max_db;          /* Maximum permitted gain in dB.                   */
-  uint64_t samples_seen;      /* Total samples processed (for startup logging).  */
-
-  // Extracted from DspContext
-  bool enabled;
+typedef struct {
+  float gain_db;
+  float gain_linear;
+  float gain_linear_previous;
+  float target_db;
+  float deadband_db;
+  float gain_min_db;
+  float gain_max_db;
+  double time_constant_sec;
   double sample_rate_hz;
-} HarrisAgc;
+  unsigned int max_subblock_samples;
+  uint64_t samples_seen;
+} AgcState;
 
-/* =========================================================================
- * Internal helpers
- * ======================================================================= */
-
-/**
- * @brief Measures the RMS level of a block of complex samples in dBFS.
- *
- * Uses double precision to accumulate squared magnitudes, preventing
- * precision loss over large blocks of samples.
- */
-static float measure_rms_dbfs(const ComplexFloat *samples,
-                              unsigned int num_samples) {
-  if (num_samples == 0) {
-    return -120.0f;
+static void agc_process_subblock(AgcState *agc, ComplexFloat *samples,
+                                 unsigned int num_samples) {
+  // 8-lane accumulator breaks the IEEE-754 serial FP reduction chain so -O3
+  // auto-vectorizes across SIMD pipes while preserving strict NaN/Inf checks.
+  double acc[8] = {0};
+  unsigned int i = 0;
+  for (; i + 3U < num_samples; i += 4U) {
+    for (unsigned int k = 0; k < 4U; k++) {
+      double re = (double)crealf(samples[i + k]);
+      double im = (double)cimagf(samples[i + k]);
+      acc[k * 2U] += re * re;
+      acc[k * 2U + 1U] += im * im;
+    }
   }
-
-  double sum_squared = 0.0;
-  for (unsigned int sample_index = 0; sample_index < num_samples;
-       sample_index++) {
-    double real_part = (double)crealf(samples[sample_index]);
-    double imag_part = (double)cimagf(samples[sample_index]);
-    sum_squared += (real_part * real_part + imag_part * imag_part);
+  double sum_squared = ((acc[0] + acc[1]) + (acc[2] + acc[3])) +
+                       ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+  for (; i < num_samples; i++) {
+    double re = (double)crealf(samples[i]);
+    double im = (double)cimagf(samples[i]);
+    sum_squared += re * re + im * im;
   }
 
   double mean_square = sum_squared / (double)num_samples;
-  if (mean_square < 1e-12) {
-    return -120.0f;
-  }
 
-  return (float)(10.0 * log10(mean_square));
-}
+  // Guard against NaN/Inf poisoning and prevent digital silence from pumping
+  // gain to the +40 dB rail.
+  if (isfinite(mean_square) && mean_square >= AGC_SILENCE_FLOOR_PWR) {
+    float rms_db = (float)(10.0 * log10(mean_square));
+    float error = agc->target_db - (rms_db + agc->gain_db);
 
-/**
- * @brief Runs one Harris/LMS AGC update for a block of samples.
- */
-static void harris_agc_execute(HarrisAgc *agc, ComplexFloat *samples,
-                               unsigned int num_samples) {
-  /* Measure block RMS in dBFS arriving at the input (LPF level detector). */
-  float rms_db = measure_rms_dbfs(samples, num_samples);
+    if (fabsf(error) > agc->deadband_db) {
+      double dt_sec = (double)num_samples / agc->sample_rate_hz;
+      float alpha = (float)(-expm1(-dt_sec / agc->time_constant_sec));
+      float next_gain_db = agc->gain_db + alpha * error;
 
-  /* y(n) = x(n) + g(n)  — estimated output level.
-   * e(n) = R - y(n)     — deviation from target. */
-  float output_db = rms_db + agc->gain_db;
-  float error = agc->target_db - output_db;
+      if (next_gain_db > agc->gain_max_db) {
+        next_gain_db = agc->gain_max_db;
+      } else if (next_gain_db < agc->gain_min_db) {
+        next_gain_db = agc->gain_min_db;
+      }
 
-  /* Deadband: freeze gain when signal is already close enough to target. */
-  if (fabsf(error) <= agc->deadband_db) {
-    error = 0.0f;
-  }
-
-  /* Gain rails: stop adjusting beyond the hard limits. */
-  if (agc->gain_db >= agc->gain_max_db && error > 0.0f) {
-    error = 0.0f;
-  }
-  if (agc->gain_db <= agc->gain_min_db && error < 0.0f) {
-    error = 0.0f;
-  }
-
-  /* LMS update: g(n+1) = g(n) + alpha * e(n). */
-  if (error != 0.0f) {
-    agc->gain_db += agc->alpha * error;
-    if (agc->gain_db > agc->gain_max_db) {
-      agc->gain_db = agc->gain_max_db;
+      if (next_gain_db != agc->gain_db) {
+        agc->gain_db = next_gain_db;
+        agc->gain_linear = powf(10.0f, agc->gain_db / 20.0f);
+      }
     }
-    if (agc->gain_db < agc->gain_min_db) {
-      agc->gain_db = agc->gain_min_db;
-    }
-
-    agc->gain_linear = powf(10.0f, agc->gain_db / 20.0f);
   }
 
-  /* Apply smooth linear gain slew across the block from the previous gain
-   * to the updated gain. This eliminates block-boundary step discontinuities,
-   * preserving continuous feedback behavior per Lyons Fig. 13-77(a). */
   float gain_start = agc->gain_linear_previous;
   float gain_end = agc->gain_linear;
-  float gain_step = (gain_end - gain_start) / (float)num_samples;
-  float current_gain = gain_start;
 
-  for (unsigned int sample_index = 0; sample_index < num_samples;
-       sample_index++) {
-    current_gain += gain_step;
-    samples[sample_index] *= current_gain;
+  if (gain_start == gain_end) {
+    if (gain_end != 1.0f) {
+      for (unsigned int j = 0; j < num_samples; j++) {
+        samples[j] *= gain_end;
+      }
+    }
+  } else {
+    // Exponential (linear-in-dB) slew ramp in double precision to avoid drift.
+    double current_gain = (double)gain_start;
+    double gain_mult =
+        pow((double)gain_end / (double)gain_start, 1.0 / (double)num_samples);
+    for (unsigned int j = 0; j < num_samples; j++) {
+      current_gain *= gain_mult;
+      samples[j] *= (float)current_gain;
+    }
   }
 
   agc->gain_linear_previous = gain_end;
-  agc->samples_seen += num_samples;
 }
 
-/* =========================================================================
- * Public API
- * ======================================================================= */
+// === DSP Module Interface Implementation ===
 
-static HarrisAgc *agc_create(AppConfig *config, AppContext *app) {
-  (void)config;
-  if (!app->dsp.process_chain_agc.enable) {
-    return NULL;
-  }
-
-  HarrisAgc *agc = (HarrisAgc *)mem_arena_alloc(&app->process_chain.setup_arena,
-                                                sizeof(HarrisAgc), true);
-  if (!agc) {
-    log_fatal("Failed to allocate Harris AGC state.");
-    return NULL;
-  }
-
-  agc->target_db = AGC_HARRIS_TARGET_DBFS;
-  agc->deadband_db = AGC_HARRIS_DEADBAND_DB;
-  agc->alpha = AGC_HARRIS_ALPHA;
-  agc->gain_min_db = AGC_HARRIS_GAIN_MIN_DB;
-  agc->gain_max_db = AGC_HARRIS_GAIN_MAX_DB;
-  agc->gain_db = 0.0f; /* Start at unity gain. */
-  agc->gain_linear = 1.0f;
-  agc->gain_linear_previous = 1.0f;
-  agc->samples_seen = 0;
-  agc->enabled = app->dsp.process_chain_agc.enable;
-  agc->sample_rate_hz = app->dsp.process_chain_sample_rate_hz;
-
-  if (app->dsp.process_chain_agc.target_level > 0.0f) {
-    agc->target_db =
-        20.0f * log10f(app->dsp.process_chain_agc.target_level);
-  }
-
-  log_info("Enabled (Harris/LMS Block Tracker).");
-  log_info("  Algorithm:  Harris/LMS, dB domain, block-level.");
-  log_info("  Target:     %.1f dBFS", agc->target_db);
-  log_info("  Deadband:   ±%.1f dB", agc->deadband_db);
-  log_info("  Alpha:      %.2f", agc->alpha);
-  log_info("  Gain range: [%.1f dB .. %.1f dB]", agc->gain_min_db,
-           agc->gain_max_db);
-
-  return agc;
-}
-
-static void agc_apply(HarrisAgc *agc, ComplexFloat *samples,
-                      unsigned int num_samples) {
-  if (!agc || !agc->enabled || num_samples == 0)
-    return;
-
-  /* Capture pre-execute gain for deadband detection in the log. */
-  float gain_db_before = agc->gain_db;
-
-  /* Harris/LMS update and slew-ramped gain application. */
-  harris_agc_execute(agc, samples, num_samples);
-
-  /* Log on first block. */
-  if (agc->samples_seen == num_samples) {
-    log_info("First block - gain: %.2f dB (%.4fx).", agc->gain_db,
-             agc->gain_linear);
-  }
-
-  /* Periodic status. */
-  uint64_t previous_samples_seen = agc->samples_seen - num_samples;
-  uint64_t period = (uint64_t)(agc->sample_rate_hz * AGC_LOG_INTERVAL_SEC);
-
-  if (period > 0 && (previous_samples_seen / period) != (agc->samples_seen / period)) {
-    bool in_deadband = (fabsf(agc->gain_db - gain_db_before) < 1e-6f);
-    log_debug("Gain=%.2f dB  %s", agc->gain_db,
-              in_deadband ? "(deadband — passing through unchanged)"
-                          : "(adjusting)");
-  }
-}
-
-static void agc_reset(HarrisAgc *agc) {
+static void dsp_agc_reset(void *state) {
+  AgcState *agc = (AgcState *)state;
   if (agc) {
     agc->gain_db = 0.0f;
     agc->gain_linear = 1.0f;
@@ -338,33 +170,115 @@ static void agc_reset(HarrisAgc *agc) {
   }
 }
 
-static void agc_destroy(HarrisAgc *agc) {
-  if (agc) {
-    // free(agc); // Memory arena handles this
-  }
-}
-
-// === DSP Module Interface Implementation ===
-
-static void *dsp_agc_init(ModuleContext *ctx, double input_rate,
+static void *dsp_agc_init(ModuleContext *context, double input_rate,
                           double target_output_rate, double *out_rate) {
   (void)target_output_rate;
   *out_rate = input_rate;
-  return agc_create((AppConfig *)ctx->config, ctx->app);
+
+  AppContext *app = context->app;
+  if (!app->dsp.process_chain_agc.enable) {
+    return NULL;
+  }
+
+  double sample_rate_hz = app->dsp.process_chain_sample_rate_hz;
+  if (!isfinite(sample_rate_hz) || sample_rate_hz <= 0.0) {
+    log_error("AGC: Invalid sample rate (%.15g Hz).", sample_rate_hz);
+    return NULL;
+  }
+
+  AgcState *agc = (AgcState *)mem_arena_alloc(&app->process_chain.setup_arena,
+                                              sizeof(AgcState), true);
+  if (!agc) {
+    log_fatal("AGC: Failed to allocate state.");
+    return NULL;
+  }
+
+  agc->gain_db = 0.0f;
+  agc->gain_linear = 1.0f;
+  agc->gain_linear_previous = 1.0f;
+  agc->target_db = (app->dsp.process_chain_agc.target_level > 0.0f)
+                       ? 20.0f * log10f(app->dsp.process_chain_agc.target_level)
+                       : AGC_TARGET_DBFS;
+  agc->deadband_db = AGC_DEADBAND_DB;
+  agc->gain_min_db = AGC_GAIN_MIN_DB;
+  agc->gain_max_db = AGC_GAIN_MAX_DB;
+  agc->time_constant_sec = AGC_TIME_CONSTANT_SEC;
+  agc->sample_rate_hz = sample_rate_hz;
+
+  double subblock_samples = sample_rate_hz * AGC_MAX_SUBBLOCK_SEC;
+  agc->max_subblock_samples =
+      (subblock_samples < (double)AGC_MIN_SUBBLOCK_SAMPLES)
+          ? AGC_MIN_SUBBLOCK_SAMPLES
+          : (unsigned int)subblock_samples;
+
+  log_info("Enabled (Lyons/Harris Logarithmic AGC).");
+  log_info("  Target:     %.1f dBFS (deadband ±%.1f dB)", agc->target_db,
+           agc->deadband_db);
+  log_info("  Time const: %.0f ms (max sub-block %u samples)",
+           agc->time_constant_sec * 1000.0, agc->max_subblock_samples);
+  log_info("  Gain range: [%.1f dB .. %.1f dB]", agc->gain_min_db,
+           agc->gain_max_db);
+
+  return agc;
 }
 
 static SampleChunk *dsp_agc_process(void *state, SampleChunk *chunk) {
-  HarrisAgc *agc = (HarrisAgc *)state;
-  if (chunk->state == CHUNK_STATE_STREAM_RESET) {
-    agc_reset(agc);
+  AgcState *agc = (AgcState *)state;
+  if (!agc) {
+    return chunk;
   }
-  agc_apply(agc, chunk->current_buffer, chunk->frames_to_write);
+
+  if (chunk->state == CHUNK_STATE_STREAM_RESET) {
+    dsp_agc_reset(agc);
+  }
+
+  unsigned int total_samples = chunk->frames_to_write;
+  if (total_samples == 0) {
+    return chunk;
+  }
+
+  float gain_db_before = agc->gain_db;
+  uint64_t previous_samples_seen = agc->samples_seen;
+
+  // Split oversized chunks evenly so every rate/FFT size updates at <= 50 ms
+  // without leaving tiny remainder slivers.
+  unsigned int num_subblocks =
+      (total_samples - 1U) / agc->max_subblock_samples + 1U;
+  unsigned int base_len = total_samples / num_subblocks;
+  unsigned int extra = total_samples % num_subblocks;
+
+  unsigned int offset = 0;
+  for (unsigned int b = 0; b < num_subblocks; b++) {
+    unsigned int sub_len = base_len + (b < extra ? 1U : 0U);
+    agc_process_subblock(agc, chunk->current_buffer + offset, sub_len);
+    offset += sub_len;
+  }
+
+  agc->samples_seen += total_samples;
+
+  if (previous_samples_seen == 0) {
+    log_info("First block - gain: %.2f dB (%.4fx).", agc->gain_db,
+             agc->gain_linear);
+  }
+
+  uint64_t period = (uint64_t)(agc->sample_rate_hz * AGC_LOG_INTERVAL_SEC);
+  if (period > 0 &&
+      (previous_samples_seen / period) != (agc->samples_seen / period)) {
+    const char *status;
+    if (fabsf(agc->gain_db - gain_db_before) >= 1e-6f) {
+      status = "(adjusting)";
+    } else if (agc->gain_db >= agc->gain_max_db) {
+      status = "(clamped at max rail)";
+    } else if (agc->gain_db <= agc->gain_min_db) {
+      status = "(clamped at min rail)";
+    } else {
+      status = "(deadband/idle — holding gain)";
+    }
+    log_debug("Gain=%.2f dB  %s", agc->gain_db, status);
+  }
+
   return chunk;
 }
-
-static void dsp_agc_cleanup(void *state) { agc_destroy((HarrisAgc *)state); }
-
-static void dsp_agc_reset_api(void *state) { agc_reset((HarrisAgc *)state); }
 
 static bool s_baseband_agc = false;
 static float s_baseband_agc_target = 0.0f;
@@ -415,8 +329,8 @@ static const DspModuleInterface dsp_agc_api = {
     .is_active = dsp_agc_is_active,
     .initialize = dsp_agc_init,
     .process = dsp_agc_process,
-    .reset = dsp_agc_reset_api,
-    .cleanup = dsp_agc_cleanup,
+    .reset = dsp_agc_reset,
+    .cleanup = NULL,
     .validate_options = dsp_agc_validate_options,
 };
 

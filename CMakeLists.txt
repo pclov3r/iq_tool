@@ -194,7 +194,6 @@ include_directories(${Expat_INCLUDE_DIRS})
 
 set(COMPILE_WITH_FFAST_MATH_SOURCES
     ${MODULE_FFAST_MATH_SOURCES}
-    src/dsp/agc.c
     src/dsp/filter.c
     src/dsp/iq_correction.c
     src/output/am.c
@@ -223,6 +222,7 @@ set(OTHER_SOURCES
     src/core/cli.c
     src/core/keyboard_handler.c
     src/core/config.c
+    src/dsp/agc.c
     src/dsp/dc_block.c
     src/dsp/nco.c
     src/input/rawfile.c
