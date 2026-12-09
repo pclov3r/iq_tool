@@ -57,6 +57,14 @@ NetworkingContext *networking_connect(const char *hostname, int port,
     log_fatal("networking_connect called with a NULL memory arena.");
     return NULL;
   }
+  if (!hostname || hostname[0] == '\0') {
+    log_error("Invalid network hostname.");
+    return NULL;
+  }
+  if (port < 1 || port > 65535) {
+    log_error("Invalid network port %d (must be 1-65535).", port);
+    return NULL;
+  }
 
 #ifdef _WIN32
   WSADATA wsa_data;
@@ -71,7 +79,7 @@ NetworkingContext *networking_connect(const char *hostname, int port,
   struct addrinfo *address_list = NULL;
   struct addrinfo *address_node = NULL;
   int status;
-  char port_string[6];
+  char port_string[16];
   snprintf(port_string, sizeof(port_string), "%d", port);
 
   log_info("Opening network connection to %s:%d...", hostname, port);
@@ -254,7 +262,7 @@ void networking_disconnect(NetworkingContext *context) {
 
 bool networking_send_all(NetworkingContext *context, const void *data,
                          size_t length) {
-  if (!context || !data)
+  if (!context || (!data && length > 0))
     return false;
 
   size_t total_sent = 0;
@@ -272,15 +280,25 @@ bool networking_send_all(NetworkingContext *context, const void *data,
         (SOCKET)atomic_load_explicit(&context->socket_fd, memory_order_acquire);
     if (socket_handle == INVALID_SOCKET)
       return false;
+    int bytes_sent =
+        send(socket_handle, (const char *)data + total_sent, (int)to_send, 0);
 #else
     int socket_handle =
         atomic_load_explicit(&context->socket_fd, memory_order_acquire);
     if (socket_handle < 0)
       return false;
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags = MSG_NOSIGNAL;
+#endif
+    ssize_t bytes_sent =
+        send(socket_handle, (const char *)data + total_sent, to_send,
+             send_flags);
+    if (bytes_sent < 0 && errno == EINTR) {
+      continue;
+    }
 #endif
 
-    int bytes_sent =
-        send(socket_handle, (const char *)data + total_sent, (int)to_send, 0);
     if (bytes_sent <= 0) {
       NetworkingState current = networking_get_state(context);
       if (current != NETWORKING_STATE_CLOSING &&
@@ -313,7 +331,7 @@ bool networking_send_all(NetworkingContext *context, const void *data,
 
 bool networking_recv_all(NetworkingContext *context, void *data,
                          size_t length) {
-  if (!context || !data)
+  if (!context || (!data && length > 0))
     return false;
 
   size_t total_received = 0;
@@ -331,15 +349,20 @@ bool networking_recv_all(NetworkingContext *context, void *data,
         (SOCKET)atomic_load_explicit(&context->socket_fd, memory_order_acquire);
     if (socket_handle == INVALID_SOCKET)
       return false;
+    int bytes_received =
+        recv(socket_handle, (char *)data + total_received, (int)to_receive, 0);
 #else
     int socket_handle =
         atomic_load_explicit(&context->socket_fd, memory_order_acquire);
     if (socket_handle < 0)
       return false;
+    ssize_t bytes_received =
+        recv(socket_handle, (char *)data + total_received, to_receive, 0);
+    if (bytes_received < 0 && errno == EINTR) {
+      continue;
+    }
 #endif
 
-    int bytes_received =
-        recv(socket_handle, (char *)data + total_received, (int)to_receive, 0);
     if (bytes_received <= 0) {
       NetworkingState current = networking_get_state(context);
       if (current != NETWORKING_STATE_CLOSING &&

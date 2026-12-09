@@ -52,6 +52,11 @@ static void miniaudio_data_callback(ma_device *audio_device, void *output_buffer
 AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
                                         int channels,
                                         size_t buffer_size_bytes) {
+  if (!app || !app->config || sample_rate <= 0 || channels <= 0) {
+    log_fatal("Invalid audio output parameters (rate=%d, channels=%d).",
+              sample_rate, channels);
+    return NULL;
+  }
   AppConfig *config = (AppConfig *)app->config;
   AudioOutputContext *context = (AudioOutputContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(AudioOutputContext), true);
@@ -71,8 +76,11 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
   if (config->audio.resolved_path && config->audio.resolved_path[0] != '\0') {
     context->wav_writer =
         sf_open(config->audio.resolved_path, SFM_WRITE, &sfinfo);
-    if (!context->wav_writer)
-      log_error("Failed to open audio writer file.");
+    if (!context->wav_writer) {
+      log_error("Failed to open audio writer file '%s': %s",
+                config->audio.resolved_path, sf_strerror(NULL));
+      return NULL;
+    }
   }
 
   if (config->audio.mute) {
@@ -82,11 +90,24 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
     return context;
   }
 
+  if (buffer_size_bytes == 0) {
+    log_fatal("Invalid audio ring buffer size (0 bytes).");
+    if (context->wav_writer) {
+      sf_close(context->wav_writer);
+      context->wav_writer = NULL;
+    }
+    return NULL;
+  }
+
   // 1. Setup Audio Ring Buffer
   context->audio_ring_buffer =
       ring_buffer_create(buffer_size_bytes, &app->process_chain.setup_arena);
   if (!context->audio_ring_buffer) {
     log_fatal("Failed to create ring buffer.");
+    if (context->wav_writer) {
+      sf_close(context->wav_writer);
+      context->wav_writer = NULL;
+    }
     return NULL;
   }
   app->process_chain.audio_ring_buffer = context->audio_ring_buffer;
@@ -112,6 +133,11 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
               ma_result_description(init_res));
     app->process_chain.audio_ring_buffer = NULL;
     ring_buffer_destroy(context->audio_ring_buffer);
+    context->audio_ring_buffer = NULL;
+    if (context->wav_writer) {
+      sf_close(context->wav_writer);
+      context->wav_writer = NULL;
+    }
     return NULL;
   }
   context->audio_device_initialized = true;
@@ -122,8 +148,14 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
     log_fatal("Failed to open audio device: %s",
               ma_result_description(start_res));
     ma_device_uninit(&context->audio_device);
+    context->audio_device_initialized = false;
     app->process_chain.audio_ring_buffer = NULL;
     ring_buffer_destroy(context->audio_ring_buffer);
+    context->audio_ring_buffer = NULL;
+    if (context->wav_writer) {
+      sf_close(context->wav_writer);
+      context->wav_writer = NULL;
+    }
     return NULL;
   }
 
@@ -132,12 +164,22 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
 
 size_t audio_output_write(AudioOutputContext *context, const void *pcm_data,
                           size_t bytes, ProcessChainMode mode) {
-  if (!context || bytes == 0)
+  if (!context || !pcm_data || bytes == 0)
     return 0;
 
   if (context->wav_writer) {
-    sf_write_short(context->wav_writer, (const short *)pcm_data,
-                   bytes / sizeof(int16_t));
+    sf_count_t samples_to_write = (sf_count_t)(bytes / sizeof(int16_t));
+    sf_count_t written_samples = sf_write_short(
+        context->wav_writer, (const short *)pcm_data, samples_to_write);
+    if (written_samples < samples_to_write) {
+      log_error("Audio WAV writer short write (%lld / %lld samples): %s",
+                (long long)written_samples, (long long)samples_to_write,
+                sf_strerror(context->wav_writer));
+      request_forceful_shutdown(
+          "Audio writer failed to write to output WAV file.", context->app);
+      return (size_t)(written_samples > 0 ? written_samples : 0) *
+             sizeof(int16_t);
+    }
   }
 
   if (!context->audio_device_initialized || !context->audio_ring_buffer) {
@@ -205,7 +247,7 @@ void audio_output_drain(AudioOutputContext *context) {
   if (max_stall_iterations < 1)
     max_stall_iterations = 1;
 
-  while (true) {
+  while (!is_shutdown_requested()) {
     size_t curr_size = ring_buffer_get_size(context->audio_ring_buffer);
     if (curr_size == 0)
       break; // Success
@@ -223,7 +265,9 @@ void audio_output_drain(AudioOutputContext *context) {
     platform_sleep(poll_interval_ms);
   }
 
-  platform_sleep(hardware_padding_ms);
+  if (!is_shutdown_requested()) {
+    platform_sleep(hardware_padding_ms);
+  }
 }
 
 void audio_output_clear(AudioOutputContext *context) {
