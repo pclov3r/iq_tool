@@ -73,6 +73,7 @@ int main(int argc, char *argv[]) {
   ProcessChainContext process_chain_context = {0};
   bool resources_initialized = false;
   bool arena_initialized = false;
+  bool usage_printed = false;
 
   AppConfig config;
   memset(&config, 0, sizeof(AppConfig));
@@ -124,6 +125,7 @@ int main(int argc, char *argv[]) {
 
   if (argc <= 1) {
     cli_print_usage(argv[0], &config, &app.process_chain.setup_arena);
+    usage_printed = true;
     exit_status = EXIT_SUCCESS;
     goto cleanup;
   }
@@ -133,7 +135,7 @@ int main(int argc, char *argv[]) {
   }
 
   // Apply frequency offset logic before initializing hardware
-  if (config.sdr_general.frequency_offset_hz != 0.0f &&
+  if (config.sdr_general.frequency_offset_hz != 0.0 &&
       config.rf_freq_hz > 0.0) {
     double user_target_hz = config.rf_freq_hz;
     config.rf_freq_hz += config.sdr_general.frequency_offset_hz;
@@ -225,7 +227,7 @@ cleanup:
   thread_manager_join_all(&app.thread_manager);
   signal_handler_clear_context();
 
-  if (!resources_initialized && exit_status == EXIT_SUCCESS) {
+  if (!resources_initialized && !usage_printed && exit_status == EXIT_SUCCESS) {
     atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_ERROR,
                           memory_order_relaxed);
     exit_status = EXIT_FAILURE;
@@ -659,14 +661,17 @@ static void application_progress_callback(
   }
 
   static double last_progress_log_time = 0.0;
-  static long long last_bytes_written = 0;
+  static unsigned long long last_bytes_written = 0;
 
   double current_time = platform_get_time();
 
   if (current_time - last_progress_log_time >= CONSOLE_UPDATE_INTERVAL_SEC) {
     double rate_mb_per_sec = 0.0;
     if (last_progress_log_time > 0.0) {
-      long long bytes_delta = current_bytes_written - last_bytes_written;
+      unsigned long long bytes_delta =
+          (current_bytes_written >= last_bytes_written)
+              ? (current_bytes_written - last_bytes_written)
+              : 0;
       double time_delta = current_time - last_progress_log_time;
       if (time_delta > 0) {
         rate_mb_per_sec = (double)bytes_delta / (1024.0 * 1024.0) / time_delta;

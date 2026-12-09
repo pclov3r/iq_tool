@@ -7,6 +7,8 @@
 #ifndef PROCESS_CHAIN_IO_H_
 #define PROCESS_CHAIN_IO_H_
 
+#include <stdbool.h>
+
 void *process_chain_thread_input(void *arg);
 void *process_chain_thread_chunker(void *arg);
 void *process_chain_thread_output(void *arg);

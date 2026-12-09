@@ -46,16 +46,25 @@ static bool process_chain_queue_samples(void *context, const void *data,
   if (write_result == PACKET_WRITE_INACTIVE) {
     return false;
   } else if (write_result == PACKET_WRITE_DROPPED) {
-    static double last_drop_log_time = 0.0;
-    static size_t accumulated_drops = 0;
+    static _Atomic int64_t last_drop_log_ms = 0;
+    static _Atomic size_t accumulated_drops = 0;
 
-    accumulated_drops += num_samples;
-    double current_time = platform_get_time();
+    atomic_fetch_add_explicit(&accumulated_drops, num_samples,
+                              memory_order_relaxed);
+    int64_t now_ms = (int64_t)(platform_get_time() * 1000.0);
+    int64_t interval_ms = (int64_t)(CONSOLE_UPDATE_INTERVAL_SEC * 1000.0);
+    int64_t prev_ms =
+        atomic_load_explicit(&last_drop_log_ms, memory_order_relaxed);
 
-    if (current_time - last_drop_log_time >= CONSOLE_UPDATE_INTERVAL_SEC) {
-      log_warn("Input buffer overrun! Dropped %zu samples.", accumulated_drops);
-      accumulated_drops = 0;
-      last_drop_log_time = current_time;
+    if (now_ms - prev_ms >= interval_ms &&
+        atomic_compare_exchange_strong_explicit(
+            &last_drop_log_ms, &prev_ms, now_ms, memory_order_acq_rel,
+            memory_order_relaxed)) {
+      size_t drops = atomic_exchange_explicit(&accumulated_drops, 0,
+                                              memory_order_relaxed);
+      if (drops > 0) {
+        log_warn("Input buffer overrun! Dropped %zu samples.", drops);
+      }
     }
     return false;
   }
@@ -175,9 +184,11 @@ void *process_chain_thread_chunker(void *arg) {
     ModuleContext context = {.config = config, .app = app};
     InputModuleInterface *in_api = app->module.input_api;
 
-    if (!in_api->read_chunk) {
+    if (!in_api->read_chunk || app->module.input_bytes_per_iq_sample == 0) {
       request_forceful_shutdown(
-          "Chunker: File input module missing read_chunk.", app);
+          "Chunker: File input module missing read_chunk or invalid sample "
+          "size.",
+          app);
     } else {
       while (!is_shutdown_requested() && !input_has_error(app)) {
         SampleChunk *item = (SampleChunk *)queue_dequeue(
@@ -318,18 +329,18 @@ void *process_chain_thread_output(void *arg) {
       size_t written = out_api->write_chunk(&context, item->final_output_data,
                                             bytes_to_write);
 
-      if (written < bytes_to_write) {
-        request_forceful_shutdown(
-            "Fatal I/O Error: Output module failed to write the complete chunk "
-            "(Disk full? Broken Pipe?). Initiating shutdown.",
-            app);
-      }
-
       // Stats & Progress Reporting (Only for file outputs)
       if (args->config->output_module.path_arg != NULL &&
           app->stats.progress_callback && written > 0) {
-        atomic_fetch_add_explicit(&app->stats.total_output_frames,
-                                  item->frames_to_write, memory_order_relaxed);
+        size_t frames_written =
+            (app->module.output_bytes_per_iq_sample > 0)
+                ? (written / app->module.output_bytes_per_iq_sample)
+                : 0;
+        if (frames_written > 0) {
+          atomic_fetch_add_explicit(&app->stats.total_output_frames,
+                                    (int64_t)frames_written,
+                                    memory_order_relaxed);
+        }
         // Correctly track bytes and signal progress
         int64_t total_bytes =
             atomic_fetch_add_explicit(&app->stats.final_output_size_bytes,
@@ -342,6 +353,16 @@ void *process_chain_thread_output(void *arg) {
             atomic_load_explicit(&app->stats.expected_total_output_frames,
                                  memory_order_relaxed),
             total_bytes, app->stats.progress_callback_udata);
+      }
+
+      if (written < bytes_to_write) {
+        request_forceful_shutdown(
+            "Fatal I/O Error: Output module failed to write the complete chunk "
+            "(Disk full? Broken Pipe?). Initiating shutdown.",
+            app);
+        item->state = CHUNK_STATE_EMPTY;
+        queue_enqueue_forced(app->process_chain.free_sample_chunk_queue, item);
+        break;
       }
     }
 
@@ -356,7 +377,7 @@ void *process_chain_thread_output(void *arg) {
       if (out_api->flush)
         out_api->flush(&context);
       item->state = CHUNK_STATE_EMPTY;
-      queue_enqueue(app->process_chain.free_sample_chunk_queue, item);
+      queue_enqueue_forced(app->process_chain.free_sample_chunk_queue, item);
       break; // Loop exit happens here, AFTER processing data/flush
     }
 
