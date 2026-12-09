@@ -211,12 +211,12 @@ bool sample_convert_block_to_cf32(const void *restrict input_buffer,
 
     // Tail Loop: Processes remaining samples one by one.
     for (; i < num_frames; ++i) {
-      int32_t i_val = (int32_t)in_ptr[0] | ((int32_t)in_ptr[1] << 8) |
-                      ((int32_t)in_ptr[2] << 16);
-      int32_t q_val = (int32_t)in_ptr[3] | ((int32_t)in_ptr[4] << 8) |
-                      ((int32_t)in_ptr[5] << 16);
-      i_val = (i_val << 8) >> 8;
-      q_val = (q_val << 8) >> 8;
+      uint32_t i_u = (uint32_t)in_ptr[0] | ((uint32_t)in_ptr[1] << 8) |
+                     ((uint32_t)in_ptr[2] << 16);
+      uint32_t q_u = (uint32_t)in_ptr[3] | ((uint32_t)in_ptr[4] << 8) |
+                     ((uint32_t)in_ptr[5] << 16);
+      int32_t i_val = (int32_t)(i_u << 8) >> 8;
+      int32_t q_val = (int32_t)(q_u << 8) >> 8;
       out_raw[i * 2] = (float)i_val * norm_factor;
       out_raw[i * 2 + 1] = (float)q_val * norm_factor;
       in_ptr += 6;
@@ -249,9 +249,9 @@ bool sample_convert_block_to_cf32(const void *restrict input_buffer,
     }
 
     for (; i < num_frames; ++i) {
-      int32_t i_val = (int32_t)in_ptr[0] | ((int32_t)in_ptr[1] << 8) |
-                      ((int32_t)in_ptr[2] << 16);
-      i_val = (i_val << 8) >> 8;
+      uint32_t i_u = (uint32_t)in_ptr[0] | ((uint32_t)in_ptr[1] << 8) |
+                     ((uint32_t)in_ptr[2] << 16);
+      int32_t i_val = (int32_t)(i_u << 8) >> 8;
       out_raw[i * 2] = (float)i_val * norm_factor;
       out_raw[i * 2 + 1] = 0.0f;
       in_ptr += 3;
@@ -355,7 +355,7 @@ bool sample_convert_cf32_to_block(const ComplexFloat *restrict input_buffer,
     CF32_TO_BLOCK_SIGNED(int16_t, SHRT_MAX, SHRT_MIN, (float)SHRT_MAX);
     break;
   case SC16Q11:
-    CF32_TO_BLOCK_SIGNED(int16_t, SHRT_MAX, SHRT_MIN, 2048.0f);
+    CF32_TO_BLOCK_SIGNED(int16_t, 2047, -2048, 2048.0f);
     break;
   case CU16:
     CF32_TO_BLOCK_UNSIGNED(uint16_t, USHRT_MAX, 32767.0f, 32767.5f);
