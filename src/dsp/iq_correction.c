@@ -63,6 +63,7 @@
 #include "module_registry.h"
 #include "platform.h"
 #include "process_chain_context.h"
+#include "utilities.h"
 #include "process_chain_manager.h"
 #include "queue.h"
 #include "sample_conversion_functions.h"
@@ -371,8 +372,13 @@ static void iq_correction_run_estimation(void *state,
       CONSOLE_UPDATE_INTERVAL_SEC) {
     float phase_degrees = new_phase * (180.0f / (float)M_PI);
     float amplitude_percent = new_amplitude * 100.0f;
-    float image_db =
-        10.0f * log10f((float)iq_state->integrated_image_power + 1e-12f);
+    double norm_windows =
+        fmax(1.0, (double)iq_state->correlation_integration *
+                      (double)iq_state->fft_integration);
+    double normalized_image_power =
+        iq_state->integrated_image_power /
+        ((double)IQ_FFT_BINS * (double)IQ_FFT_BINS * norm_windows);
+    float image_db = utility_calculate_dbfs((float)normalized_image_power);
 
     log_debug(
         "IQ Correct: Phase: %+.3f deg | Amp: %+.3f %% | Image Pwr: %.1f dBFS",
@@ -562,9 +568,9 @@ accumulate_fft_correlation(IqState *state, const complex float *restrict iq,
 
       for (int bin = IQ_EDGE_BINS_TO_SKIP,
                mirror_bin = IQ_FFT_BINS - IQ_EDGE_BINS_TO_SKIP;
-           bin <= IQ_FFT_BINS - IQ_EDGE_BINS_TO_SKIP; bin++, mirror_bin--) {
-        correlation_accumulator[bin] +=
-            fft_buffer[bin] * fft_buffer[mirror_bin];
+           bin < IQ_FFT_BINS / 2; bin++, mirror_bin--) {
+        complex float prod = fft_buffer[bin] * fft_buffer[mirror_bin];
+        correlation_accumulator[bin] += prod;
         correlation_accumulator[mirror_bin] = correlation_accumulator[bin];
       }
       if (step == 0) {
@@ -692,6 +698,13 @@ static void estimate_imbalance(IqState *state, const complex float *restrict iq,
     mu = 0.0f;
   }
   float phase = current_phase + IQ_PHASE_STEP * mu;
+  if (!utility_is_finite_f32(phase)) {
+    phase = current_phase;
+  } else if (phase > 0.5f) {
+    phase = 0.5f;
+  } else if (phase < -0.5f) {
+    phase = -0.5f;
+  }
 
   // Update Amplitude
   mu = crealf(base_utility) - crealf(perturbed_utility);
@@ -705,6 +718,13 @@ static void estimate_imbalance(IqState *state, const complex float *restrict iq,
     mu = 0.0f;
   }
   float amplitude = current_amplitude + IQ_AMPLITUDE_STEP * mu;
+  if (!utility_is_finite_f32(amplitude)) {
+    amplitude = current_amplitude;
+  } else if (amplitude > 0.5f) {
+    amplitude = 0.5f;
+  } else if (amplitude < -0.5f) {
+    amplitude = -0.5f;
+  }
 
   // History Smoothing
   if (state->history_count < IQ_MAX_LOOKBACK)

@@ -98,13 +98,13 @@ static bool _configure_filter_stage(AppConfig *config, AppContext *app) {
   float max_filter_freq_hz = _get_max_filter_freq_hz(config);
 
   double input_nyquist = input_rate / 2.0;
-  if (max_filter_freq_hz > input_nyquist) {
+  if (max_filter_freq_hz >= input_nyquist) {
     log_error(
         "Filter configuration is incompatible with the input sample rate.");
     log_error(
-        "The specified filter chain extends to %.15g Hz, but the input rate "
-        "of %.15g Hz can only support frequencies up to %.15g Hz.",
-        max_filter_freq_hz, input_rate, input_nyquist);
+        "The specified filter chain extends to %.15g Hz, which must be "
+        "strictly below the input Nyquist frequency of %.15g Hz (rate %.15g Hz).",
+        max_filter_freq_hz, input_nyquist, input_rate);
     return false;
   }
 
@@ -112,17 +112,28 @@ static bool _configure_filter_stage(AppConfig *config, AppContext *app) {
   if (output_sample_rate < input_rate) {
     double output_nyquist = output_sample_rate / 2.0;
 
-    if (max_filter_freq_hz <= output_nyquist) {
+    if (max_filter_freq_hz < output_nyquist) {
       // It's safe and more efficient to filter after resampling.
       log_debug("Filter will be applied efficiently after resampling to avoid "
                 "excessive CPU usage.");
       config->dsp.filter.apply_post_resample = true;
     } else {
-      log_info("Filter cutoff (%.15g Hz) exceeds output Nyquist (%.15g Hz). "
-               "Applying filter before resampling.",
+      log_info("Filter cutoff (%.15g Hz) meets or exceeds output Nyquist "
+               "(%.15g Hz). Applying filter before resampling.",
                max_filter_freq_hz, output_nyquist);
       config->dsp.filter.apply_post_resample = false;
     }
+  }
+
+  double active_rate = config->dsp.filter.apply_post_resample
+                           ? output_sample_rate
+                           : input_rate;
+  if (config->dsp.filter.args.transition_width > 0.0f &&
+      (double)config->dsp.filter.args.transition_width >= (active_rate / 2.0)) {
+    log_error("Requested --transition-width (%.15g Hz) must be strictly less "
+              "than half the active filter sample rate (%.15g Hz).",
+              config->dsp.filter.args.transition_width, active_rate / 2.0);
+    return false;
   }
   return true;
 }
@@ -172,8 +183,12 @@ _generate_base_lowpass_taps(unsigned int taps_length, float half_bw_norm,
   if (!real_taps)
     return NULL;
   memset(real_taps, 0, taps_length * sizeof(float));
-  liquid_firdes_kaiser(taps_length, half_bw_norm, attenuation_db, 0.0f,
-                       real_taps);
+  if (liquid_firdes_kaiser(taps_length, half_bw_norm, attenuation_db, 0.0f,
+                           real_taps) != LIQUID_OK) {
+    log_error("liquid_firdes_kaiser failed (taps=%u, fc=%.6f, atten=%.1f dB).",
+              taps_length, half_bw_norm, attenuation_db);
+    return NULL;
+  }
   _normalize_filter_dc_gain(real_taps, taps_length);
 
   liquid_float_complex *complex_taps = (liquid_float_complex *)mem_arena_alloc(
@@ -188,21 +203,18 @@ _generate_base_lowpass_taps(unsigned int taps_length, float half_bw_norm,
 }
 
 static void _apply_complex_nco_shift(liquid_float_complex *taps,
-                                     unsigned int taps_length, float fc_norm) {
-  nco_crcf shifter = nco_crcf_create(LIQUID_NCO);
-  nco_crcf_set_frequency(shifter, 2.0f * M_PI * fc_norm);
-
-  // Critical DSP Fix: Set initial phase so the center tap has 0 phase offset.
-  float m_idx = (float)(taps_length - 1) / 2.0f;
-  nco_crcf_set_phase(shifter, -(2.0f * M_PI * fc_norm) * m_idx);
+                                     unsigned int taps_length, double fc_norm) {
+  // Exact double-precision complex modulation centered on the middle tap so
+  // center-tap phase is bit-for-bit 0 and stopband/notch depth is preserved
+  // up to 144-150 dB without LUT quantization or float32 phase drift.
+  double center_index = 0.5 * (double)(taps_length - 1);
+  double two_pi_fc = 2.0 * M_PI * fc_norm;
 
   for (unsigned int k = 0; k < taps_length; k++) {
-    liquid_float_complex shift_val;
-    nco_crcf_cexpf(shifter, &shift_val);
+    double angle = two_pi_fc * ((double)k - center_index);
+    liquid_float_complex shift_val = (float)cos(angle) + (float)sin(angle) * I;
     taps[k] *= shift_val;
-    nco_crcf_step(shifter);
   }
-  nco_crcf_destroy(shifter);
 }
 
 static void _invert_to_highpass_or_notch(liquid_float_complex *taps,
@@ -266,8 +278,11 @@ static unsigned int _compute_stage_taps(const AppConfig *config,
     tw_hz = 1.0f;
 
   float atten = config->dsp.filter.args.attenuation;
-  unsigned int taps =
-      estimate_req_filter_len(tw_hz / (float)sample_rate, atten);
+  float normalized_tw = tw_hz / (float)sample_rate;
+  if (normalized_tw >= 0.49f) {
+    normalized_tw = 0.49f;
+  }
+  unsigned int taps = estimate_req_filter_len(normalized_tw, atten);
   if (taps % 2 == 0)
     taps++;
   if (taps < FILTER_MINIMUM_TAPS)
@@ -360,7 +375,7 @@ _compound_filter_stages(AppConfig *config, double sample_rate,
 
     if (is_complex) {
       _apply_complex_nco_shift(current_taps, current_taps_length,
-                               request->freq1_hz / (float)sample_rate);
+                               (double)request->freq1_hz / sample_rate);
     }
 
     if (request->type == FILTER_TYPE_HIGHPASS ||
@@ -639,18 +654,34 @@ static const struct argparse_option *dsp_filter_get_cli_options(int *count) {
 
 static bool parse_start_end_string(const char *input_str, const char *arg_name,
                                    float *out_start, float *out_end) {
-  char start_buffer[128], end_buffer[128];
-  if (sscanf(input_str, "%127[^:]:%127s", start_buffer, end_buffer) != 2) {
+  if (!input_str) {
+    return false;
+  }
+  const char *colon = strchr(input_str, ':');
+  if (!colon || colon == input_str || *(colon + 1) == '\0' ||
+      strchr(colon + 1, ':') != NULL) {
     log_error(
         "Invalid format for %s. Expected 'start_freq:end_freq'. Found '%s'.",
         arg_name, input_str);
     return false;
   }
-  char *endptr1;
-  char *endptr2;
+
+  size_t start_len = (size_t)(colon - input_str);
+  char start_buffer[128];
+  if (start_len >= sizeof(start_buffer)) {
+    log_error("Value too long in %s argument: '%s'.", arg_name, input_str);
+    return false;
+  }
+  memcpy(start_buffer, input_str, start_len);
+  start_buffer[start_len] = '\0';
+
+  char *endptr1 = NULL;
+  char *endptr2 = NULL;
   *out_start = strtof(start_buffer, &endptr1);
-  *out_end = strtof(end_buffer, &endptr2);
-  if (*endptr1 != '\0' || *endptr2 != '\0') {
+  *out_end = strtof(colon + 1, &endptr2);
+  if (endptr1 == start_buffer || *endptr1 != '\0' || endptr2 == (colon + 1) ||
+      *endptr2 != '\0' || !utility_is_finite_f32(*out_start) ||
+      !utility_is_finite_f32(*out_end)) {
     log_fatal("Invalid numerical value in %s argument. Could not parse '%s'.",
               arg_name, input_str);
     return false;
@@ -713,15 +744,17 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
 
     config->dsp.filter.count = 0;
     for (int i = 0; i < FILTER_MAX_CHAIN; i++) {
-      if (config->dsp.filter.args.lowpass[i] < 0.0f) {
-        log_error("--lowpass frequency must be a positive value.");
+      if (!utility_is_finite_f32(config->dsp.filter.args.lowpass[i]) ||
+          config->dsp.filter.args.lowpass[i] < 0.0f) {
+        log_error("--lowpass frequency must be a finite positive value.");
         return false;
       }
       if (config->dsp.filter.args.lowpass[i] > 0.0f)
         add_filter_request(config, FILTER_TYPE_LOWPASS,
                            config->dsp.filter.args.lowpass[i], 0.0f);
-      if (config->dsp.filter.args.highpass[i] < 0.0f) {
-        log_error("--highpass frequency must be a positive value.");
+      if (!utility_is_finite_f32(config->dsp.filter.args.highpass[i]) ||
+          config->dsp.filter.args.highpass[i] < 0.0f) {
+        log_error("--highpass frequency must be a finite positive value.");
         return false;
       }
       if (config->dsp.filter.args.highpass[i] > 0.0f)
@@ -747,8 +780,9 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
       }
     }
 
-    if (config->dsp.filter.args.transition_width < 0.0f) {
-      log_error("--transition-width must be a positive value.");
+    if (!utility_is_finite_f32(config->dsp.filter.args.transition_width) ||
+        config->dsp.filter.args.transition_width < 0.0f) {
+      log_error("--transition-width must be a finite positive value.");
       return false;
     }
     if (config->dsp.filter.args.transition_width > 0.0f &&
@@ -766,9 +800,9 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
                config->dsp.filter.args.taps, config->dsp.filter.args.taps + 1);
       config->dsp.filter.args.taps++;
     }
-    if (config->dsp.filter.args.attenuation <= 0.0f &&
-        config->dsp.filter.args.attenuation != 0.0f) {
-      log_error("--attenuation must be a positive value.");
+    if (!utility_is_finite_f32(config->dsp.filter.args.attenuation) ||
+        config->dsp.filter.args.attenuation < 0.0f) {
+      log_error("--attenuation must be a finite positive value.");
       return false;
     }
     if (config->dsp.filter.args.attenuation == 0.0f) {
@@ -776,13 +810,18 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
       const Module *in_mod =
           module_get(config->input_module.name, MODULE_TYPE_INPUT);
       if (in_mod) {
-        resolved_attenuation =
-            (in_mod->default_filter_attenuation_db > 0.0f)
-                ? in_mod->default_filter_attenuation_db
-                : (get_format_info_by_enum(config->output_sample_format.format)
-                       ? get_format_info_by_enum(config->output_sample_format.format)
-                             ->default_filter_attenuation_db
-                       : 60.0f);
+        if (in_mod->default_filter_attenuation_db > 0.0f) {
+          resolved_attenuation = in_mod->default_filter_attenuation_db;
+        } else {
+          SampleFormat ref_format =
+              (config->output_module.payload == PAYLOAD_AUDIO)
+                  ? config->baseband_sample_format.format
+                  : config->output_sample_format.format;
+          const SampleFormatInfo *fmt_info =
+              get_format_info_by_enum(ref_format);
+          resolved_attenuation =
+              fmt_info ? fmt_info->default_filter_attenuation_db : 60.0f;
+        }
       }
       config->dsp.filter.args.attenuation = resolved_attenuation;
     }
@@ -1063,8 +1102,11 @@ static size_t dsp_filter_get_chunk_size(AppConfig *config) {
     return 0;
   }
 
+  double post_rate = (config->output_module.payload == PAYLOAD_AUDIO)
+                         ? config->baseband_sample_rate.rate_hz
+                         : config->output_sample_rate.rate_hz;
   double sample_rate = config->dsp.filter.apply_post_resample
-                           ? config->output_sample_rate.rate_hz
+                           ? post_rate
                            : config->input_sample_rate_hz;
   size_t estimated_taps = _estimate_combined_taps(config, sample_rate);
   return _compute_fft_block_size(config, estimated_taps);
@@ -1082,7 +1124,7 @@ static bool dsp_filter_is_active(AppContext *app, const char *stage_tag) {
     float max_filter_freq_hz = _get_max_filter_freq_hz(config);
     config->dsp.filter.apply_post_resample =
         (output_sample_rate < input_rate) &&
-        (max_filter_freq_hz <= (output_sample_rate / 2.0));
+        (max_filter_freq_hz < (output_sample_rate / 2.0));
   }
 
   if (stage_tag && strcmp(stage_tag, "pre") == 0) {

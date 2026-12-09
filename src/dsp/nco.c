@@ -9,6 +9,7 @@
 #include "module.h"
 #include "module_registry.h"
 #include "process_chain_types.h"
+#include "utilities.h"
 #include <liquid.h>
 #include <math.h>
 #include <stdio.h>
@@ -46,8 +47,13 @@ static void *nco_create(AppConfig *config, AppContext *app) {
   state->post_resample_nco = NULL;
 
   state->nco_shift_hz = app->dsp.nco_shift_hz;
-  if (state->nco_shift_hz == 0.0 && config->dsp.frequency_shift_hz != 0.0f) {
+  if (state->nco_shift_hz == 0.0 && config->dsp.frequency_shift_hz != 0.0) {
     state->nco_shift_hz = config->dsp.frequency_shift_hz;
+  }
+
+  if (!utility_is_finite_f64(state->nco_shift_hz)) {
+    log_error("Invalid non-finite frequency shift value.");
+    return NULL;
   }
 
   // Now that the final shift value is resolved, validate dependent options.
@@ -73,7 +79,7 @@ static void *nco_create(AppConfig *config, AppContext *app) {
       log_error("This will cause aliasing and images.");
       return NULL;
     }
-    state->pre_resample_nco = nco_crcf_create(LIQUID_NCO);
+    state->pre_resample_nco = nco_crcf_create(LIQUID_VCO);
     if (!state->pre_resample_nco) {
       log_error("Failed to create pre-resample NCO.");
       return NULL;
@@ -95,7 +101,7 @@ static void *nco_create(AppConfig *config, AppContext *app) {
       nco_destroy_ncos(state);
       return NULL;
     }
-    state->post_resample_nco = nco_crcf_create(LIQUID_NCO);
+    state->post_resample_nco = nco_crcf_create(LIQUID_VCO);
     if (!state->post_resample_nco) {
       log_error("Failed to create post-resample NCO.");
       nco_destroy_ncos(state);
@@ -106,6 +112,7 @@ static void *nco_create(AppConfig *config, AppContext *app) {
     nco_crcf_set_frequency(state->post_resample_nco, nco_freq_rad_per_sample);
   }
 
+  app->dsp.nco_shift_hz = state->nco_shift_hz;
   return state;
 }
 
@@ -161,9 +168,12 @@ static void *dsp_nco_init(ModuleContext *ctx, double input_rate,
   (void)target_output_rate;
   *out_rate = input_rate;
   AppConfig *config = (AppConfig *)ctx->config;
-  log_info("Enabled (Shift: %.0f Hz, NCO: %.0f Hz)",
-           config->dsp.frequency_shift_hz, ctx->app->dsp.nco_shift_hz);
-  return nco_create(config, ctx->app);
+  void *state = nco_create(config, ctx->app);
+  if (state) {
+    log_info("Enabled (Shift: %.0f Hz, NCO: %.0f Hz)",
+             config->dsp.frequency_shift_hz, ctx->app->dsp.nco_shift_hz);
+  }
+  return state;
 }
 
 static SampleChunk *dsp_nco_process(void *state, SampleChunk *chunk) {
@@ -221,10 +231,18 @@ static const struct argparse_option *dsp_nco_get_cli_options(int *count) {
 }
 
 static bool dsp_nco_validate_options(struct AppContext *app) {
+  if (!utility_is_finite_f64(s_frequency_shift_hz)) {
+    log_error("Invalid non-finite value for --freq-shift.");
+    return false;
+  }
   if (app && app->config) {
     AppConfig *config = (AppConfig *)app->config;
     if (s_frequency_shift_hz != 0.0) {
       config->dsp.frequency_shift_hz = s_frequency_shift_hz;
+    }
+    if (!utility_is_finite_f64(config->dsp.frequency_shift_hz)) {
+      log_error("Invalid non-finite frequency shift in configuration.");
+      return false;
     }
     if (s_shift_after_resample) {
       config->dsp.shift_after_resample = true;

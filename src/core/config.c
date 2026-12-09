@@ -91,7 +91,8 @@ bool validate_option_combinations(AppConfig *config) {
 
   if (config->dsp.output_agc.enable) {
     if (config->dsp.output_agc.target_level != 0.0f) {
-      if (config->dsp.output_agc.target_level <= 0.0f ||
+      if (!utility_is_finite_f32(config->dsp.output_agc.target_level) ||
+          config->dsp.output_agc.target_level <= 0.0f ||
           config->dsp.output_agc.target_level > 1.0f) {
         log_error("Invalid AGC target level %.2f. Must be between 0.0 and 1.0.",
                   config->dsp.output_agc.target_level);
@@ -106,7 +107,8 @@ bool validate_option_combinations(AppConfig *config) {
   }
   if (config->dsp.baseband_agc.enable) {
     if (config->dsp.baseband_agc.target_level != 0.0f) {
-      if (config->dsp.baseband_agc.target_level <= 0.0f ||
+      if (!utility_is_finite_f32(config->dsp.baseband_agc.target_level) ||
+          config->dsp.baseband_agc.target_level <= 0.0f ||
           config->dsp.baseband_agc.target_level > 1.0f) {
         log_error("Invalid AGC target level %.2f. Must be between 0.0 and 1.0.",
                   config->dsp.baseband_agc.target_level);

@@ -9,6 +9,7 @@
 #include "module.h"
 #include "module_registry.h"
 #include "process_chain_types.h"
+#include "utilities.h"
 #include <liquid.h>
 #include <math.h>
 #include <stdlib.h>
@@ -33,23 +34,27 @@ static void *dc_block_initialize(ModuleContext *context, double input_rate,
     return NULL;
   }
 
-  if (config->input_sample_rate_hz <= 0.0) {
-    log_error("Cannot initialize with invalid sample rate.");
+  if (!utility_is_finite_f64(input_rate) || input_rate <= 0.0) {
+    log_error("Cannot initialize DC block with invalid sample rate (%.15g Hz).",
+              input_rate);
     return NULL;
   }
 
-  float normalized_alpha =
-      (float)(2.0 * M_PI * DC_BLOCK_CUTOFF_HZ / config->input_sample_rate_hz);
-
-  if (normalized_alpha <= 0.0f) {
-    log_error("Calculated normalized alpha (%.6f) is invalid.",
-              normalized_alpha);
+  double alpha_d = (2.0 * M_PI * (double)DC_BLOCK_CUTOFF_HZ) / input_rate;
+  if (!utility_is_finite_f64(alpha_d) || alpha_d <= 0.0) {
+    log_error("Calculated DC block normalized alpha (%.6f) is invalid.",
+              alpha_d);
     return NULL;
   }
-  if (normalized_alpha > 1.0f) {
-    log_warn("Calculated normalized alpha (%.6f) is very large.",
-             normalized_alpha);
+  // liquid-dsp iirfilt_crcf_create_dc_blocker computes gain = sqrtf(1 - alpha):
+  // alpha >= 1.0 produces digital silence or NaN. Clamp safely below 1.0.
+  if (alpha_d >= 0.5) {
+    log_warn("DC block alpha (%.6f) is too high for %.15g Hz sample rate; "
+             "clamping to 0.5.",
+             alpha_d, input_rate);
+    alpha_d = 0.5;
   }
+  float normalized_alpha = (float)alpha_d;
 
   iirfilt_crcf filter = iirfilt_crcf_create_dc_blocker(normalized_alpha);
   if (!filter) {

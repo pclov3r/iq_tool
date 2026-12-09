@@ -56,6 +56,7 @@
 #include "module.h"
 #include "module_registry.h"
 #include "process_chain_types.h"
+#include "utilities.h"
 #include <math.h>
 
 // --- Default Configuration ---
@@ -301,6 +302,11 @@ static const struct argparse_option *dsp_agc_get_cli_options(int *count) {
 }
 
 static bool dsp_agc_validate_options(struct AppContext *app) {
+  if (!utility_is_finite_f32(s_baseband_agc_target) ||
+      !utility_is_finite_f32(s_output_agc_target)) {
+    log_error("Invalid non-finite AGC target level.");
+    return false;
+  }
   if (app && app->config) {
     AppConfig *config = (AppConfig *)app->config;
     if (s_baseband_agc) {

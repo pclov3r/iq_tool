@@ -15,6 +15,7 @@
 typedef struct ResamplerState {
   msresamp_crcf resamp;
   double target_rate;
+  size_t max_output_samples;
 } ResamplerState;
 
 // === DSP Module Interface Implementation ===
@@ -43,6 +44,7 @@ static void *dsp_resampler_init(ModuleContext *ctx, double input_rate,
   }
   state->resamp = q;
   state->target_rate = target_output_rate;
+  state->max_output_samples = ctx->app->process_chain.alloc_size_samples;
   return state;
 }
 
@@ -59,9 +61,45 @@ static SampleChunk *dsp_resampler_process(void *state, SampleChunk *chunk) {
   ComplexFloat *out_buffer = (chunk->current_buffer == chunk->ping_buffer)
                                  ? chunk->pong_buffer
                                  : chunk->ping_buffer;
-  msresamp_crcf_execute(
-      resampler->resamp, (liquid_float_complex *)chunk->current_buffer,
-      chunk->frames_read, (liquid_float_complex *)out_buffer, &out_frames);
+  if (chunk->frames_read > 0) {
+    msresamp_crcf_execute(
+        resampler->resamp, (liquid_float_complex *)chunk->current_buffer,
+        chunk->frames_read, (liquid_float_complex *)out_buffer, &out_frames);
+  }
+
+  if (chunk->state == CHUNK_STATE_END_OF_STREAM &&
+      resampler->max_output_samples > (size_t)out_frames) {
+    // Flush internal multi-stage filter group delay (msresamp_crcf_get_delay
+    // reports delay in input samples) without exceeding chunk capacity.
+    float delay_f = msresamp_crcf_get_delay(resampler->resamp);
+    unsigned int flush_remaining =
+        (delay_f > 0.0f) ? (unsigned int)ceilf(delay_f) : 0U;
+    liquid_float_complex zero_batch[64] = {0};
+
+    while (flush_remaining > 0) {
+      unsigned int batch = (flush_remaining > 64U) ? 64U : flush_remaining;
+      unsigned int expected_out =
+          msresamp_crcf_get_num_output(resampler->resamp, batch);
+      size_t capacity_left = resampler->max_output_samples - (size_t)out_frames;
+      if ((size_t)expected_out > capacity_left) {
+        if (batch == 1U) {
+          break;
+        }
+        batch = 1U;
+        expected_out = msresamp_crcf_get_num_output(resampler->resamp, 1U);
+        if ((size_t)expected_out > capacity_left) {
+          break;
+        }
+      }
+      unsigned int written = 0;
+      msresamp_crcf_execute(resampler->resamp, zero_batch, batch,
+                            (liquid_float_complex *)(out_buffer + out_frames),
+                            &written);
+      out_frames += written;
+      flush_remaining -= batch;
+    }
+  }
+
   chunk->frames_to_write = out_frames;
   chunk->current_buffer = out_buffer;
   chunk->sample_rate = resampler->target_rate;
