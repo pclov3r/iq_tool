@@ -6,6 +6,7 @@
 #define MEM_ARENA_H_
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -44,7 +45,7 @@ typedef struct MemoryArena {
   size_t
       total_allocated;  ///< Total bytes currently allocated across all blocks.
   pthread_mutex_t lock; ///< Mutex ensuring thread-safe allocation and growth.
-  MemoryArenaState state; ///< Explicit lifecycle state.
+  atomic_int state;     ///< Explicit atomic lifecycle state (MemoryArenaState).
 } MemoryArena;
 
 // --- Function Declarations ---

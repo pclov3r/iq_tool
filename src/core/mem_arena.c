@@ -33,7 +33,7 @@ static ArenaBlock *create_arena_block(size_t capacity) {
       (capacity + MEM_ARENA_ALIGNMENT - 1) & ~(MEM_ARENA_ALIGNMENT - 1);
   size_t total_bytes = header_size + aligned_capacity;
 
-  void *raw_memory = aligned_alloc(MEM_ARENA_ALIGNMENT, total_bytes);
+  void *raw_memory = platform_aligned_alloc(MEM_ARENA_ALIGNMENT, total_bytes);
   if (!raw_memory) {
     return NULL;
   }
@@ -47,7 +47,7 @@ static ArenaBlock *create_arena_block(size_t capacity) {
 
 static void free_arena_block(ArenaBlock *block) {
   if (block) {
-    aligned_free(block);
+    platform_aligned_free(block);
   }
 }
 
@@ -94,7 +94,8 @@ bool mem_arena_init(MemoryArena *arena) {
   arena->total_allocated = 0;
   arena->first_block = NULL;
   arena->current_block = NULL;
-  arena->state = MEM_ARENA_STATE_UNINITIALIZED;
+  atomic_store_explicit(&arena->state, MEM_ARENA_STATE_UNINITIALIZED,
+                        memory_order_relaxed);
 
   // Allocate initial 32 MB chunk immediately
   ArenaBlock *first_block = create_arena_block(arena->default_chunk_size);
@@ -102,14 +103,16 @@ bool mem_arena_init(MemoryArena *arena) {
     log_fatal("Failed to allocate initial memory arena block (%zu bytes).",
               arena->default_chunk_size);
     pthread_mutex_destroy(&arena->lock);
-    arena->state = MEM_ARENA_STATE_DESTROYED;
+    atomic_store_explicit(&arena->state, MEM_ARENA_STATE_DESTROYED,
+                          memory_order_release);
     return false;
   }
 
   arena->first_block = first_block;
   arena->current_block = first_block;
   arena->total_allocated = first_block->capacity;
-  arena->state = MEM_ARENA_STATE_ACTIVE;
+  atomic_store_explicit(&arena->state, MEM_ARENA_STATE_ACTIVE,
+                        memory_order_release);
 
   log_debug("Memory arena initialized: %zu MB (limit: %zu MB)",
             arena->total_allocated / (1024 * 1024),
@@ -121,19 +124,24 @@ bool mem_arena_init(MemoryArena *arena) {
 void *mem_arena_alloc(MemoryArena *arena, size_t size, bool zero_memory) {
   if (!arena || size == 0 || size > SIZE_MAX - (MEM_ARENA_ALIGNMENT - 1))
     return NULL;
+  if (atomic_load_explicit(&arena->state, memory_order_acquire) !=
+      MEM_ARENA_STATE_ACTIVE)
+    return NULL;
 
   size_t aligned_size =
       (size + MEM_ARENA_ALIGNMENT - 1) & ~(MEM_ARENA_ALIGNMENT - 1);
 
   pthread_mutex_lock(&arena->lock);
-  if (arena->state != MEM_ARENA_STATE_ACTIVE) {
+  if (atomic_load_explicit(&arena->state, memory_order_acquire) !=
+      MEM_ARENA_STATE_ACTIVE) {
     pthread_mutex_unlock(&arena->lock);
     return NULL;
   }
 
-  // Fast path: current block has enough space
-  if (arena->current_block && (arena->current_block->offset + aligned_size <=
-                               arena->current_block->capacity)) {
+  // Fast path: current block has enough space (overflow-safe subtraction)
+  if (arena->current_block &&
+      aligned_size <=
+          (arena->current_block->capacity - arena->current_block->offset)) {
     void *ptr =
         (char *)arena->current_block->memory + arena->current_block->offset;
     arena->current_block->offset += aligned_size;
@@ -150,9 +158,10 @@ void *mem_arena_alloc(MemoryArena *arena, size_t size, bool zero_memory) {
                             ? aligned_size
                             : arena->default_chunk_size;
 
-  // Check hard cap
+  // Check hard cap (overflow-safe subtraction)
   if (arena->max_capacity > 0 &&
-      (arena->total_allocated + new_capacity > arena->max_capacity)) {
+      (arena->total_allocated >= arena->max_capacity ||
+       new_capacity > arena->max_capacity - arena->total_allocated)) {
     log_error("Memory arena exhausted maximum capacity limit (%zu bytes). "
               "Allocated: %zu bytes, Requested chunk: %zu bytes.",
               arena->max_capacity, arena->total_allocated, new_capacity);
@@ -235,11 +244,13 @@ char *mem_arena_strdup(MemoryArena *arena, const char *source_string) {
 }
 
 void mem_arena_destroy(MemoryArena *arena) {
-  if (!arena)
+  if (!arena || atomic_load_explicit(&arena->state, memory_order_acquire) !=
+                    MEM_ARENA_STATE_ACTIVE)
     return;
 
   pthread_mutex_lock(&arena->lock);
-  if (arena->state != MEM_ARENA_STATE_ACTIVE) {
+  if (atomic_load_explicit(&arena->state, memory_order_acquire) !=
+      MEM_ARENA_STATE_ACTIVE) {
     pthread_mutex_unlock(&arena->lock);
     return;
   }
@@ -253,7 +264,8 @@ void mem_arena_destroy(MemoryArena *arena) {
   arena->current_block = NULL;
   arena->total_allocated = 0;
   arena->max_capacity = 0;
-  arena->state = MEM_ARENA_STATE_DESTROYED;
+  atomic_store_explicit(&arena->state, MEM_ARENA_STATE_DESTROYED,
+                        memory_order_release);
   pthread_mutex_unlock(&arena->lock);
   pthread_mutex_destroy(&arena->lock);
 }

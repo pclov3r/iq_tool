@@ -36,6 +36,36 @@
 #include <unistd.h>
 #endif
 
+// --- Aligned Memory Allocation ---
+
+void *platform_aligned_alloc(size_t alignment, size_t size) {
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0 || size == 0) {
+    return NULL;
+  }
+#ifdef _WIN32
+  return _aligned_malloc(size, alignment);
+#else
+  if (alignment < sizeof(void *)) {
+    alignment = sizeof(void *);
+  }
+  void *ptr = NULL;
+  if (posix_memalign(&ptr, alignment, size) != 0) {
+    return NULL;
+  }
+  return ptr;
+#endif
+}
+
+void platform_aligned_free(void *ptr) {
+  if (!ptr)
+    return;
+#ifdef _WIN32
+  _aligned_free(ptr);
+#else
+  free(ptr);
+#endif
+}
+
 // --- Timing & Execution Delay ---
 
 void platform_sleep(unsigned int duration_ms) {
@@ -93,7 +123,8 @@ void platform_sleep_us(unsigned int duration_us) {
   if (duration_us == 0) {
     Sleep(0);
   } else {
-    Sleep((DWORD)((duration_us + 999) / 1000));
+    unsigned int ms = (duration_us / 1000U) + ((duration_us % 1000U) ? 1U : 0U);
+    Sleep((DWORD)ms);
   }
 #else
   struct timespec timeout;
@@ -186,11 +217,31 @@ void platform_write_stderr(const char *buffer, size_t len) {
 #ifdef _WIN32
   HANDLE hStdErr = GetStdHandle(STD_ERROR_HANDLE);
   if (hStdErr != INVALID_HANDLE_VALUE && hStdErr != NULL) {
-    DWORD written;
-    WriteFile(hStdErr, buffer, (DWORD)len, &written, NULL);
+    size_t offset = 0;
+    while (offset < len) {
+      size_t remaining = len - offset;
+      DWORD chunk = (remaining > (size_t)UINT32_MAX) ? UINT32_MAX
+                                                     : (DWORD)remaining;
+      DWORD written = 0;
+      if (!WriteFile(hStdErr, buffer + offset, chunk, &written, NULL) ||
+          written == 0) {
+        break;
+      }
+      offset += (size_t)written;
+    }
   }
 #else
-  (void)write(STDERR_FILENO, buffer, len);
+  size_t offset = 0;
+  while (offset < len) {
+    ssize_t written = write(STDERR_FILENO, buffer + offset, len - offset);
+    if (written > 0) {
+      offset += (size_t)written;
+    } else if (written < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
 #endif
 }
 
@@ -212,7 +263,7 @@ FILE *platform_fopen(const char *path, const char *mode) {
 }
 
 FILE *platform_file_open_read(const char *path) {
-  return platform_fopen(path, "r");
+  return platform_fopen(path, "rb");
 }
 
 FILE *platform_file_open_write(const char *path) {
@@ -251,6 +302,31 @@ int64_t platform_file_size(const char *path) {
 #endif
 }
 
+#ifdef _WIN32
+static bool platform_win_get_resolved_attrs(const wchar_t *path_w,
+                                            DWORD *out_attrs) {
+  DWORD attrs = GetFileAttributesW(path_w);
+  if (attrs == INVALID_FILE_ATTRIBUTES)
+    return false;
+  if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+    HANDLE hFile = CreateFileW(
+        path_w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+      return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(hFile, &info);
+    CloseHandle(hFile);
+    if (!ok)
+      return false;
+    *out_attrs = info.dwFileAttributes;
+    return true;
+  }
+  *out_attrs = attrs;
+  return true;
+}
+#endif
+
 bool platform_is_file(const char *path) {
   if (!path || *path == '\0')
     return false;
@@ -259,14 +335,13 @@ bool platform_is_file(const char *path) {
   if (MultiByteToWideChar(CP_UTF8, 0, path, -1, path_w, APP_MAX_PATH_BUFFER) <=
       0)
     return false;
-  DWORD attrs = GetFileAttributesW(path_w);
-  if (attrs == INVALID_FILE_ATTRIBUTES)
+  DWORD attrs = 0;
+  if (!platform_win_get_resolved_attrs(path_w, &attrs))
     return false;
-  return !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-         !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+  return (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 #else
   struct stat st;
-  if (lstat(path, &st) != 0)
+  if (stat(path, &st) != 0)
     return false;
   return S_ISREG(st.st_mode);
 #endif
@@ -280,13 +355,13 @@ bool platform_is_directory(const char *path) {
   if (MultiByteToWideChar(CP_UTF8, 0, path, -1, path_w, APP_MAX_PATH_BUFFER) <=
       0)
     return false;
-  DWORD attrs = GetFileAttributesW(path_w);
-  if (attrs == INVALID_FILE_ATTRIBUTES)
+  DWORD attrs = 0;
+  if (!platform_win_get_resolved_attrs(path_w, &attrs))
     return false;
   return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 #else
   struct stat st;
-  if (lstat(path, &st) != 0)
+  if (stat(path, &st) != 0)
     return false;
   return S_ISDIR(st.st_mode);
 #endif
@@ -296,10 +371,12 @@ const char *platform_get_basename(const char *path) {
   if (!path)
     return NULL;
   const char *last_sep = strrchr(path, '/');
+#ifdef _WIN32
   const char *last_backslash = strrchr(path, '\\');
   if (last_backslash && (!last_sep || last_backslash > last_sep)) {
     last_sep = last_backslash;
   }
+#endif
   return last_sep ? (last_sep + 1) : path;
 }
 
@@ -465,35 +542,31 @@ void platform_set_thread_priority(ThreadPriority priority,
 #if defined(__linux__) && defined(SYS_gettid)
   pid_t tid = (pid_t)syscall(SYS_gettid);
   nice_ok = (setpriority(PRIO_PROCESS, (id_t)tid, nice_val) == 0);
-#elif defined(__APPLE__) && defined(PRIO_DARWIN_THREAD)
-  nice_ok = (setpriority(PRIO_DARWIN_THREAD, 0, nice_val) == 0);
 #elif defined(__FreeBSD__)
   nice_ok = (setpriority(PRIO_PROCESS, (id_t)pthread_getthreadid_np(),
                          nice_val) == 0);
 #else
+  // Note: macOS PRIO_DARWIN_THREAD only accepts 0 or PRIO_DARWIN_BG (not
+  // negative nice values), so nice elevation is not supported on Darwin.
   (void)nice_val;
 #endif
 
   if (nice_ok) {
     if (has_name) {
-      log_debug("Set '%s' thread scheduling priority to %s.", thread_name,
-                prio_desc);
+      log_debug("Set '%s' thread scheduling priority via nice fallback "
+                "(nice=%d; %s unavailable).",
+                thread_name, nice_val, prio_desc);
     } else {
-      log_debug("Set thread scheduling priority to %s.", prio_desc);
+      log_debug("Set thread scheduling priority via nice fallback "
+                "(nice=%d; %s unavailable).",
+                nice_val, prio_desc);
     }
     return;
   }
 
   // 3. Both failed - print a single, clean warning
   char err_buf[128];
-#if defined(_GNU_SOURCE) && defined(__GLIBC__)
-  const char *err_msg = strerror_r(fifo_err, err_buf, sizeof(err_buf));
-#else
-  if (strerror_r(fifo_err, err_buf, sizeof(err_buf)) != 0) {
-    snprintf(err_buf, sizeof(err_buf), "Error %d", fifo_err);
-  }
-  const char *err_msg = err_buf;
-#endif
+  const char *err_msg = platform_strerror(fifo_err, err_buf, sizeof(err_buf));
 
   if (has_name) {
     log_warn("Failed to elevate '%s' thread scheduling priority to %s: %s",
@@ -604,7 +677,12 @@ bool platform_get_executable_dir(char *buffer, size_t buffer_size) {
   }
   wchar_t *last_slash = wcsrchr(w_path, L'\\');
   if (last_slash) {
-    *last_slash = L'\0';
+    if (last_slash == w_path ||
+        (last_slash == w_path + 2 && w_path[1] == L':')) {
+      last_slash[1] = L'\0';
+    } else {
+      *last_slash = L'\0';
+    }
   } else {
     wcsncpy(w_path, L".", APP_MAX_PATH_BUFFER);
     w_path[APP_MAX_PATH_BUFFER - 1] = L'\0';
@@ -621,15 +699,23 @@ bool platform_get_executable_dir(char *buffer, size_t buffer_size) {
 #else // !_WIN32
 
 bool platform_get_executable_dir(char *buffer, size_t buffer_size) {
-  if (!buffer || buffer_size == 0)
+  if (!buffer || buffer_size < 2)
     return false;
 
   ssize_t len = readlink("/proc/self/exe", buffer, buffer_size - 1);
+  if (len == (ssize_t)(buffer_size - 1)) {
+    log_error("Executable path exceeds buffer size.");
+    return false;
+  }
   if (len > 0) {
     buffer[len] = '\0';
     char *last_slash = strrchr(buffer, '/');
     if (last_slash) {
-      *last_slash = '\0';
+      if (last_slash == buffer) {
+        buffer[1] = '\0';
+      } else {
+        *last_slash = '\0';
+      }
       return true;
     }
   }
@@ -661,14 +747,41 @@ char *platform_resolve_input_path(const char *path, struct MemoryArena *arena) {
 
 char *platform_resolve_output_path(const char *path,
                                    struct MemoryArena *arena) {
-  if (!path || !arena)
+  if (!path || path[0] == '\0' || !arena)
     return NULL;
+
+  size_t path_len = strlen(path);
+  if (path[path_len - 1] == '/' || path[path_len - 1] == '\\') {
+    log_error("Output path cannot be a directory: %s", path);
+    return NULL;
+  }
+
+  const char *base = platform_get_basename(path);
+  if (!base || base[0] == '\0' || strcmp(base, ".") == 0 ||
+      strcmp(base, "..") == 0) {
+    log_error("Output path must specify a filename: %s", path);
+    return NULL;
+  }
 
   wchar_t path_w[APP_MAX_PATH_BUFFER];
   char utf8_path[APP_MAX_PATH_BUFFER];
   if (!get_absolute_path_windows(path, path_w, APP_MAX_PATH_BUFFER, utf8_path,
                                  APP_MAX_PATH_BUFFER))
     return NULL;
+
+  wchar_t parent_dir_w[APP_MAX_PATH_BUFFER];
+  wcsncpy(parent_dir_w, path_w, APP_MAX_PATH_BUFFER - 1);
+  parent_dir_w[APP_MAX_PATH_BUFFER - 1] = L'\0';
+  if (SUCCEEDED(PathCchRemoveFileSpec(parent_dir_w, APP_MAX_PATH_BUFFER)) &&
+      parent_dir_w[0] != L'\0') {
+    char parent_dir_utf8[APP_MAX_PATH_BUFFER];
+    if (WideCharToMultiByte(CP_UTF8, 0, parent_dir_w, -1, parent_dir_utf8,
+                            APP_MAX_PATH_BUFFER, NULL, NULL) <= 0 ||
+        !platform_is_directory(parent_dir_utf8)) {
+      log_error("Output directory does not exist or path is invalid: %s", path);
+      return NULL;
+    }
+  }
 
   return mem_arena_strdup(arena, utf8_path);
 }
@@ -680,14 +793,7 @@ char *platform_resolve_input_path(const char *path, struct MemoryArena *arena) {
   char resolved_input_path[PATH_MAX];
   if (realpath(path, resolved_input_path) == NULL) {
     char err_buf[128];
-#if defined(_GNU_SOURCE) && defined(__GLIBC__)
-    const char *err_msg = strerror_r(errno, err_buf, sizeof(err_buf));
-#else
-    if (strerror_r(errno, err_buf, sizeof(err_buf)) != 0) {
-      snprintf(err_buf, sizeof(err_buf), "Error %d", errno);
-    }
-    const char *err_msg = err_buf;
-#endif
+    const char *err_msg = platform_strerror(errno, err_buf, sizeof(err_buf));
     log_error("Input file not found or path is invalid: %s (%s)", path,
               err_msg);
     return NULL;
@@ -697,34 +803,45 @@ char *platform_resolve_input_path(const char *path, struct MemoryArena *arena) {
 
 char *platform_resolve_output_path(const char *path,
                                    struct MemoryArena *arena) {
-  if (!path || !arena)
+  if (!path || path[0] == '\0' || !arena)
     return NULL;
+
+  size_t path_len = strlen(path);
+  if (path[path_len - 1] == '/') {
+    log_error("Output path cannot be a directory: %s", path);
+    return NULL;
+  }
+
+  const char *base = platform_get_basename(path);
+  if (!base || base[0] == '\0' || strcmp(base, ".") == 0 ||
+      strcmp(base, "..") == 0) {
+    log_error("Output path must specify a filename: %s", path);
+    return NULL;
+  }
 
   char *path_copy_for_dirname = mem_arena_strdup(arena, path);
   if (!path_copy_for_dirname)
     return NULL;
   char *dir = dirname(path_copy_for_dirname);
-  const char *base = platform_get_basename(path);
   char resolved_dir_path[PATH_MAX];
   if (realpath(dir, resolved_dir_path) == NULL) {
     char err_buf[128];
-#if defined(_GNU_SOURCE) && defined(__GLIBC__)
-    const char *err_msg = strerror_r(errno, err_buf, sizeof(err_buf));
-#else
-    if (strerror_r(errno, err_buf, sizeof(err_buf)) != 0) {
-      snprintf(err_buf, sizeof(err_buf), "Error %d", errno);
-    }
-    const char *err_msg = err_buf;
-#endif
+    const char *err_msg = platform_strerror(errno, err_buf, sizeof(err_buf));
     log_error("Output directory does not exist or path is invalid: %s (%s)",
               dir, err_msg);
     return NULL;
   }
-  size_t final_length = strlen(resolved_dir_path) + 1 + strlen(base) + 1;
+  bool dir_is_root = (strcmp(resolved_dir_path, "/") == 0);
+  size_t final_length =
+      (dir_is_root ? 1 : strlen(resolved_dir_path) + 1) + strlen(base) + 1;
   char *resolved = (char *)mem_arena_alloc(arena, final_length, false);
   if (!resolved)
     return NULL;
-  snprintf(resolved, final_length, "%s/%s", resolved_dir_path, base);
+  if (dir_is_root) {
+    snprintf(resolved, final_length, "/%s", base);
+  } else {
+    snprintf(resolved, final_length, "%s/%s", resolved_dir_path, base);
+  }
   return resolved;
 }
 #endif
@@ -732,10 +849,18 @@ char *platform_resolve_output_path(const char *path,
 // --- Dynamic Library Loading ---
 
 void *platform_dll_load(const char *dll_path) {
+  if (!dll_path || dll_path[0] == '\0')
+    return NULL;
 #ifdef _WIN32
-  HMODULE handle = LoadLibraryA(dll_path);
+  wchar_t dll_path_w[APP_MAX_PATH_BUFFER];
+  if (MultiByteToWideChar(CP_UTF8, 0, dll_path, -1, dll_path_w,
+                          APP_MAX_PATH_BUFFER) <= 0) {
+    print_win_error("MultiByteToWideChar", GetLastError());
+    return NULL;
+  }
+  HMODULE handle = LoadLibraryW(dll_path_w);
   if (!handle) {
-    print_win_error("LoadLibraryA", GetLastError());
+    print_win_error("LoadLibraryW", GetLastError());
   }
   return (void *)handle;
 #else
@@ -786,9 +911,15 @@ static bool platform_win_bind_symbols_internal(void *handle,
                                                size_t count) {
   for (size_t i = 0; i < count; i++) {
     void *proc = platform_dll_get_symbol(handle, symbols[i].name);
-    if (!proc) {
-      log_fatal("Failed to load DLL function '%s' from %s", symbols[i].name,
-                dll_desc);
+    if (!proc || !symbols[i].fn) {
+      log_fatal("Failed to load DLL function '%s' from %s",
+                symbols[i].name ? symbols[i].name : "(null)", dll_desc);
+      void *null_fn = NULL;
+      for (size_t j = 0; j < i; j++) {
+        if (symbols[j].fn) {
+          memcpy(symbols[j].fn, &null_fn, sizeof(void *));
+        }
+      }
       platform_dll_unload(handle);
       return false;
     }
@@ -860,20 +991,22 @@ size_t platform_get_config_search_paths(const char **paths, size_t max_paths,
   if (SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL,
                            &appdata_path_w) == S_OK) {
     wchar_t full_appdata_path_w[APP_MAX_PATH_BUFFER];
-    wcsncpy(full_appdata_path_w, appdata_path_w, APP_MAX_PATH_BUFFER - 1);
-    full_appdata_path_w[APP_MAX_PATH_BUFFER - 1] = L'\0';
+    HRESULT hr = PathCchCombineEx(full_appdata_path_w, APP_MAX_PATH_BUFFER,
+                                  appdata_path_w, L"" APP_NAME,
+                                  PATHCCH_ALLOW_LONG_PATHS);
     CoTaskMemFree(appdata_path_w);
-    PathAppendW(full_appdata_path_w, L"\\" APP_NAME);
 
-    char *appdata_path_utf8 =
-        arena ? (char *)mem_arena_alloc(arena, APP_MAX_PATH_BUFFER, false)
-              : NULL;
-    if (appdata_path_utf8) {
-      if (WideCharToMultiByte(CP_UTF8, 0, full_appdata_path_w, -1,
-                              appdata_path_utf8, APP_MAX_PATH_BUFFER, NULL,
-                              NULL) > 0) {
-        if (count < max_paths)
-          paths[count++] = appdata_path_utf8;
+    if (SUCCEEDED(hr)) {
+      char *appdata_path_utf8 =
+          arena ? (char *)mem_arena_alloc(arena, APP_MAX_PATH_BUFFER, false)
+                : NULL;
+      if (appdata_path_utf8) {
+        if (WideCharToMultiByte(CP_UTF8, 0, full_appdata_path_w, -1,
+                                appdata_path_utf8, APP_MAX_PATH_BUFFER, NULL,
+                                NULL) > 0) {
+          if (count < max_paths)
+            paths[count++] = appdata_path_utf8;
+        }
       }
     }
   }
@@ -882,21 +1015,22 @@ size_t platform_get_config_search_paths(const char **paths, size_t max_paths,
   if (SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, NULL,
                            &programdata_path_w) == S_OK) {
     wchar_t full_programdata_path_w[APP_MAX_PATH_BUFFER];
-    wcsncpy(full_programdata_path_w, programdata_path_w,
-            APP_MAX_PATH_BUFFER - 1);
-    full_programdata_path_w[APP_MAX_PATH_BUFFER - 1] = L'\0';
+    HRESULT hr = PathCchCombineEx(full_programdata_path_w, APP_MAX_PATH_BUFFER,
+                                  programdata_path_w, L"" APP_NAME,
+                                  PATHCCH_ALLOW_LONG_PATHS);
     CoTaskMemFree(programdata_path_w);
-    PathAppendW(full_programdata_path_w, L"\\" APP_NAME);
 
-    char *programdata_path_utf8 =
-        arena ? (char *)mem_arena_alloc(arena, APP_MAX_PATH_BUFFER, false)
-              : NULL;
-    if (programdata_path_utf8) {
-      if (WideCharToMultiByte(CP_UTF8, 0, full_programdata_path_w, -1,
-                              programdata_path_utf8, APP_MAX_PATH_BUFFER, NULL,
-                              NULL) > 0) {
-        if (count < max_paths)
-          paths[count++] = programdata_path_utf8;
+    if (SUCCEEDED(hr)) {
+      char *programdata_path_utf8 =
+          arena ? (char *)mem_arena_alloc(arena, APP_MAX_PATH_BUFFER, false)
+                : NULL;
+      if (programdata_path_utf8) {
+        if (WideCharToMultiByte(CP_UTF8, 0, full_programdata_path_w, -1,
+                                programdata_path_utf8, APP_MAX_PATH_BUFFER,
+                                NULL, NULL) > 0) {
+          if (count < max_paths)
+            paths[count++] = programdata_path_utf8;
+        }
       }
     }
   }
@@ -937,6 +1071,10 @@ size_t platform_get_config_search_paths(const char **paths, size_t max_paths,
 
 // --- CPU Feature Diagnostics ---
 
+#if (defined(__GNUC__) || defined(__clang__)) &&                               \
+    (defined(__x86_64__) || defined(__i386__))
+__attribute__((noinline, target("no-avx,no-avx2,no-fma")))
+#endif
 void platform_check_cpu_features(void) {
 #if (defined(__GNUC__) || defined(__clang__)) &&                               \
     (defined(__x86_64__) || defined(__i386__))

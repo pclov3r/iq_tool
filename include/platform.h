@@ -18,20 +18,34 @@
 #define strcasecmp _stricmp
 #define platform_write(fd, buf, count)                                         \
   _write((fd), (buf), (unsigned int)(count))
-// MinGW doesn't expose aligned_alloc - provide a compatibility shim via macro.
-// Note: _aligned_malloc argument order is (size, alignment), opposite of
-// aligned_alloc.
-#define aligned_alloc(alignment, size) _aligned_malloc((size), (alignment))
-#define aligned_free(ptr) _aligned_free((ptr))
 #elif defined(__GNUC__) || defined(__clang__)
 #include <strings.h>
 #include <unistd.h>
 // GCC/Clang (Linux/macOS) implementation
-#define aligned_free(ptr) free((ptr))
 #define platform_write(fd, buf, count) write((fd), (buf), (count))
 #else
 #error "Compiler not supported for lock-free primitives."
 #endif
+
+// --- Aligned Memory Allocation ---
+
+/**
+ * @brief Allocates memory aligned to a power-of-two boundary.
+ *
+ * Uses _aligned_malloc on Windows and posix_memalign on POSIX to avoid macro
+ * collisions with C11 aligned_alloc in <stdlib.h>.
+ *
+ * @param alignment Power-of-two alignment in bytes.
+ * @param size Number of bytes to allocate (must be > 0).
+ * @return Pointer to aligned memory, or NULL on failure.
+ */
+void *platform_aligned_alloc(size_t alignment, size_t size);
+
+/**
+ * @brief Frees memory allocated by platform_aligned_alloc().
+ * @param ptr Pointer to free (NULL is a safe no-op).
+ */
+void platform_aligned_free(void *ptr);
 
 // --- Timing & Execution Delay ---
 
@@ -248,28 +262,30 @@ FILE *platform_open_tty(void);
 int64_t platform_file_size(const char *path);
 
 /**
- * @brief Checks if a path exists and points to a safe regular file.
+ * @brief Checks if a path exists and points to a regular file (following
+ * symlinks).
  *
- * On Windows, verifies the path exists and is not a directory or reparse point.
- * On POSIX, uses lstat to ensure the file is a regular file (not a
- * symlink/dir).
+ * On Windows, resolves reparse points and verifies the target is not a
+ * directory. On POSIX, uses stat() to follow symlinks and verify S_ISREG.
  *
  * @param path UTF-8 path to check.
- * @return true if the file exists and is regular, false otherwise.
+ * @return true if the path resolves to an existing regular file, false
+ * otherwise.
  */
 bool platform_is_file(const char *path);
 
 /**
- * @brief Checks if a path exists and is a directory.
+ * @brief Checks if a path exists and resolves to a directory (following
+ * symlinks).
  *
  * @param path UTF-8 path to check.
- * @return true if the path exists and is a directory, false otherwise.
+ * @return true if the path resolves to a directory, false otherwise.
  */
 bool platform_is_directory(const char *path);
 
 /**
  * @brief Returns a pointer to the filename component of a path, skipping
- * leading directory components separated by '/' or '\\'.
+ * leading directory components separated by '/' (and '\\' on Windows).
  *
  * @param path Path string.
  * @return Pointer inside path to the basename, or NULL if path is NULL.
