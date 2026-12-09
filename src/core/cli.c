@@ -8,6 +8,7 @@
 #include "config.h"
 #include "config/constants.h"
 #include "log.h"
+#include "mem_arena.h"
 #include "platform.h"
 #include "utilities.h"
 
@@ -15,7 +16,9 @@
 #include "module_registry.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +27,6 @@
 static int g_original_argc = 0;
 static const char **g_original_argv = NULL;
 
-#define MAX_STATIC_OPTIONS 128
-#define MAX_TOTAL_OPTIONS (MAX_STATIC_OPTIONS + PRESETS_MAX_COUNT)
 #define OPTIONS_COUNT(x) (int)(sizeof(x) / sizeof((x)[0]))
 
 // --- Helper: append a block of options into the flat options buffer ---
@@ -33,7 +34,8 @@ static bool append_argparse_options(struct argparse_option *dest, int *total,
                                     int capacity,
                                     const struct argparse_option *src,
                                     int count) {
-  if (*total + count > capacity) {
+  if (!dest || !total || !src || count < 0 || *total < 0 ||
+      *total > capacity || count > capacity - *total) {
     log_fatal("Internal error: Exceeded maximum number of CLI options.");
     return false;
   }
@@ -47,10 +49,10 @@ static bool validate_and_process_args(AppContext *app, int non_opt_argc,
                                       const char **non_opt_argv);
 static int version_cb(struct argparse *self,
                       const struct argparse_option *option);
-static int build_cli_options(struct argparse_option *options_buffer,
-                             int max_options, AppConfig *config,
-                             MemoryArena *arena, const char *active_input_type,
-                             const char *active_output_type);
+static struct argparse_option *
+build_cli_options(AppConfig *config, MemoryArena *arena,
+                  const char *active_input_type,
+                  const char *active_output_type);
 static bool apply_preset_if_requested(AppConfig *config);
 
 static int mark_cli_source_callback(struct argparse *self,
@@ -77,13 +79,16 @@ void cli_print_usage(const char *prog_name, AppConfig *config,
                      MemoryArena *arena) {
   (void)prog_name;
   struct argparse argparse;
-  struct argparse_option all_options[MAX_TOTAL_OPTIONS];
   const char *const usages[] = {
       "iq_tool -i <in_type> [in_file] -o <out_type> [out_file] [options]",
       NULL,
   };
 
-  build_cli_options(all_options, MAX_TOTAL_OPTIONS, config, arena, NULL, NULL);
+  struct argparse_option *all_options =
+      build_cli_options(config, arena, NULL, NULL);
+  if (!all_options) {
+    return;
+  }
   argparse_init(&argparse, all_options, usages, 0);
   argparse_describe(&argparse, NULL, NULL);
   argparse_usage(&argparse);
@@ -101,10 +106,14 @@ static int version_cb(struct argparse *self,
   exit(EXIT_SUCCESS);
 }
 
-static int build_cli_options(struct argparse_option *options_buffer,
-                             int max_options, AppConfig *config,
-                             MemoryArena *arena, const char *active_input_type,
-                             const char *active_output_type) {
+static struct argparse_option *
+build_cli_options(AppConfig *config, MemoryArena *arena,
+                  const char *active_input_type,
+                  const char *active_output_type) {
+  if (!config || !arena) {
+    log_fatal("Internal error: Invalid configuration or arena for CLI options.");
+    return NULL;
+  }
   int total_options = 0;
   struct argparse_option generic_options[] = {
       OPT_GROUP("Required Input & Output"),
@@ -195,26 +204,62 @@ static int build_cli_options(struct argparse_option *options_buffer,
       OPT_END(),
   };
 
+  int module_opt_count = module_count_cli_options();
+  if (module_opt_count < 0) {
+    log_fatal("Internal error: CLI option count overflow.");
+    return NULL;
+  }
+  int presets_to_add = 0;
+  int preset_opt_count = 0;
+  if (config->num_presets > 0) {
+    presets_to_add = (config->num_presets > PRESETS_MAX_COUNT)
+                         ? PRESETS_MAX_COUNT
+                         : config->num_presets;
+    preset_opt_count = 1 + presets_to_add;
+  }
+
+  size_t required_options = (size_t)OPTIONS_COUNT(generic_options) +
+                            (size_t)OPTIONS_COUNT(sdr_general_options) +
+                            (size_t)module_opt_count +
+                            (size_t)preset_opt_count +
+                            (size_t)OPTIONS_COUNT(final_options);
+  if (required_options > (size_t)INT_MAX ||
+      required_options > SIZE_MAX / sizeof(struct argparse_option)) {
+    log_fatal("Internal error: CLI options table size overflow.");
+    return NULL;
+  }
+
+  int max_options = (int)required_options;
+  struct argparse_option *options_buffer =
+      (struct argparse_option *)mem_arena_alloc(
+          arena, required_options * sizeof(struct argparse_option), true);
+  if (!options_buffer) {
+    log_fatal("Internal error: Failed to allocate CLI options table.");
+    return NULL;
+  }
+
   if (!append_argparse_options(options_buffer, &total_options, max_options,
                                generic_options, OPTIONS_COUNT(generic_options)))
-    return -1;
+    return NULL;
   if (!append_argparse_options(options_buffer, &total_options, max_options,
                                sdr_general_options,
                                OPTIONS_COUNT(sdr_general_options)))
-    return -1;
-  module_populate_cli_options(options_buffer, &total_options, max_options,
-                              active_input_type, active_output_type, arena);
-  if (config->num_presets > 0) {
+    return NULL;
+  if (!module_populate_cli_options(options_buffer, &total_options, max_options,
+                                   active_input_type, active_output_type,
+                                   arena))
+    return NULL;
+  if (presets_to_add > 0) {
     struct argparse_option preset_header[] = {OPT_GROUP("Available Presets")};
     if (!append_argparse_options(options_buffer, &total_options, max_options,
                                  preset_header, OPTIONS_COUNT(preset_header)))
-      return -1;
-    struct argparse_option preset_options[PRESETS_MAX_COUNT];
-    int presets_to_add = (config->num_presets > PRESETS_MAX_COUNT)
-                             ? PRESETS_MAX_COUNT
-                             : config->num_presets;
+      return NULL;
+    if (presets_to_add > max_options - total_options) {
+      log_fatal("Internal error: Exceeded maximum number of CLI options.");
+      return NULL;
+    }
     for (int i = 0; i < presets_to_add; i++) {
-      preset_options[i] =
+      options_buffer[total_options++] =
           (struct argparse_option){.type = ARGPARSE_OPT_BOOLEAN,
                                    .long_name = config->presets[i].name,
                                    .help = config->presets[i].description,
@@ -222,14 +267,11 @@ static int build_cli_options(struct argparse_option *options_buffer,
                                    .callback = preset_flag_warning_cb,
                                    .value = NULL};
     }
-    if (!append_argparse_options(options_buffer, &total_options, max_options,
-                                 preset_options, presets_to_add))
-      return -1;
   }
   if (!append_argparse_options(options_buffer, &total_options, max_options,
                                final_options, OPTIONS_COUNT(final_options)))
-    return -1;
-  return total_options;
+    return NULL;
+  return options_buffer;
 }
 
 bool cli_parse(int argc, char *argv[], AppContext *app) {
@@ -284,9 +326,9 @@ bool cli_parse(int argc, char *argv[], AppContext *app) {
   bool preset_matched = apply_preset_if_requested(config);
 
   // --- Stage 3: Parse User CLI Options (Overrides Preset & Defaults) ---
-  struct argparse_option all_options[MAX_TOTAL_OPTIONS];
-  if (build_cli_options(all_options, MAX_TOTAL_OPTIONS, config, arena,
-                        pre_input, pre_output) < 0) {
+  struct argparse_option *all_options =
+      build_cli_options(config, arena, pre_input, pre_output);
+  if (!all_options) {
     return false;
   }
 

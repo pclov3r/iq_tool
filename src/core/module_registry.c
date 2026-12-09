@@ -9,6 +9,7 @@
 #include "log.h"
 #include "mem_arena.h"
 #include "platform.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,11 +76,37 @@ const Module *module_get_all(int *count) {
 
 // --- CLI Options Population ---
 
-void module_populate_cli_options(struct argparse_option *dest_buffer,
+int module_count_cli_options(void) {
+  int total = 0;
+  for (int i = 0; i < num_all_modules; ++i) {
+    const struct argparse_option *(*get_opts_fn)(int *) =
+        all_modules[i].get_cli_options;
+    if (get_opts_fn) {
+      int count = 0;
+      const struct argparse_option *opts = get_opts_fn(&count);
+      if (opts && count > 0) {
+        if (count > INT_MAX - total) {
+          return -1;
+        }
+        total += count;
+      }
+    }
+  }
+  return total;
+}
+
+bool module_populate_cli_options(struct argparse_option *dest_buffer,
                                  int *total_opts_ptr, int max_opts,
                                  const char *active_input_type,
                                  const char *active_output_type,
                                  struct MemoryArena *arena) {
+  if (!dest_buffer || !total_opts_ptr || *total_opts_ptr < 0 ||
+      max_opts < *total_opts_ptr) {
+    log_fatal("Internal error: Invalid CLI options buffer.");
+    return false;
+  }
+
+  ModuleWarningContext *warning_context = NULL;
 
   for (int i = 0; i < num_all_modules; ++i) {
     const struct argparse_option *(*get_opts_fn)(int *) =
@@ -88,22 +115,13 @@ void module_populate_cli_options(struct argparse_option *dest_buffer,
       int count = 0;
       const struct argparse_option *opts = get_opts_fn(&count);
       if (opts && count > 0) {
-        if (*total_opts_ptr + count > max_opts) {
+        if (count > max_opts - *total_opts_ptr) {
           log_fatal("Internal error: Exceeded maximum number of CLI options.");
-          return;
+          return false;
         }
 
         memcpy(&dest_buffer[*total_opts_ptr], opts,
-               count * sizeof(struct argparse_option));
-
-        // Allocate our warning context once
-        ModuleWarningContext *warning_context =
-            (ModuleWarningContext *)mem_arena_alloc(
-                arena, sizeof(ModuleWarningContext), true);
-        if (warning_context) {
-          warning_context->active_input = active_input_type;
-          warning_context->active_output = active_output_type;
-        }
+               (size_t)count * sizeof(struct argparse_option));
 
         bool is_inactive_input =
             (active_input_type && all_modules[i].type == MODULE_TYPE_INPUT &&
@@ -115,6 +133,17 @@ void module_populate_cli_options(struct argparse_option *dest_buffer,
         // how you activate them.
 
         if (is_inactive_input || is_inactive_output) {
+          if (!warning_context) {
+            warning_context = (ModuleWarningContext *)mem_arena_alloc(
+                arena, sizeof(ModuleWarningContext), true);
+            if (!warning_context) {
+              log_fatal("Internal error: Failed to allocate CLI warning "
+                        "context.");
+              return false;
+            }
+            warning_context->active_input = active_input_type;
+            warning_context->active_output = active_output_type;
+          }
           for (int j = 0; j < count; j++) {
             struct argparse_option *opt = &dest_buffer[*total_opts_ptr + j];
             if (opt->type != ARGPARSE_OPT_GROUP) {
@@ -127,6 +156,7 @@ void module_populate_cli_options(struct argparse_option *dest_buffer,
       }
     }
   }
+  return true;
 }
 
 // --- Private Helper Functions ---

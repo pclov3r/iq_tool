@@ -76,6 +76,14 @@ void module_registry_add(const Module *m);
 const Module *module_get_all(int *count);
 
 /**
+ * @brief Counts the total number of CLI options provided by all registered
+ * modules.
+ *
+ * @return Non-negative total option count on success, or -1 on overflow.
+ */
+int module_count_cli_options(void);
+
+/**
  * @brief Populates a buffer with the CLI options from all registered modules.
  *
  * This function iterates through all known modules and appends their
@@ -91,8 +99,9 @@ const Module *module_get_all(int *count);
  * @param active_output_type The name of the currently active output module.
  * @param arena The memory arena, needed to initialize the module list and
  * context structs.
+ * @return true on success, false if capacity is exceeded or allocation fails.
  */
-void module_populate_cli_options(struct argparse_option *dest_buffer,
+bool module_populate_cli_options(struct argparse_option *dest_buffer,
                                  int *total_opts_ptr, int max_opts,
                                  const char *active_input_type,
                                  const char *active_output_type,
