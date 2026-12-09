@@ -59,7 +59,8 @@ typedef struct {
   nco_crcf afsk_nco;             // 1822.91Hz shift to baseband
   iirfilt_crcf afsk_lpf;         // Complex lowpass to remove image
   freqdem afsk_fm;               // FSK to Real discriminator
-  symsync_rrrf afsk_sync;        // Symbol synchronizer
+  resamp_rrrf afsk_resamp;       // Exact 24 kHz -> 4166.667 Hz (8 samp/sym)
+  symsync_rrrf afsk_sync;        // Symbol synchronizer (k=8, 0 ppm clock error)
   uint8_t shift_register;        // 8-bit shift register for SAME bytes
   bool is_locked;                // True if locked to 0xAB sync sequence
   int bit_count;                 // Counts 0 to 7 after lock
@@ -74,6 +75,7 @@ typedef struct {
 
   // State
   float input_samplerate;
+  size_t max_chunk_samples;
 
   // Buffers
   float *mono_buffer; // Temp buffer for demodulated audio
@@ -118,6 +120,16 @@ static struct {
 
 static bool output_noaawx_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
+  if (!config) {
+    return false;
+  }
+  if (!utility_is_finite_f32(s_noaawx_config.gain) ||
+      s_noaawx_config.gain < 0.0f) {
+    log_error("NOAAWX: Invalid --noaawx-gain %.15g. Must be finite and "
+              "non-negative.",
+              s_noaawx_config.gain);
+    return false;
+  }
   config->baseband_sample_format.format = CF32;
 
   if (config->baseband_sample_rate.rate_hz != 0.0 &&
@@ -134,6 +146,9 @@ static bool output_noaawx_initialize(ModuleContext *context) {
   AppContext *app = context->app;
   NoaawxContext *decoder = (NoaawxContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(NoaawxContext), true);
+  if (!decoder) {
+    return false;
+  }
   app->module.output_private_data = decoder;
 
   decoder->audio_out =
@@ -150,6 +165,8 @@ static bool output_noaawx_initialize(ModuleContext *context) {
   if (!s_noaawx_config.audio_in) {
     float kf = NOAAWX_FM_DEVIATION / decoder->input_samplerate;
     decoder->fm_demod = freqdem_create(kf);
+    if (!decoder->fm_demod)
+      return false;
   } else {
     decoder->fm_demod = NULL;
   }
@@ -157,42 +174,50 @@ static bool output_noaawx_initialize(ModuleContext *context) {
   // B. De-emphasis Filter (75us -> approx 2122 Hz cutoff)
   decoder->deemph_filter =
       iirfilt_rrrf_create_lowpass(1, 2122.0f / decoder->input_samplerate);
+  if (!decoder->deemph_filter)
+    return false;
 
   // C. Audio Lowpass Filter (3 kHz)
   decoder->audio_lpf =
       iirfilt_rrrf_create_lowpass(4, 3000.0f / decoder->input_samplerate);
+  if (!decoder->audio_lpf)
+    return false;
 
-  // D. AFSK Decoder Setup (SAME at 520.83 baud on 24000 Hz Audio)
-  // 1. NCO to shift positive 1822.91Hz down to Baseband (0Hz)
+  // D. AFSK Decoder Setup (SAME at exact 520.8333... = 3125/6 baud)
+  // 1. NCO to shift positive 1822.9167 Hz down to Baseband (0 Hz)
   decoder->afsk_nco = nco_crcf_create(LIQUID_VCO);
-  nco_crcf_set_frequency(decoder->afsk_nco, 1822.916667f * 2.0f * M_PI /
+  if (!decoder->afsk_nco)
+    return false;
+  nco_crcf_set_frequency(decoder->afsk_nco, 1822.916667f * 2.0f * (float)M_PI /
                                                 (float)NOAAWX_SAMPLE_RATE);
 
-  // 2. Complex Lowpass to remove the image (-3645.8 Hz)
+  // 2. Complex Lowpass to remove the image (-3645.8 Hz) and out-of-band noise
   decoder->afsk_lpf =
       iirfilt_crcf_create_lowpass(4, 600.0f / (float)NOAAWX_SAMPLE_RATE);
+  if (!decoder->afsk_lpf)
+    return false;
 
   // 3. FM Discriminator for the FSK Baseband
   // Modulation index h=1.0, kf = deviation / samplerate = 260.416667 / 24000
   decoder->afsk_fm = freqdem_create(260.416667f / (float)NOAAWX_SAMPLE_RATE);
+  if (!decoder->afsk_fm)
+    return false;
 
-  // 4. Symbol Synchronizer (k=46 samples/sym, roughly 24000/520.83)
-  decoder->afsk_sync = symsync_rrrf_create_kaiser(46, 3, 0.5f, 32);
-  symsync_rrrf_set_lf_bw(decoder->afsk_sync, 0.05f);
+  // 4. Exact Rational Resampler: 24000 Hz -> 4166.6667 Hz (= 8 * 520.8333 Hz)
+  // Eliminates the +1739 ppm symbol clock mismatch of k=46 at 24 kHz.
+  const float afsk_resamp_ratio = 25.0f / 144.0f;
+  decoder->afsk_resamp = resamp_rrrf_create(
+      afsk_resamp_ratio, 13U, 0.45f * afsk_resamp_ratio, 60.0f, 32U);
+  if (!decoder->afsk_resamp)
+    return false;
 
-  decoder->shift_register = 0;
-  decoder->is_locked = false;
+  // 5. Symbol Synchronizer (exact k=8 samples/symbol at 4166.6667 Hz)
+  decoder->afsk_sync = symsync_rrrf_create_kaiser(8U, 3U, 0.5f, 32U);
+  if (!decoder->afsk_sync)
+    return false;
+  symsync_rrrf_set_lf_bw(decoder->afsk_sync, 0.03f);
+
   decoder->is_unmuted = !s_noaawx_config.standby;
-  decoder->num_eom_bursts = 0;
-  decoder->bit_count = 0;
-  decoder->same_msg_length = 0;
-  decoder->consecutive_invalid_chars = 0;
-  memset(decoder->same_msg, 0, sizeof(decoder->same_msg));
-
-  decoder->num_bursts = 0;
-  decoder->num_eom_bursts = 0;
-  decoder->samples_since_last_burst = 0;
-  memset(decoder->same_bursts, 0, sizeof(decoder->same_bursts));
 
   if (s_noaawx_config.audio_in) {
     log_info("NOAAWX: Baseband %.15g Hz | Mode: Audio Input",
@@ -204,10 +229,14 @@ static bool output_noaawx_initialize(ModuleContext *context) {
 
   // 4. Buffers
   size_t in_samples = app->process_chain.alloc_size_samples;
+  decoder->max_chunk_samples = in_samples;
   decoder->mono_buffer = mem_arena_alloc(&app->process_chain.setup_arena,
                                          in_samples * sizeof(float), false);
   decoder->pcm_out = mem_arena_alloc(&app->process_chain.setup_arena,
                                      in_samples * sizeof(int16_t), false);
+  if (!decoder->mono_buffer || !decoder->pcm_out) {
+    return false;
+  }
 
   decoder->first_run = true;
   return true;
@@ -3810,10 +3839,46 @@ static void parse_same_header(const char *header_string) {
   log_info("==============================================");
 }
 
-static void output_noaawx_reset(ModuleContext *context) { (void)context; }
-static void output_noaawx_flush(ModuleContext *context) {
+static void output_noaawx_reset(ModuleContext *context) {
+  if (!context || !context->app || !context->app->module.output_private_data) {
+    return;
+  }
   NoaawxContext *decoder =
       (NoaawxContext *)context->app->module.output_private_data;
+  if (decoder->fm_demod)
+    freqdem_reset(decoder->fm_demod);
+  if (decoder->deemph_filter)
+    iirfilt_rrrf_reset(decoder->deemph_filter);
+  if (decoder->audio_lpf)
+    iirfilt_rrrf_reset(decoder->audio_lpf);
+  if (decoder->afsk_lpf)
+    iirfilt_crcf_reset(decoder->afsk_lpf);
+  if (decoder->afsk_fm)
+    freqdem_reset(decoder->afsk_fm);
+  if (decoder->afsk_resamp)
+    resamp_rrrf_reset(decoder->afsk_resamp);
+  if (decoder->afsk_sync)
+    symsync_rrrf_reset(decoder->afsk_sync);
+
+  decoder->shift_register = 0;
+  decoder->is_locked = false;
+  decoder->bit_count = 0;
+  decoder->same_msg_length = 0;
+  decoder->consecutive_invalid_chars = 0;
+  memset(decoder->same_msg, 0, sizeof(decoder->same_msg));
+  decoder->num_bursts = 0;
+  decoder->samples_since_last_burst = 0;
+  memset(decoder->same_bursts, 0, sizeof(decoder->same_bursts));
+}
+static void output_noaawx_flush(ModuleContext *context) {
+  if (!context || !context->app || !context->app->module.output_private_data) {
+    return;
+  }
+  NoaawxContext *decoder =
+      (NoaawxContext *)context->app->module.output_private_data;
+  if (!decoder->audio_out) {
+    return;
+  }
   if (is_shutdown_requested()) {
     audio_output_clear(decoder->audio_out);
   } else {
@@ -4005,302 +4070,320 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
         (size_t)(decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
     decoder->first_run = false;
   }
-  if (input_bytes == 0)
+  if (input_bytes == 0 || decoder->max_chunk_samples == 0)
     return 0;
 
-  unsigned int frame_count = input_bytes / sizeof(liquid_float_complex);
-  liquid_float_complex *iq = (liquid_float_complex *)buffer;
+  size_t total_frames = input_bytes / sizeof(liquid_float_complex);
+  if (total_frames == 0)
+    return input_bytes;
 
-  // Timeout logic for byte-wise voting
-  decoder->samples_since_last_burst += frame_count;
-  if (decoder->num_bursts > 0 &&
-      decoder->samples_since_last_burst >
-          (size_t)(decoder->input_samplerate * 5.0f)) {
-    run_bit_wise_voting(decoder);
-  }
+  const liquid_float_complex *all_iq = (const liquid_float_complex *)buffer;
+  size_t processed_frames = 0;
 
-  // 1. Calculate block-level sum of magnitudes and sum of squares
-  float block_mag_sum = 0.0f;
-  float block_mag_sq_sum = 0.0f;
-  for (unsigned int i = 0; i < frame_count; i++) {
-    float mag2 = crealf(iq[i]) * crealf(iq[i]) + cimagf(iq[i]) * cimagf(iq[i]);
-    block_mag_sq_sum += mag2;
-    block_mag_sum += sqrtf(mag2);
-  }
+  while (processed_frames < total_frames) {
+    size_t remaining = total_frames - processed_frames;
+    unsigned int frame_count =
+        (unsigned int)((remaining > decoder->max_chunk_samples)
+                           ? decoder->max_chunk_samples
+                           : remaining);
+    const liquid_float_complex *iq = all_iq + processed_frames;
 
-  // Accumulate for periodic status logging
-  decoder->accum_mag_sum += block_mag_sum;
-  decoder->accum_mag_sq_sum += block_mag_sq_sum;
-  decoder->stat_counter += frame_count;
-
-  // 4. Periodic console logging (unchanged, rates aligned to
-  // CONSOLE_UPDATE_INTERVAL)
-  if (decoder->stat_counter >= decoder->stat_rate_threshold) {
-    double avg_power =
-        decoder->accum_mag_sq_sum / (double)decoder->stat_counter;
-    double mean_mag = decoder->accum_mag_sum / (double)decoder->stat_counter;
-    double variance = avg_power - (mean_mag * mean_mag);
-
-    float snr_db = 0.0f;
-    if (variance > 1e-12) {
-      snr_db = (float)(10.0 * log10((mean_mag * mean_mag) / variance));
-    } else {
-      snr_db = 100.0f;
+    // Timeout logic for bit-wise voting
+    decoder->samples_since_last_burst += frame_count;
+    if (decoder->num_bursts > 0 &&
+        decoder->samples_since_last_burst >
+            (size_t)(decoder->input_samplerate * 5.0f)) {
+      run_bit_wise_voting(decoder);
     }
 
-    float dbfs = utility_calculate_dbfs((float)avg_power);
+    // 1. Calculate block-level sum of magnitudes and sum of squares in double
+    // precision to prevent catastrophic cancellation in variance.
+    double block_mag_sum = 0.0;
+    double block_mag_sq_sum = 0.0;
+    for (unsigned int i = 0; i < frame_count; i++) {
+      double re = (double)crealf(iq[i]);
+      double im = (double)cimagf(iq[i]);
+      double mag2 = re * re + im * im;
+      block_mag_sq_sum += mag2;
+      block_mag_sum += sqrt(mag2);
+    }
+
+    // Accumulate for periodic status logging
+    decoder->accum_mag_sum += block_mag_sum;
+    decoder->accum_mag_sq_sum += block_mag_sq_sum;
+    decoder->stat_counter += frame_count;
+
+    // Periodic console logging (aligned to CONSOLE_UPDATE_INTERVAL_SEC)
+    if (decoder->stat_counter >= decoder->stat_rate_threshold) {
+      double avg_power =
+          decoder->accum_mag_sq_sum / (double)decoder->stat_counter;
+      double mean_mag = decoder->accum_mag_sum / (double)decoder->stat_counter;
+
+      float snr_db = utility_calculate_envelope_snr_db(avg_power, mean_mag);
+      float dbfs = utility_calculate_dbfs((float)avg_power);
+
+      if (s_noaawx_config.audio_in) {
+        log_info("dBFS: %5.1f", dbfs);
+      } else {
+        log_info("dBFS: %.1f | SNR: %.1f dB", dbfs, snr_db);
+      }
+
+      decoder->stat_counter = 0;
+      decoder->accum_mag_sum = 0.0;
+      decoder->accum_mag_sq_sum = 0.0;
+    }
 
     if (s_noaawx_config.audio_in) {
-      log_info("dBFS: %5.1f", dbfs);
+      // Pure Audio Mode: Bypass FM Demodulator. Mix Left (I) and Right (Q)
+      // channels.
+      for (unsigned int i = 0; i < frame_count; i++) {
+        decoder->mono_buffer[i] = 0.5f * (crealf(iq[i]) + cimagf(iq[i]));
+      }
     } else {
-      log_info("dBFS: %.1f | SNR: %.1f dB", dbfs, snr_db);
+      // SDR Mode: FM Demodulator
+      freqdem_demodulate_block(decoder->fm_demod, (liquid_float_complex *)iq,
+                               frame_count, decoder->mono_buffer);
     }
 
-    decoder->stat_counter = 0;
-    decoder->accum_mag_sum = 0.0;
-    decoder->accum_mag_sq_sum = 0.0;
-  }
-
-  if (s_noaawx_config.audio_in) {
-    // Pure Audio Mode: Bypass FM Demodulator. Mix Left (I) and Right (Q)
-    // channels.
+    // --- Voice Audio Path + Pre-Deemph/Pre-Gain AFSK SAME Decoder ---
     for (unsigned int i = 0; i < frame_count; i++) {
-      decoder->mono_buffer[i] = 0.5f * (crealf(iq[i]) + cimagf(iq[i]));
-    }
-  } else {
-    // SDR Mode: FM Demodulator
-    freqdem_demodulate_block(decoder->fm_demod, iq, frame_count,
-                             decoder->mono_buffer);
-  }
+      float raw_sample = decoder->mono_buffer[i];
 
-  for (unsigned int i = 0; i < frame_count; i++) {
-    float sample = decoder->mono_buffer[i];
+      // Voice audio path (de-emphasis + 3 kHz LPF + user gain)
+      float voice_sample = raw_sample;
+      if (!s_noaawx_config.audio_in) {
+        iirfilt_rrrf_execute(decoder->deemph_filter, voice_sample,
+                             &voice_sample);
+      }
+      iirfilt_rrrf_execute(decoder->audio_lpf, voice_sample, &voice_sample);
+      voice_sample *= s_noaawx_config.gain;
+      decoder->mono_buffer[i] = voice_sample;
 
-    if (!s_noaawx_config.audio_in) {
-      iirfilt_rrrf_execute(decoder->deemph_filter, sample, &sample);
-    }
-    iirfilt_rrrf_execute(decoder->audio_lpf, sample, &sample);
+      // AFSK SAME Decoder runs on raw pre-deemph, pre-gain audio so
+      // --noaawx-gain 0 and de-emphasis tilt cannot impair SAME decoding.
+      // 1. Mix to Baseband
+      float complex x;
+      nco_crcf_mix_down(decoder->afsk_nco, raw_sample, &x);
+      nco_crcf_step(decoder->afsk_nco);
 
-    sample *= s_noaawx_config.gain;
-    decoder->mono_buffer[i] = sample;
-  }
+      // 2. Lowpass Filter to remove the high-frequency image
+      iirfilt_crcf_execute(decoder->afsk_lpf, x, &x);
 
-  // --- AFSK SAME Decoder ProcessChain (Runs at 24kHz) ---
-  for (unsigned int i = 0; i < frame_count; i++) {
-    float unmuted_sample = decoder->mono_buffer[i];
+      // 3. FM Discriminator
+      float inst_freq = 0.0f;
+      freqdem_demodulate(decoder->afsk_fm, x, &inst_freq);
 
-    // 1. Mix to Baseband
-    float complex x;
-    nco_crcf_mix_down(decoder->afsk_nco, unmuted_sample, &x);
-    nco_crcf_step(decoder->afsk_nco);
+      // 4. Resample 24000 Hz -> 4166.6667 Hz (exact 8.000 samples/symbol)
+      float resamp_out[4];
+      unsigned int num_resamp = 0;
+      resamp_rrrf_execute(decoder->afsk_resamp, inst_freq, resamp_out,
+                          &num_resamp);
 
-    // 2. Lowpass Filter to remove the high-frequency image
-    iirfilt_crcf_execute(decoder->afsk_lpf, x, &x);
+      // 5. Symbol Synchronizer & Bit Decoding (SAME is LSB-first)
+      for (unsigned int r = 0; r < num_resamp; r++) {
+        float sync_out[4];
+        unsigned int num_sync = 0;
+        symsync_rrrf_execute(decoder->afsk_sync, &resamp_out[r], 1, sync_out,
+                             &num_sync);
 
-    // 3. FM Discriminator
-    float inst_freq = 0.0f;
-    freqdem_demodulate(decoder->afsk_fm, x, &inst_freq);
+        for (unsigned int s = 0; s < num_sync; s++) {
+          uint8_t bit = (sync_out[s] > 0.0f) ? 1 : 0;
+          decoder->shift_register = (decoder->shift_register >> 1) | (bit << 7);
 
-    // 4. Symbol Synchronizer
-    float sync_out[4];
-    unsigned int num_sync;
-    symsync_rrrf_execute(decoder->afsk_sync, &inst_freq, 1, sync_out,
-                         &num_sync);
-
-    // 5. Decode Bits (SAME is LSB-first)
-    for (unsigned int s = 0; s < num_sync; s++) {
-      uint8_t bit = (sync_out[s] > 0.0f) ? 1 : 0;
-      decoder->shift_register = (decoder->shift_register >> 1) | (bit << 7);
-
-      if (!decoder->is_locked) {
-        // Hunt for sync byte 0xAB (10101011)
-        if (decoder->shift_register == 0xAB) {
-          decoder->is_locked = true;
-          decoder->bit_count = 0;
-          decoder->same_msg_length = 0;
-          decoder->consecutive_invalid_chars = 0;
-          memset(decoder->same_msg, 0, sizeof(decoder->same_msg));
-        }
-      } else {
-        decoder->bit_count++;
-        if (decoder->bit_count == 8) {
-          decoder->bit_count = 0;
-          uint8_t byte = decoder->shift_register;
-
-          if (byte == 0xAB) {
-            // Still in preamble, keep waiting
-            decoder->same_msg_length = 0;
-            decoder->consecutive_invalid_chars = 0;
-          } else if (byte >= 32 && byte <= 126) {
-            // Printable ASCII character
-            decoder->consecutive_invalid_chars = 0;
-            if (decoder->same_msg_length < (int)sizeof(decoder->same_msg) - 1) {
-              decoder->same_msg[decoder->same_msg_length++] = (char)byte;
-              decoder->same_msg[decoder->same_msg_length] = '\0';
-            }
-            if (decoder->same_msg_length >=
-                (int)sizeof(decoder->same_msg) - 1) {
-              decoder->consecutive_invalid_chars = 4;
+          if (!decoder->is_locked) {
+            // Hunt for sync byte 0xAB (10101011)
+            if (decoder->shift_register == 0xAB) {
+              decoder->is_locked = true;
+              decoder->bit_count = 0;
+              decoder->same_msg_length = 0;
+              decoder->consecutive_invalid_chars = 0;
+              memset(decoder->same_msg, 0, sizeof(decoder->same_msg));
             }
           } else {
-            // Non-printable character or bit error
-            decoder->consecutive_invalid_chars++;
-            if (decoder->consecutive_invalid_chars < 4 &&
-                decoder->same_msg_length > 0) {
-              // Maintain character alignment within this burst
-              if (decoder->same_msg_length <
-                  (int)sizeof(decoder->same_msg) - 1) {
-                decoder->same_msg[decoder->same_msg_length++] = (char)byte;
+            decoder->bit_count++;
+            if (decoder->bit_count == 8) {
+              decoder->bit_count = 0;
+              uint8_t byte = decoder->shift_register;
+
+              if (byte == 0xAB && decoder->same_msg_length == 0) {
+                // Still in preamble, keep waiting
+                decoder->consecutive_invalid_chars = 0;
+              } else if (byte >= 32 && byte <= 126) {
+                // Printable ASCII character
+                decoder->consecutive_invalid_chars = 0;
+                if (decoder->same_msg_length <
+                    (int)sizeof(decoder->same_msg) - 1) {
+                  decoder->same_msg[decoder->same_msg_length++] = (char)byte;
+                  decoder->same_msg[decoder->same_msg_length] = '\0';
+                }
+                if (decoder->same_msg_length >=
+                    (int)sizeof(decoder->same_msg) - 1) {
+                  decoder->consecutive_invalid_chars = 4;
+                }
+              } else {
+                // Non-printable character or bit error
+                decoder->consecutive_invalid_chars++;
+                if (decoder->consecutive_invalid_chars < 4 &&
+                    decoder->same_msg_length > 0) {
+                  // Maintain character alignment within this burst
+                  if (decoder->same_msg_length <
+                      (int)sizeof(decoder->same_msg) - 1) {
+                    decoder->same_msg[decoder->same_msg_length++] = (char)byte;
+                    decoder->same_msg[decoder->same_msg_length] = '\0';
+                  }
+                }
+              }
+
+              if (decoder->consecutive_invalid_chars >= 4) {
+                // 4+ consecutive non-printable bytes or max length: burst over
+                while (
+                    decoder->same_msg_length > 0 &&
+                    ((uint8_t)decoder->same_msg[decoder->same_msg_length - 1] <
+                         32 ||
+                     (uint8_t)decoder->same_msg[decoder->same_msg_length - 1] >
+                         126)) {
+                  decoder->same_msg_length--;
+                }
                 decoder->same_msg[decoder->same_msg_length] = '\0';
+
+                if (decoder->same_msg_length > 0) {
+                  if (strncmp(decoder->same_msg, "ZCZC", 4) == 0) {
+                    log_info("SAME Decoder: %s", decoder->same_msg);
+
+                    if (decoder->num_bursts == 0) {
+                      decoder->num_eom_bursts =
+                          0; // Reset EOM counter for new message
+                    }
+
+                    if (decoder->num_bursts < 3) {
+                      strncpy(decoder->same_bursts[decoder->num_bursts],
+                              decoder->same_msg, 255);
+                      decoder->same_bursts[decoder->num_bursts][255] = '\0';
+                      decoder->num_bursts++;
+                      decoder->samples_since_last_burst = 0;
+                    }
+
+                    // If we've successfully collected all 3 bursts, vote
+                    // immediately!
+                    if (decoder->num_bursts == 3) {
+                      run_bit_wise_voting(decoder);
+                    }
+                  } else if (strncmp(decoder->same_msg, "NNNN", 4) == 0) {
+                    log_info("SAME Decoder: %s", decoder->same_msg);
+                    decoder->num_eom_bursts++;
+                    if (s_noaawx_config.standby && decoder->is_unmuted) {
+                      decoder->is_unmuted = false;
+                      log_info("Standby Mode: EOM received, audio muted.");
+                    }
+                  }
+                }
+                decoder->is_locked = false;
+                decoder->consecutive_invalid_chars = 0;
               }
             }
-          }
-
-          if (decoder->consecutive_invalid_chars >= 4) {
-            // 4+ consecutive non-printable bytes or max length: burst is over
-            while (decoder->same_msg_length > 0 &&
-                   ((uint8_t)decoder->same_msg[decoder->same_msg_length - 1] <
-                        32 ||
-                    (uint8_t)decoder->same_msg[decoder->same_msg_length - 1] >
-                        126)) {
-              decoder->same_msg_length--;
-            }
-            decoder->same_msg[decoder->same_msg_length] = '\0';
-
-            if (decoder->same_msg_length > 0) {
-              if (strncmp(decoder->same_msg, "ZCZC", 4) == 0) {
-                log_info("SAME Decoder: %s", decoder->same_msg);
-
-                if (decoder->num_bursts == 0) {
-                  decoder->num_eom_bursts =
-                      0; // Reset EOM counter for new message
-                }
-
-                if (decoder->num_bursts < 3) {
-                  strncpy(decoder->same_bursts[decoder->num_bursts],
-                          decoder->same_msg, 255);
-                  decoder->same_bursts[decoder->num_bursts][255] = '\0';
-                  decoder->num_bursts++;
-                  decoder->samples_since_last_burst = 0;
-                }
-
-                // If we've successfully collected all 3 bursts, vote
-                // immediately!
-                if (decoder->num_bursts == 3) {
-                  run_bit_wise_voting(decoder);
-                }
-              } else if (strncmp(decoder->same_msg, "NNNN", 4) == 0) {
-                log_info("SAME Decoder: %s", decoder->same_msg);
-                decoder->num_eom_bursts++;
-                if (s_noaawx_config.standby && decoder->is_unmuted) {
-                  decoder->is_unmuted = false;
-                  log_info("Standby Mode: EOM received, audio muted.");
-                }
-              }
-            }
-            decoder->is_locked = false;
-            decoder->consecutive_invalid_chars = 0;
           }
         }
       }
-    }
-    // Apply standby muting before mixing the alert tone
-    if (!decoder->is_unmuted) {
-      decoder->mono_buffer[i] = 0.0f;
-    }
-  }
 
-  // --- SAME Alert Repetition Logic ---
-  if (decoder->same_alert_repeat_counter > 0) {
-    decoder->same_alert_samples_until_next_print -= frame_count;
-    if (decoder->same_alert_samples_until_next_print <= 0) {
-      decoder->same_alert_is_repeat = true;
-      parse_same_header(decoder->same_alert_saved_header);
-      decoder->same_alert_is_repeat = false;
-
-      decoder->same_alert_repeat_counter--;
-      decoder->same_alert_samples_until_next_print =
-          SAME_ALERT_REPEAT_DELAY_SEC * NOAAWX_SAMPLE_RATE;
-    }
-  }
-
-  // Mix in Alert Tone if active
-  if (decoder->alert_tone_delay_samples > 0 ||
-      decoder->alert_tone_samples_remaining > 0) {
-    for (unsigned int i = 0; i < frame_count; i++) {
-      if (decoder->alert_tone_delay_samples > 0) {
-        decoder->alert_tone_delay_samples--;
-        continue;
+      // Apply standby muting before mixing the alert tone
+      if (!decoder->is_unmuted) {
+        decoder->mono_buffer[i] = 0.0f;
       }
+    }
 
-      if (decoder->alert_tone_samples_remaining > 0) {
-        float total_sec = 6.00f;
-        float time_sec =
-            (total_sec * 24000 - decoder->alert_tone_samples_remaining) /
-            24000.0f;
-        bool is_on = false;
-        float current_freq = 0.0f;
+    // --- SAME Alert Repetition Logic ---
+    if (decoder->same_alert_repeat_counter > 0) {
+      decoder->same_alert_samples_until_next_print -= (int)frame_count;
+      if (decoder->same_alert_samples_until_next_print <= 0) {
+        decoder->same_alert_is_repeat = true;
+        parse_same_header(decoder->same_alert_saved_header);
+        decoder->same_alert_is_repeat = false;
 
-        // Attempt to emulate Uniden warning siren for NOAA weather radio alert
-        // Uses a digital staircase sweep (2.0s cycle)
-        float cycle_time = fmodf(time_sec, 2.00f);
-        if (cycle_time < 1.20f) {
-          // Step 17.5 Hz every 42ms to complete the 1.20s sweep from 100 Hz to
-          // 600 Hz.
-          int step = (int)(cycle_time / 0.042f);
-          current_freq = 100.0f + (step * 17.5f);
-          if (current_freq > 600.0f)
+        decoder->same_alert_repeat_counter--;
+        decoder->same_alert_samples_until_next_print =
+            SAME_ALERT_REPEAT_DELAY_SEC * NOAAWX_SAMPLE_RATE;
+      }
+    }
+
+    // Mix in Alert Tone if active
+    if (decoder->alert_tone_delay_samples > 0 ||
+        decoder->alert_tone_samples_remaining > 0) {
+      for (unsigned int i = 0; i < frame_count; i++) {
+        if (decoder->alert_tone_delay_samples > 0) {
+          decoder->alert_tone_delay_samples--;
+          continue;
+        }
+
+        if (decoder->alert_tone_samples_remaining > 0) {
+          float total_sec = 6.00f;
+          float time_sec =
+              (total_sec * 24000 - decoder->alert_tone_samples_remaining) /
+              24000.0f;
+          bool is_on = false;
+          float current_freq = 0.0f;
+
+          // Attempt to emulate Uniden warning siren for NOAA weather radio
+          // alert Uses a digital staircase sweep (2.0s cycle)
+          float cycle_time = fmodf(time_sec, 2.00f);
+          if (cycle_time < 1.20f) {
+            // Step 17.5 Hz every 42ms to complete the 1.20s sweep from 100 Hz
+            // to 600 Hz.
+            int step = (int)(cycle_time / 0.042f);
+            current_freq = 100.0f + (step * 17.5f);
+            if (current_freq > 600.0f)
+              current_freq = 600.0f;
+            is_on = true;
+          } else if (cycle_time < 1.80f) {
+            // Hold at the peak frequency (600 Hz) for 0.60 seconds
             current_freq = 600.0f;
-          is_on = true;
-        } else if (cycle_time < 1.80f) {
-          // Hold at the peak frequency (600 Hz) for 0.60 seconds
-          current_freq = 600.0f;
-          is_on = true;
-        } else {
-          // Silence for 0.20 seconds between sweeps
-          is_on = false;
-        }
-
-        if (is_on) {
-          // To simulate a cheap 8-bit microcontroller,
-          // we DO NOT use a floating-point NCO phase accumulator.
-          // Microcontrollers use integer countdown timers to toggle GPIO pins,
-          // which creates massive period quantization (e.g. it can generate
-          // 600Hz or 571Hz, but nothing in between). We simulate this by
-          // casting the period to an integer number of samples!
-          int half_period_samples = (int)(24000.0f / (2.0f * current_freq));
-          int counter = (int)decoder->alert_tone_phase_1;
-
-          if (counter <= 0) {
-            counter = half_period_samples; // Reload the hardware timer
-            decoder->alert_tone_phase_2 = (decoder->alert_tone_phase_2 > 0.0f)
-                                              ? -1.0f
-                                              : 1.0f; // Toggle GPIO pin
+            is_on = true;
+          } else {
+            // Silence for 0.20 seconds between sweeps
+            is_on = false;
           }
-          counter--;
-          decoder->alert_tone_phase_1 = (float)counter;
 
-          // The 8-bit MCU generates a raw square wave (GPIO high/low)
-          decoder->mono_buffer[i] = decoder->alert_tone_phase_2 * 0.3f;
-        } else {
-          decoder->mono_buffer[i] = 0.0f;
+          if (is_on) {
+            int half_period_samples = (int)(24000.0f / (2.0f * current_freq));
+            int counter = (int)decoder->alert_tone_phase_1;
+
+            if (counter <= 0) {
+              counter = half_period_samples; // Reload the hardware timer
+              decoder->alert_tone_phase_2 = (decoder->alert_tone_phase_2 > 0.0f)
+                                                ? -1.0f
+                                                : 1.0f; // Toggle GPIO pin
+            }
+            counter--;
+            decoder->alert_tone_phase_1 = (float)counter;
+
+            // The 8-bit MCU generates a raw square wave (GPIO high/low)
+            decoder->mono_buffer[i] = decoder->alert_tone_phase_2 * 0.3f;
+          } else {
+            decoder->mono_buffer[i] = 0.0f;
+          }
+          decoder->alert_tone_samples_remaining--;
         }
-        decoder->alert_tone_samples_remaining--;
       }
     }
-  }
 
-  for (unsigned int i = 0; i < frame_count; i++) {
-    float val = decoder->mono_buffer[i] * 32767.0f;
-    if (val > 32767.0f)
-      val = 32767.0f;
-    else if (val < -32768.0f)
-      val = -32768.0f;
-    decoder->pcm_out[i] = (int16_t)val;
-  }
+    for (unsigned int i = 0; i < frame_count; i++) {
+      float raw = decoder->mono_buffer[i];
+      if (!utility_is_finite_f32(raw)) {
+        raw = 0.0f;
+      }
+      float val = raw * 32767.0f;
+      val = (val > 0.0f) ? (val + 0.5f) : (val - 0.5f);
+      if (val > 32767.0f)
+        val = 32767.0f;
+      else if (val < -32768.0f)
+        val = -32768.0f;
+      decoder->pcm_out[i] = (int16_t)val;
+    }
 
-  audio_output_write(decoder->audio_out, decoder->pcm_out,
-                     frame_count * sizeof(int16_t), app->process_chain_mode);
+    audio_output_write(decoder->audio_out, decoder->pcm_out,
+                       frame_count * sizeof(int16_t), app->process_chain_mode);
+
+    processed_frames += frame_count;
+  }
 
   return input_bytes;
 }
@@ -4312,21 +4395,38 @@ static void output_noaawx_cleanup(ModuleContext *context) {
   NoaawxContext *decoder = (NoaawxContext *)app->module.output_private_data;
 
   audio_output_destroy(decoder->audio_out);
-  if (decoder->fm_demod)
+  if (decoder->fm_demod) {
     freqdem_destroy(decoder->fm_demod);
-  if (decoder->deemph_filter)
+    decoder->fm_demod = NULL;
+  }
+  if (decoder->deemph_filter) {
     iirfilt_rrrf_destroy(decoder->deemph_filter);
-  if (decoder->audio_lpf)
+    decoder->deemph_filter = NULL;
+  }
+  if (decoder->audio_lpf) {
     iirfilt_rrrf_destroy(decoder->audio_lpf);
-
-  if (decoder->afsk_nco)
+    decoder->audio_lpf = NULL;
+  }
+  if (decoder->afsk_nco) {
     nco_crcf_destroy(decoder->afsk_nco);
-  if (decoder->afsk_lpf)
+    decoder->afsk_nco = NULL;
+  }
+  if (decoder->afsk_lpf) {
     iirfilt_crcf_destroy(decoder->afsk_lpf);
-  if (decoder->afsk_fm)
+    decoder->afsk_lpf = NULL;
+  }
+  if (decoder->afsk_fm) {
     freqdem_destroy(decoder->afsk_fm);
-  if (decoder->afsk_sync)
+    decoder->afsk_fm = NULL;
+  }
+  if (decoder->afsk_resamp) {
+    resamp_rrrf_destroy(decoder->afsk_resamp);
+    decoder->afsk_resamp = NULL;
+  }
+  if (decoder->afsk_sync) {
     symsync_rrrf_destroy(decoder->afsk_sync);
+    decoder->afsk_sync = NULL;
+  }
 }
 
 static void output_noaawx_get_summary_info(const ModuleContext *context,
