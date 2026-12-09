@@ -31,9 +31,16 @@ static bool process_chain_queue_samples(void *context, const void *data,
   input_update_heartbeat(app);
   if (is_shutdown_requested() || input_has_error(app))
     return false;
+  if (num_samples == 0)
+    return true;
+  if (num_samples > UINT32_MAX) {
+    request_forceful_shutdown(
+        "Input packet sample count exceeds 32-bit serializer limit.", app);
+    return false;
+  }
 
   PacketWriteResult write_result = packet_serializer_write_packet(
-      app->process_chain.input_ring_buffer, num_samples, data, format,
+      app->process_chain.input_ring_buffer, (uint32_t)num_samples, data, format,
       app->config->input_sample_rate_hz);
 
   if (write_result == PACKET_WRITE_INACTIVE) {
@@ -103,7 +110,7 @@ void *process_chain_thread_chunker(void *arg) {
         request_forceful_shutdown(
             "Chunker: Fatal error parsing input buffer stream.", app);
         item->state = CHUNK_STATE_EMPTY;
-        queue_enqueue(app->process_chain.free_sample_chunk_queue, item);
+        queue_enqueue_forced(app->process_chain.free_sample_chunk_queue, item);
         break;
       }
 
@@ -134,9 +141,17 @@ void *process_chain_thread_chunker(void *arg) {
       item->current_buffer = item->ping_buffer;
 
       if (!config->dsp.raw_passthrough && item->frames_read > 0) {
-        sample_convert_block_to_cf32(
-            item->raw_input_data, item->current_buffer, item->frames_read,
-            item->packet_sample_format, config->dsp.input_gain);
+        if (!sample_convert_block_to_cf32(
+                item->raw_input_data, item->current_buffer,
+                (size_t)item->frames_read, item->packet_sample_format,
+                config->dsp.input_gain)) {
+          request_forceful_shutdown(
+              "Chunker: Fatal error converting input sample format.", app);
+          item->state = CHUNK_STATE_EMPTY;
+          queue_enqueue_forced(app->process_chain.free_sample_chunk_queue,
+                               item);
+          break;
+        }
       }
 
       if (item->frames_read > 0) {
@@ -192,9 +207,17 @@ void *process_chain_thread_chunker(void *arg) {
         item->current_buffer = item->ping_buffer;
 
         if (!config->dsp.raw_passthrough && item->frames_read > 0) {
-          sample_convert_block_to_cf32(
-              item->raw_input_data, item->current_buffer, item->frames_read,
-              item->packet_sample_format, config->dsp.input_gain);
+          if (!sample_convert_block_to_cf32(
+                  item->raw_input_data, item->current_buffer,
+                  (size_t)item->frames_read, item->packet_sample_format,
+                  config->dsp.input_gain)) {
+            request_forceful_shutdown(
+                "Chunker: Fatal error converting input sample format.", app);
+            item->state = CHUNK_STATE_EMPTY;
+            queue_enqueue_forced(app->process_chain.free_sample_chunk_queue,
+                                 item);
+            break;
+          }
         }
 
         if (item->frames_read > 0) {
@@ -258,7 +281,8 @@ void *process_chain_thread_output(void *arg) {
   ModuleContext context = {.config = args->config, .app = app};
 
   if (!out_api || !out_api->write_chunk) {
-    log_error("Output module does not implement write_chunk.");
+    request_forceful_shutdown("Output module does not implement write_chunk.",
+                              app);
     return NULL;
   }
 
@@ -278,9 +302,16 @@ void *process_chain_thread_output(void *arg) {
             item->current_buffer[i] *= gain;
           }
         }
-        sample_convert_cf32_to_block(
-            item->current_buffer, item->final_output_data,
-            item->frames_to_write, app->dsp.process_chain_sample_format);
+        if (!sample_convert_cf32_to_block(
+                item->current_buffer, item->final_output_data,
+                item->frames_to_write, app->dsp.process_chain_sample_format)) {
+          request_forceful_shutdown(
+              "Output: Fatal error converting output sample format.", app);
+          item->state = CHUNK_STATE_EMPTY;
+          queue_enqueue_forced(app->process_chain.free_sample_chunk_queue,
+                               item);
+          break;
+        }
       }
       size_t bytes_to_write =
           item->frames_to_write * app->module.output_bytes_per_iq_sample;

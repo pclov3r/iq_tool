@@ -41,9 +41,22 @@ PacketWriteResult packet_serializer_write_packet(RingBuffer *buffer,
     return PACKET_WRITE_INACTIVE;
   }
 
+  // Never emit a 0-sample data packet (chunker treats 0 frames as EOF).
+  if (num_samples == 0) {
+    return PACKET_WRITE_SUCCESS;
+  }
+  if (!sample_data) {
+    return PACKET_WRITE_INACTIVE;
+  }
+
   const SampleFormatInfo *fmt_info = get_format_info_by_enum(format);
   size_t bytes_per_sample = fmt_info ? fmt_info->bytes_per_iq_sample : 0;
-  size_t data_size = num_samples * bytes_per_sample;
+  if (bytes_per_sample == 0 ||
+      (size_t)num_samples >
+          (SIZE_MAX - sizeof(PacketHeader)) / bytes_per_sample) {
+    return PACKET_WRITE_INACTIVE;
+  }
+  size_t data_size = (size_t)num_samples * bytes_per_sample;
   size_t total_needed = sizeof(PacketHeader) + data_size;
 
   // Atomic Check: If we cannot write the entire packet, we write nothing to
@@ -105,6 +118,21 @@ PacketWriteResult packet_serializer_write_reset_event(RingBuffer *buffer) {
 
 // --- READ IMPLEMENTATION ---
 
+static size_t _ring_buffer_read_exact(RingBuffer *buffer, void *dst,
+                                      size_t total_bytes) {
+  size_t total_read = 0;
+  unsigned char *out = (unsigned char *)dst;
+  while (total_read < total_bytes) {
+    size_t n = ring_buffer_read(buffer, out + total_read,
+                                total_bytes - total_read);
+    if (n == 0) {
+      break;
+    }
+    total_read += n;
+  }
+  return total_read;
+}
+
 int64_t packet_serializer_read_packet(
     RingBuffer *buffer, SampleChunk *target_chunk, SerializerState *state,
     bool *is_reset_event, size_t request_size_samples, bool raw_passthrough) {
@@ -113,24 +141,29 @@ int64_t packet_serializer_read_packet(
   // 1. Fetch Header if needed
   if (state->samples_remaining_in_packet == 0) {
     PacketHeader header;
+    memset(&header, 0, sizeof(header));
 
-    // Single atomic read of the 32-byte header
-    size_t bytes_read = ring_buffer_read(buffer, &header, sizeof(header));
+    size_t bytes_read = _ring_buffer_read_exact(buffer, &header, sizeof(header));
 
     if (bytes_read == 0)
       return 0; // End of Stream (Normal)
 
     // SANITY CHECK: Fail Fast.
     if (bytes_read < sizeof(header) || header.magic != IQPK_MAGIC) {
-      log_error("Stream Sync Error: Magic number mismatch! Expected 0x%08X, "
-                "got 0x%08X. Buffer overrun likely.",
-                IQPK_MAGIC, header.magic);
+      log_error("Stream Sync Error: Magic number mismatch or truncated header "
+                "(read %zu/%zu, expected 0x%08X, got 0x%08X).",
+                bytes_read, sizeof(header), IQPK_MAGIC, header.magic);
       return -1;
     }
 
     if (header.flags & PACKET_FLAG_STREAM_RESET) {
       *is_reset_event = true;
       return 0;
+    }
+
+    if (header.num_samples == 0) {
+      log_error("Stream Error: Received zero-length non-reset data packet.");
+      return -1;
     }
 
     state->samples_remaining_in_packet = header.num_samples;
@@ -160,15 +193,22 @@ int64_t packet_serializer_read_packet(
 
   // Validate capacity
   size_t capacity_samples = capacity_bytes / bpp;
+  if (capacity_samples == 0) {
+    log_error("Stream Error: Target chunk buffer capacity (%zu B) too small "
+              "for sample size (%zu B).",
+              capacity_bytes, bpp);
+    return -1;
+  }
   if (samples_to_read > capacity_samples)
     samples_to_read = capacity_samples;
 
   if (samples_to_read == 0)
-    return 0;
+    return -1;
 
-  // Read
+  // Read exact payload bytes across partial ring buffer reads
   size_t bytes_to_read = samples_to_read * bpp;
-  if (ring_buffer_read(buffer, target_buffer, bytes_to_read) < bytes_to_read) {
+  if (_ring_buffer_read_exact(buffer, target_buffer, bytes_to_read) <
+      bytes_to_read) {
     log_error("Stream Error: Unexpected end of buffer while reading payload.");
     return -1;
   }

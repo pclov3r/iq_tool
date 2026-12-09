@@ -260,6 +260,20 @@ bool sample_convert_block_to_cf32(const void *restrict input_buffer,
 #undef S24_IN_STEP
     break;
   }
+  case U24: {
+    const uint8_t *restrict in_ptr = (const uint8_t *)input_buffer;
+    float *restrict out_raw = (float *)output_buffer;
+    const double offset = 8388607.5;
+    const double normalizer = (1.0 / 8388608.0) * (double)gain;
+    for (size_t i = 0; i < num_frames; ++i) {
+      uint32_t u_val = (uint32_t)in_ptr[0] | ((uint32_t)in_ptr[1] << 8) |
+                       ((uint32_t)in_ptr[2] << 16);
+      out_raw[i * 2] = (float)(((double)u_val - offset) * normalizer);
+      out_raw[i * 2 + 1] = 0.0f;
+      in_ptr += 3;
+    }
+    break;
+  }
   case CU16:
     BLOCK_TO_CF32_UNSIGNED(uint16_t, 32767.5f, 1.0f / 32768.0f);
     break;

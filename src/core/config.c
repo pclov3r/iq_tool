@@ -38,13 +38,18 @@ bool validate_output_type_and_sample_format(AppConfig *config) {
         return false;
       }
     }
+    const SampleFormatInfo *bb_fmt =
+        get_format_info_by_name(config->baseband_sample_format.format_str);
     config->baseband_sample_format.format =
-        get_format_info_by_name(config->baseband_sample_format.format_str)
-            ? get_format_info_by_name(config->baseband_sample_format.format_str)
-                  ->format_enum
-            : FORMAT_UNKNOWN;
+        bb_fmt ? bb_fmt->format_enum : FORMAT_UNKNOWN;
     if (config->baseband_sample_format.format == FORMAT_UNKNOWN) {
       log_error("Invalid sample format '%s'.",
+                config->baseband_sample_format.format_str);
+      return false;
+    }
+    if (bb_fmt->channels == 1) {
+      log_error("Real-only sample format '%s' is not supported for complex "
+                "baseband output.",
                 config->baseband_sample_format.format_str);
       return false;
     }
@@ -65,13 +70,18 @@ bool validate_output_type_and_sample_format(AppConfig *config) {
         return false;
       }
     }
+    const SampleFormatInfo *out_fmt =
+        get_format_info_by_name(config->output_sample_format.format_str);
     config->output_sample_format.format =
-        get_format_info_by_name(config->output_sample_format.format_str)
-            ? get_format_info_by_name(config->output_sample_format.format_str)
-                  ->format_enum
-            : FORMAT_UNKNOWN;
+        out_fmt ? out_fmt->format_enum : FORMAT_UNKNOWN;
     if (config->output_sample_format.format == FORMAT_UNKNOWN) {
       log_error("Invalid sample format '%s'.",
+                config->output_sample_format.format_str);
+      return false;
+    }
+    if (out_fmt->channels == 1 && !config->dsp.raw_passthrough) {
+      log_error("Real-only sample format '%s' is not supported for complex "
+                "I/Q output.",
                 config->output_sample_format.format_str);
       return false;
     }
