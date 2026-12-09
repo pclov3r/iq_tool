@@ -982,10 +982,14 @@ static void *input_sdrplay_push_samples_to_queue(ModuleContext *context,
   cbFns.EventCbFn = input_sdrplay_event_callback;
   cbFns.StreamACbFn = input_sdrplay_buffered_stream_callback;
 
+  if (!driver_start_streaming(&private_data->state)) {
+    return NULL;
+  }
+
   sdrplay_api_ErrT api_error =
       sdrplay_api_Init(private_data->sdr_device->dev, &cbFns, app);
-  if (api_error == sdrplay_api_Success)
-    driver_start_streaming(&private_data->state);
+  if (api_error != sdrplay_api_Success)
+    driver_finish_streaming(&private_data->state);
 
   // After a successful Init, explicitly apply the Bias-T setting if requested.
   if (api_error == sdrplay_api_Success &&

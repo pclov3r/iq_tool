@@ -744,15 +744,16 @@ static void *input_bladerf_push_samples_to_queue(ModuleContext *context,
   }
 
   bladerf_channel_layout layout = BLADERF_RX_X1;
-  driver_start_streaming(&private_data->state);
-  status = bladerf_stream(private_data->rx_stream, layout);
-  driver_finish_streaming(&private_data->state);
+  if (driver_start_streaming(&private_data->state)) {
+    status = bladerf_stream(private_data->rx_stream, layout);
+    driver_finish_streaming(&private_data->state);
 
-  if (status != 0 && !is_shutdown_requested()) {
-    char error_buffer[256];
-    snprintf(error_buffer, sizeof(error_buffer), "bladerf_stream() failed: %s",
-             bladerf_strerror(status));
-    request_forceful_shutdown(error_buffer, app);
+    if (status != 0 && !is_shutdown_requested()) {
+      char error_buffer[256];
+      snprintf(error_buffer, sizeof(error_buffer), "bladerf_stream() failed: %s",
+               bladerf_strerror(status));
+      request_forceful_shutdown(error_buffer, app);
+    }
   }
 
   bladerf_deinit_stream(private_data->rx_stream);

@@ -45,18 +45,27 @@ static inline bool driver_start_streaming(atomic_int *state) {
 }
 
 /**
- * @brief Atomically transitions from STREAMING to STOPPED.
- * @return true if this call performed the transition (caller must cancel/stop
- * hardware), false if already stopped or not streaming.
+ * @brief Atomically transitions from STREAMING or OPEN to STOPPED.
+ *
+ * Transitioning OPEN -> STOPPED prevents a late driver_start_streaming() call
+ * from starting hardware capture after shutdown has already been requested.
+ *
+ * @return true if the driver was actively STREAMING (caller must cancel/stop
+ * hardware), false if it was OPEN, already STOPPED, or CLOSED.
  */
 static inline bool driver_stop_streaming(atomic_int *state) {
   if (!state) {
     return false;
   }
-  int expected = DRIVER_STATE_STREAMING;
-  return atomic_compare_exchange_strong_explicit(
-      state, &expected, DRIVER_STATE_STOPPED, memory_order_acq_rel,
-      memory_order_acquire);
+  int current = atomic_load_explicit(state, memory_order_acquire);
+  while (current == DRIVER_STATE_STREAMING || current == DRIVER_STATE_OPEN) {
+    if (atomic_compare_exchange_weak_explicit(
+            state, &current, DRIVER_STATE_STOPPED, memory_order_acq_rel,
+            memory_order_acquire)) {
+      return (current == DRIVER_STATE_STREAMING);
+    }
+  }
+  return false;
 }
 
 /**

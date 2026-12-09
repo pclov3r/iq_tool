@@ -363,7 +363,9 @@ static void *input_rtlsdr_push_samples_to_queue(ModuleContext *context,
   int result;
 
   // NOTE: rtlsdr_read_async BLOCKS until the stream stops or is cancelled.
-  driver_start_streaming(&private_data->state);
+  if (!driver_start_streaming(&private_data->state)) {
+    return NULL;
+  }
   result = rtlsdr_read_async(private_data->dev, input_rtlsdr_stream_callback,
                              app, 0, 0);
   driver_finish_streaming(&private_data->state);

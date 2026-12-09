@@ -13,6 +13,7 @@
 #include "app_context.h"
 #include "config/constants.h"
 #include "config/process_chain_default.h"
+#include "keyboard_handler.h"
 #include "log.h"
 #include "module_registry.h"
 #include "packet_serializer.h"
@@ -23,6 +24,7 @@
 #include "sample_format_table.h"
 #include "signal_handler.h"
 #include "thread_manager.h"
+#include "utility_threads.h"
 #include "wait_event.h"
 #include <errno.h>
 #include <math.h>
@@ -32,7 +34,8 @@
 #include <string.h>
 
 // Helper macro to align a size up to the next power of 2 boundary
-#define ALIGN_UP(size, align) (((size) + (align) - 1) & ~((align) - 1))
+#define ALIGN_UP(size, align)                                                  \
+  (((size_t)(size) + ((size_t)(align) - 1U)) & ~((size_t)(align) - 1U))
 
 // --- Private Function Prototypes for Setup Helpers ---
 static bool _init_queues_and_buffers(AppConfig *config, AppContext *app);
@@ -103,6 +106,10 @@ static bool resolve_process_chain_config(AppConfig *config, AppContext *app) {
 
   // --- Step 3: Validate Rate Scalar ---
   double input_rate_d = config->input_sample_rate_hz;
+  if (!utility_is_finite_f64(input_rate_d) || input_rate_d <= 0.0) {
+    log_fatal("Input sample rate is invalid (%.15g Hz).", input_rate_d);
+    return false;
+  }
   double rate_scalar = app->dsp.process_chain_sample_rate_hz / input_rate_d;
 
   if (config->dsp.raw_passthrough) {
@@ -114,7 +121,8 @@ static bool resolve_process_chain_config(AppConfig *config, AppContext *app) {
     rate_scalar = 1.0;
   }
 
-  if (!isfinite(rate_scalar) || rate_scalar < PROCESS_CHAIN_MIN_RATE_SCALAR ||
+  if (!utility_is_finite_f64(rate_scalar) ||
+      rate_scalar < PROCESS_CHAIN_MIN_RATE_SCALAR ||
       rate_scalar > PROCESS_CHAIN_MAX_RATE_SCALAR) {
     log_error("Calculated rate scalar (%.6f) is invalid or outside "
               "acceptable range.",
@@ -123,10 +131,15 @@ static bool resolve_process_chain_config(AppConfig *config, AppContext *app) {
   }
 
   if (app->module.input_info.frames > 0) {
-    atomic_store_explicit(
-        &app->stats.expected_total_output_frames,
-        (long long)round((double)app->module.input_info.frames * rate_scalar),
-        memory_order_relaxed);
+    double expected_d =
+        round((double)app->module.input_info.frames * rate_scalar);
+    int64_t expected_frames =
+        (utility_is_finite_f64(expected_d) && expected_d > 0.0 &&
+         expected_d < (double)INT64_MAX)
+            ? (int64_t)expected_d
+            : -1;
+    atomic_store_explicit(&app->stats.expected_total_output_frames,
+                          expected_frames, memory_order_relaxed);
   } else {
     atomic_store_explicit(&app->stats.expected_total_output_frames, -1,
                           memory_order_relaxed);
@@ -215,23 +228,25 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
     }
   }
 
+  // 3. Absolute Chunk Limit Safety Check (overflow-safe before adding padding)
+  if (absolute_max_size >
+      (size_t)PROCESS_CHAIN_MAX_CHUNK_SAMPLES -
+          (size_t)PROCESS_CHAIN_BUFFER_PADDING_SAMPLES) {
+    log_error(
+        "Calculated process_chain chunk size (%zu samples) exceeds safety "
+        "limit (%d).",
+        absolute_max_size, PROCESS_CHAIN_MAX_CHUNK_SAMPLES);
+    log_error("Try reducing the output sample rate or manually lowering "
+              "--filter-taps.");
+    return false;
+  }
+
   size_t sample_allocation_count =
       absolute_max_size + PROCESS_CHAIN_BUFFER_PADDING_SAMPLES;
 
   // Store the results for runtime usage
   app->process_chain.read_chunk_size = calculated_input_samples;
   app->process_chain.alloc_size_samples = sample_allocation_count;
-
-  // 3. Absolute Chunk Limit Safety Check
-  if (app->process_chain.alloc_size_samples > PROCESS_CHAIN_MAX_CHUNK_SAMPLES) {
-    log_error(
-        "Calculated process_chain chunk size (%zu samples) exceeds safety "
-        "limit (%d).",
-        app->process_chain.alloc_size_samples, PROCESS_CHAIN_MAX_CHUNK_SAMPLES);
-    log_error("Try reducing the output sample rate or manually lowering "
-              "--filter-taps.");
-    return false;
-  }
 
   // -------------------------------------------------------------------------
   // 4. Calculate Dynamic ProcessChain Depth ("Trays")
@@ -240,7 +255,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
 
   // FAIL FAST: If the input rate is unknown or invalid, we cannot safely
   // configure the process_chain.
-  if (input_rate <= 0.0) {
+  if (!utility_is_finite_f64(input_rate) || input_rate <= 0.0) {
     log_fatal("Input sample rate is invalid (%.15g Hz). Cannot "
               "calculate buffer depth.",
               input_rate);
@@ -252,15 +267,16 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   double seconds_per_chunk =
       (double)app->process_chain.read_chunk_size / input_rate;
 
-  // How many chunks do we need to hit the target duration?
-  size_t calculated_chunks =
-      (size_t)(PROCESS_CHAIN_TARGET_BUFFER_DURATION_SEC / seconds_per_chunk);
-
-  // Apply Sanity Clamps
-  if (calculated_chunks < PROCESS_CHAIN_MIN_CHUNKS)
-    calculated_chunks = PROCESS_CHAIN_MIN_CHUNKS;
-  if (calculated_chunks > PROCESS_CHAIN_MAX_CHUNKS)
-    calculated_chunks = PROCESS_CHAIN_MAX_CHUNKS;
+  // Clamp in double BEFORE casting to size_t to avoid float-to-int UB.
+  double calculated_chunks_d =
+      (double)PROCESS_CHAIN_TARGET_BUFFER_DURATION_SEC / seconds_per_chunk;
+  if (!utility_is_finite_f64(calculated_chunks_d) ||
+      calculated_chunks_d < (double)PROCESS_CHAIN_MIN_CHUNKS) {
+    calculated_chunks_d = (double)PROCESS_CHAIN_MIN_CHUNKS;
+  } else if (calculated_chunks_d > (double)PROCESS_CHAIN_MAX_CHUNKS) {
+    calculated_chunks_d = (double)PROCESS_CHAIN_MAX_CHUNKS;
+  }
+  size_t calculated_chunks = (size_t)calculated_chunks_d;
 
   app->process_chain.num_chunks = calculated_chunks;
 
@@ -286,6 +302,13 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   size_t struct_stride = ALIGN_UP(sizeof(SampleChunk), MEM_ARENA_ALIGNMENT);
   size_t total_tray_size =
       struct_stride + raw_stride + (complex_stride * 2) + final_stride;
+
+  if (total_tray_size == 0 ||
+      app->process_chain.num_chunks > SIZE_MAX / total_tray_size) {
+    log_fatal("Chunk data pool size overflow (%zu chunks x %zu bytes).",
+              app->process_chain.num_chunks, total_tray_size);
+    return false;
+  }
 
   // Allocate the big data block from the setup arena
   app->process_chain.chunk_data_pool =
@@ -347,14 +370,15 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   // the input module)
   if (app->process_chain_mode != PROCESS_CHAIN_MODE_SYNCHRONOUS_PULL &&
       app->process_chain.input_ring_buffer == NULL) {
-    size_t input_buffer_bytes =
-        (size_t)(input_rate * INPUT_BUFFER_DURATION_SEC *
-                 app->module.input_bytes_per_iq_sample);
-
-    if (input_buffer_bytes < INPUT_BUFFER_MIN_BYTES)
-      input_buffer_bytes = INPUT_BUFFER_MIN_BYTES;
-    if (input_buffer_bytes > INPUT_BUFFER_MAX_BYTES)
-      input_buffer_bytes = INPUT_BUFFER_MAX_BYTES;
+    double input_buffer_d = input_rate * (double)INPUT_BUFFER_DURATION_SEC *
+                            (double)app->module.input_bytes_per_iq_sample;
+    if (!utility_is_finite_f64(input_buffer_d) ||
+        input_buffer_d < (double)INPUT_BUFFER_MIN_BYTES) {
+      input_buffer_d = (double)INPUT_BUFFER_MIN_BYTES;
+    } else if (input_buffer_d > (double)INPUT_BUFFER_MAX_BYTES) {
+      input_buffer_d = (double)INPUT_BUFFER_MAX_BYTES;
+    }
+    size_t input_buffer_bytes = (size_t)input_buffer_d;
 
     app->process_chain.input_buffer_size = input_buffer_bytes;
 
@@ -399,6 +423,14 @@ bool process_chain_execute(ProcessChainContext *context) {
     process_chain_close_dsp_modules(context);
     return false;
   }
+
+  // Publish fully-initialized context to signal handler only once all queues,
+  // ring buffers, and events exist (eliminates startup data races).
+  signal_handler_set_context(app);
+
+  // Start watchdog and keyboard listener only AFTER shutdown_event exists.
+  setup_input_watchdog(app);
+  setup_keyboard_handler(app);
 
   // --- Step 4: Use the application thread manager ---
   ThreadManager *manager = &app->thread_manager;
@@ -483,6 +515,7 @@ bool process_chain_execute(ProcessChainContext *context) {
 
   // --- Step 6: Wait for all spawned threads to complete ---
   thread_manager_join_all(manager);
+  signal_handler_clear_context();
   log_debug("All process_chain threads have completed.");
   success =
       (atomic_load_explicit(&app->stats.stream_state, memory_order_relaxed) !=
@@ -596,43 +629,37 @@ static bool _init_queues_and_buffers(AppConfig *config, AppContext *app) {
   if (!app->process_chain.active_queues)
     return false;
 
-  // active_queues[0] is chunker_output
-  app->process_chain.chunker_output_queue =
-      (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
-  if (!app->process_chain.chunker_output_queue ||
-      !queue_init(app->process_chain.chunker_output_queue, queue_capacity,
-                  arena))
+  // active_queues[0] is chunker_output (publish pointer ONLY after queue_init)
+  Queue *chunker_q = (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
+  if (!chunker_q || !queue_init(chunker_q, queue_capacity, arena))
     return false;
-  app->process_chain.active_queues[0] = app->process_chain.chunker_output_queue;
+  app->process_chain.chunker_output_queue = chunker_q;
+  app->process_chain.active_queues[0] = chunker_q;
 
   // allocate intermediate queues
   for (int i = 1; i < app->process_chain.num_active_queues - 1; i++) {
-    app->process_chain.active_queues[i] =
-        (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
-    if (!app->process_chain.active_queues[i] ||
-        !queue_init(app->process_chain.active_queues[i], queue_capacity, arena))
+    Queue *stage_q = (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
+    if (!stage_q || !queue_init(stage_q, queue_capacity, arena))
       return false;
+    app->process_chain.active_queues[i] = stage_q;
   }
 
   // allocate output queue
   if (app->process_chain.num_active_queues > 1) {
-    app->process_chain.output_queue =
-        (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
-    if (!app->process_chain.output_queue ||
-        !queue_init(app->process_chain.output_queue, queue_capacity, arena))
+    Queue *out_q = (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
+    if (!out_q || !queue_init(out_q, queue_capacity, arena))
       return false;
+    app->process_chain.output_queue = out_q;
     app->process_chain.active_queues[app->process_chain.num_active_queues - 1] =
-        app->process_chain.output_queue;
+        out_q;
   } else {
     app->process_chain.output_queue = app->process_chain.chunker_output_queue;
   }
 
-  app->process_chain.free_sample_chunk_queue =
-      (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
-  if (!app->process_chain.free_sample_chunk_queue ||
-      !queue_init(app->process_chain.free_sample_chunk_queue, queue_capacity,
-                  arena))
+  Queue *free_q = (Queue *)mem_arena_alloc(arena, sizeof(Queue), true);
+  if (!free_q || !queue_init(free_q, queue_capacity, arena))
     return false;
+  app->process_chain.free_sample_chunk_queue = free_q;
 
   for (size_t i = 0; i < app->process_chain.num_chunks; ++i) {
     if (!queue_enqueue(app->process_chain.free_sample_chunk_queue,

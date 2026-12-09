@@ -630,7 +630,9 @@ static void *input_hydrasdr_push_samples_to_queue(ModuleContext *context,
 
   hydrasdr_sample_block_cb_fn callback_fn =
       input_hydrasdr_buffered_stream_callback;
-  driver_start_streaming(&private_data->state);
+  if (!driver_start_streaming(&private_data->state)) {
+    return NULL;
+  }
   result = hydrasdr_start_rx(private_data->dev, callback_fn, app);
   if (result != HYDRASDR_SUCCESS) {
     driver_finish_streaming(&private_data->state);

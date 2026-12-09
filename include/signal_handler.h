@@ -53,12 +53,25 @@ void reset_shutdown_flag(void);
 void request_shutdown(void);
 
 /**
- * @brief Clears the AppContext pointer held by the signal handler.
+ * @brief Publishes a fully initialized AppContext to the signal handler.
  *
- * Must be called before the AppContext is freed/goes out of scope to prevent
- * the signal handler thread from dereferencing a dangling pointer.
+ * If shutdown was already requested before publication, the context's queues,
+ * ring buffers, and events are signaled immediately.
+ */
+void signal_handler_set_context(AppContext *app);
+
+/**
+ * @brief Clears the AppContext pointer held by the signal handler and waits
+ * for any in-flight request_shutdown() to finish accessing it.
  */
 void signal_handler_clear_context(void);
+
+/**
+ * @brief Stops and joins the signal handler thread (POSIX) or unregisters the
+ * console control handler (Windows). Must be called before destroying
+ * g_console_mutex.
+ */
+void signal_handler_teardown(void);
 
 /**
  * @brief Handles a fatal error that occurs within any processing thread.

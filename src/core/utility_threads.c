@@ -39,7 +39,10 @@ void *sdr_init_watchdog_thread(void *arg) {
         SDR_INITIALIZE_TIMEOUT_MS / 1000);
 
     if (len > 0) {
-      platform_write_stderr(fatal_message, (size_t)len);
+      size_t to_write = ((size_t)len < sizeof(fatal_message))
+                            ? (size_t)len
+                            : (sizeof(fatal_message) - 1);
+      platform_write_stderr(fatal_message, to_write);
     }
     _exit(EXIT_FAILURE);
   }
@@ -53,7 +56,9 @@ void *sdr_init_watchdog_thread(void *arg) {
  */
 static void *input_watchdog_thread(void *arg) {
   AppContext *app = (AppContext *)arg;
-  const AppConfig *config = app ? app->config : NULL;
+  if (!app || !app->process_chain.shutdown_event)
+    return NULL;
+  const AppConfig *config = app->config;
 
   // Give the SDR a moment to start up before we start checking
   if (wait_event_wait_timeout(app->process_chain.shutdown_event,
@@ -94,7 +99,10 @@ static void *input_watchdog_thread(void *arg) {
           WATCHDOG_TIMEOUT_MS / 1000);
 
       if (len > 0) {
-        platform_write_stderr(fatal_message, (size_t)len);
+        size_t to_write = ((size_t)len < sizeof(fatal_message))
+                              ? (size_t)len
+                              : (sizeof(fatal_message) - 1);
+        platform_write_stderr(fatal_message, to_write);
       }
 
       // Terminate the entire process immediately. This is the only correct

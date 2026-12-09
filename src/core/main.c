@@ -19,7 +19,6 @@
 #include "app_context.h"
 #include "cli.h"
 #include "config/constants.h"
-#include "keyboard_handler.h"
 #include "log.h"
 #include "mem_arena.h"
 #include "module.h"
@@ -110,7 +109,7 @@ int main(int argc, char *argv[]) {
 
   initialize_app_context(&config, &app);
   reset_shutdown_flag();
-  if (!setup_signal_handlers(&app)) {
+  if (!setup_signal_handlers(NULL)) {
     goto cleanup;
   }
 
@@ -198,13 +197,18 @@ int main(int argc, char *argv[]) {
     log_info("Starting %s file processing...", config.input_module.name);
   }
 
+  if (is_shutdown_requested()) {
+    atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_STOPPED,
+                          memory_order_release);
+    exit_status = EXIT_SUCCESS;
+    goto cleanup;
+  }
+
   app.stats.progress_callback = application_progress_callback;
   app.stats.progress_callback_udata = &g_console_mutex;
-  atomic_init(&app.stats.stream_state, STREAM_STATE_RUNNING);
+  atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_RUNNING,
+                        memory_order_release);
   app.stats.start_time = time(NULL);
-
-  setup_input_watchdog(&app);
-  setup_keyboard_handler(&app);
 
   if (!process_chain_execute(&process_chain_context)) {
     log_fatal("Processing execution failed.");
@@ -218,8 +222,8 @@ int main(int argc, char *argv[]) {
   exit_status = processing_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
-  signal_handler_clear_context();
   thread_manager_join_all(&app.thread_manager);
+  signal_handler_clear_context();
 
   if (!resources_initialized && exit_status == EXIT_SUCCESS) {
     atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_ERROR,
@@ -266,11 +270,17 @@ cleanup:
     }
   }
 
+  thread_manager_destroy(&app.thread_manager);
   if (arena_initialized) {
     mem_arena_destroy(&app.process_chain.setup_arena);
   }
 
-  atomic_store(&g_console_mutex_initialized, false);
+  // Join the signal handler thread (POSIX) / unregister Ctrl handler (Win32)
+  // BEFORE destroying g_console_mutex to prevent TOCTOU use-after-free.
+  signal_handler_teardown();
+
+  atomic_store_explicit(&g_console_mutex_initialized, false,
+                        memory_order_release);
   log_set_lock(NULL, NULL);
   pthread_mutex_destroy(&g_console_mutex);
 
@@ -330,6 +340,7 @@ static bool init_input_module(AppConfig *config, AppContext *app) {
   if (watchdog_ctx.completion_event) {
     wait_event_destroy(watchdog_ctx.completion_event);
   }
+  thread_manager_destroy(&watchdog_tm);
 
   return init_ok;
 }
