@@ -378,7 +378,8 @@ size_t ring_buffer_write(RingBuffer *ring_buffer, const void *data,
 size_t ring_buffer_write_packet(RingBuffer *ring_buffer, const void *header,
                                 size_t header_length, const void *payload,
                                 size_t payload_length) {
-  if (!ring_buffer || !header ||
+  if (!ring_buffer || !header || (!payload && payload_length > 0) ||
+      payload_length > SIZE_MAX - header_length ||
       !is_writable_state(
           atomic_load_explicit(&ring_buffer->state, memory_order_acquire)))
     return 0;

@@ -20,6 +20,7 @@
 #include "config/constants.h"
 #include <pthread.h>
 #include <stdalign.h>
+#include <stdatomic.h>
 #include <stddef.h>
 
 // --- Struct Definitions ---
@@ -108,7 +109,7 @@ typedef struct Queue {
       not_empty_cond; ///< Condition variable to signal when an item is added.
   pthread_cond_t
       not_full_cond; ///< Condition variable to signal when an item is removed.
-  QueueState state;  ///< Explicit lifecycle state.
+  atomic_int state;  ///< Explicit atomic lifecycle state (QueueState).
 } Queue;
 
 #endif // PROCESS_CHAIN_TYPES_H_

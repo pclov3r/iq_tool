@@ -66,7 +66,12 @@ WaitEvent *wait_event_create(struct MemoryArena *arena) {
     pthread_mutex_destroy(&wait_event->mutex);
     return NULL;
   }
-  pthread_condattr_setclock(&condition_attribute, CLOCK_MONOTONIC);
+  if (pthread_condattr_setclock(&condition_attribute, CLOCK_MONOTONIC) != 0) {
+    log_fatal("Failed to configure CLOCK_MONOTONIC on wait_event cond.");
+    pthread_condattr_destroy(&condition_attribute);
+    pthread_mutex_destroy(&wait_event->mutex);
+    return NULL;
+  }
   if (pthread_cond_init(&wait_event->cond, &condition_attribute) != 0) {
     log_fatal("Failed to init wait_event cond.");
     pthread_condattr_destroy(&condition_attribute);
@@ -96,6 +101,12 @@ void wait_event_destroy(WaitEvent *wait_event) {
     wait_event->handle = NULL;
   }
 #else
+  int pre_state =
+      atomic_load_explicit(&wait_event->state, memory_order_acquire);
+  if (pre_state != WAIT_EVENT_STATE_WAITING &&
+      pre_state != WAIT_EVENT_STATE_SIGNALED) {
+    return;
+  }
   pthread_mutex_lock(&wait_event->mutex);
   int current_state =
       atomic_load_explicit(&wait_event->state, memory_order_acquire);
@@ -127,6 +138,12 @@ void wait_event_signal(WaitEvent *wait_event) {
   }
   SetEvent(wait_event->handle);
 #else
+  int pre_state =
+      atomic_load_explicit(&wait_event->state, memory_order_acquire);
+  if (pre_state != WAIT_EVENT_STATE_WAITING &&
+      pre_state != WAIT_EVENT_STATE_SIGNALED) {
+    return;
+  }
   pthread_mutex_lock(&wait_event->mutex);
   int current_state =
       atomic_load_explicit(&wait_event->state, memory_order_acquire);
@@ -154,6 +171,12 @@ void wait_event_wait(WaitEvent *wait_event) {
     return;
   WaitForSingleObject(wait_event->handle, INFINITE);
 #else
+  int pre_state =
+      atomic_load_explicit(&wait_event->state, memory_order_acquire);
+  if (pre_state != WAIT_EVENT_STATE_WAITING &&
+      pre_state != WAIT_EVENT_STATE_SIGNALED) {
+    return;
+  }
   pthread_mutex_lock(&wait_event->mutex);
   while (atomic_load_explicit(&wait_event->state, memory_order_acquire) ==
          WAIT_EVENT_STATE_WAITING) {
@@ -184,6 +207,12 @@ WaitEventResult wait_event_wait_timeout(WaitEvent *wait_event,
   }
   return WAIT_EVENT_RESULT_INACTIVE;
 #elif defined(__APPLE__)
+  int pre_state =
+      atomic_load_explicit(&wait_event->state, memory_order_acquire);
+  if (pre_state != WAIT_EVENT_STATE_WAITING &&
+      pre_state != WAIT_EVENT_STATE_SIGNALED) {
+    return WAIT_EVENT_RESULT_INACTIVE;
+  }
   struct timespec deadline;
   clock_gettime(CLOCK_MONOTONIC, &deadline);
   platform_timespec_add_ms(&deadline, timeout_ms);
@@ -202,7 +231,7 @@ WaitEventResult wait_event_wait_timeout(WaitEvent *wait_event,
 
     int wait_status = pthread_cond_timedwait_relative_np(
         &wait_event->cond, &wait_event->mutex, &relative_timeout);
-    if (wait_status == ETIMEDOUT) {
+    if (wait_status != 0) {
       break;
     }
   }
@@ -218,6 +247,12 @@ WaitEventResult wait_event_wait_timeout(WaitEvent *wait_event,
   }
   return WAIT_EVENT_RESULT_INACTIVE;
 #else
+  int pre_state =
+      atomic_load_explicit(&wait_event->state, memory_order_acquire);
+  if (pre_state != WAIT_EVENT_STATE_WAITING &&
+      pre_state != WAIT_EVENT_STATE_SIGNALED) {
+    return WAIT_EVENT_RESULT_INACTIVE;
+  }
   struct timespec deadline;
   clock_gettime(CLOCK_MONOTONIC, &deadline);
   platform_timespec_add_ms(&deadline, timeout_ms);
@@ -227,7 +262,7 @@ WaitEventResult wait_event_wait_timeout(WaitEvent *wait_event,
          WAIT_EVENT_STATE_WAITING) {
     int wait_result =
         pthread_cond_timedwait(&wait_event->cond, &wait_event->mutex, &deadline);
-    if (wait_result == ETIMEDOUT) {
+    if (wait_result != 0) {
       break;
     }
   }

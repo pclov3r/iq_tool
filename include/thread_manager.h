@@ -9,6 +9,7 @@
 #include "config/constants.h"
 #include "platform.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 struct MemoryArena;
@@ -39,7 +40,7 @@ typedef struct ThreadManager {
   ManagedThread threads[MAX_MANAGED_THREADS];
   TrampolineArg trampoline_args[MAX_MANAGED_THREADS];
   int num_threads_started;
-  ThreadManagerState state;
+  atomic_int state;
   pthread_mutex_t lock;
   struct MemoryArena *arena;
 } ThreadManager;

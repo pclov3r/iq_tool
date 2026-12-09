@@ -6,7 +6,12 @@
 #include "queue.h"
 #include "log.h"
 #include "mem_arena.h" // For mem_arena_alloc
+#include <stdatomic.h>
 #include <string.h>
+
+static inline bool queue_state_is_live(int state) {
+  return state == QUEUE_STATE_ACTIVE || state == QUEUE_STATE_DRAINING;
+}
 
 bool queue_init(Queue *queue, size_t capacity, MemoryArena *arena) {
   if (!queue || !arena) {
@@ -30,7 +35,8 @@ bool queue_init(Queue *queue, size_t capacity, MemoryArena *arena) {
   queue->count = 0;
   queue->head = 0;
   queue->tail = 0;
-  queue->state = QUEUE_STATE_UNINITIALIZED;
+  atomic_store_explicit(&queue->state, QUEUE_STATE_UNINITIALIZED,
+                        memory_order_relaxed);
 
   int return_code;
   if ((return_code = pthread_mutex_init(&queue->mutex, NULL)) != 0) {
@@ -50,22 +56,27 @@ bool queue_init(Queue *queue, size_t capacity, MemoryArena *arena) {
     return false;
   }
 
-  queue->state = QUEUE_STATE_ACTIVE;
+  atomic_store_explicit(&queue->state, QUEUE_STATE_ACTIVE,
+                        memory_order_release);
   return true;
 }
 
 void queue_destroy(Queue *queue) {
-  if (!queue)
+  if (!queue ||
+      !queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     return;
+  }
 
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state == QUEUE_STATE_UNINITIALIZED ||
-      queue->state == QUEUE_STATE_DESTROYED) {
+  if (!queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     pthread_mutex_unlock(&queue->mutex);
     return;
   }
 
-  queue->state = QUEUE_STATE_DESTROYED;
+  atomic_store_explicit(&queue->state, QUEUE_STATE_DESTROYED,
+                        memory_order_release);
   pthread_cond_broadcast(&queue->not_empty_cond);
   pthread_cond_broadcast(&queue->not_full_cond);
   pthread_mutex_unlock(&queue->mutex);
@@ -76,21 +87,26 @@ void queue_destroy(Queue *queue) {
 }
 
 bool queue_enqueue(Queue *queue, void *item) {
-  if (!queue)
+  if (!queue || atomic_load_explicit(&queue->state, memory_order_acquire) !=
+                    QUEUE_STATE_ACTIVE) {
     return false;
+  }
 
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state != QUEUE_STATE_ACTIVE) {
+  if (atomic_load_explicit(&queue->state, memory_order_acquire) !=
+      QUEUE_STATE_ACTIVE) {
     pthread_mutex_unlock(&queue->mutex);
     return false;
   }
 
   while (queue->count == queue->capacity &&
-         queue->state == QUEUE_STATE_ACTIVE) {
+         atomic_load_explicit(&queue->state, memory_order_acquire) ==
+             QUEUE_STATE_ACTIVE) {
     pthread_cond_wait(&queue->not_full_cond, &queue->mutex);
   }
 
-  if (queue->state != QUEUE_STATE_ACTIVE) {
+  if (atomic_load_explicit(&queue->state, memory_order_acquire) !=
+      QUEUE_STATE_ACTIVE) {
     pthread_mutex_unlock(&queue->mutex);
     return false;
   }
@@ -106,11 +122,14 @@ bool queue_enqueue(Queue *queue, void *item) {
 }
 
 bool queue_enqueue_forced(Queue *queue, void *item) {
-  if (!queue)
+  if (!queue ||
+      !queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     return false;
+  }
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state == QUEUE_STATE_UNINITIALIZED ||
-      queue->state == QUEUE_STATE_DESTROYED) {
+  if (!queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     pthread_mutex_unlock(&queue->mutex);
     return false;
   }
@@ -131,21 +150,28 @@ bool queue_enqueue_forced(Queue *queue, void *item) {
 }
 
 void *queue_dequeue(Queue *queue) {
-  if (!queue)
+  if (!queue ||
+      !queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     return NULL;
+  }
 
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state == QUEUE_STATE_UNINITIALIZED ||
-      queue->state == QUEUE_STATE_DESTROYED) {
+  if (!queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     pthread_mutex_unlock(&queue->mutex);
     return NULL;
   }
 
-  while (queue->count == 0 && queue->state == QUEUE_STATE_ACTIVE) {
+  while (queue->count == 0 &&
+         atomic_load_explicit(&queue->state, memory_order_acquire) ==
+             QUEUE_STATE_ACTIVE) {
     pthread_cond_wait(&queue->not_empty_cond, &queue->mutex);
   }
 
-  if (queue->state != QUEUE_STATE_ACTIVE && queue->count == 0) {
+  if (atomic_load_explicit(&queue->state, memory_order_acquire) !=
+          QUEUE_STATE_ACTIVE &&
+      queue->count == 0) {
     pthread_mutex_unlock(&queue->mutex);
     return NULL;
   }
@@ -161,12 +187,15 @@ void *queue_dequeue(Queue *queue) {
 }
 
 void *queue_try_dequeue(Queue *queue) {
-  if (!queue)
+  if (!queue ||
+      !queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     return NULL;
+  }
 
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state == QUEUE_STATE_UNINITIALIZED ||
-      queue->state == QUEUE_STATE_DESTROYED) {
+  if (!queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     pthread_mutex_unlock(&queue->mutex);
     return NULL;
   }
@@ -187,17 +216,21 @@ void *queue_try_dequeue(Queue *queue) {
 }
 
 void queue_drain(Queue *queue) {
-  if (!queue)
+  if (!queue ||
+      !queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     return;
+  }
 
   pthread_mutex_lock(&queue->mutex);
-  if (queue->state == QUEUE_STATE_UNINITIALIZED ||
-      queue->state == QUEUE_STATE_DESTROYED) {
+  if (!queue_state_is_live(
+          atomic_load_explicit(&queue->state, memory_order_acquire))) {
     pthread_mutex_unlock(&queue->mutex);
     return;
   }
 
-  queue->state = QUEUE_STATE_DRAINING;
+  atomic_store_explicit(&queue->state, QUEUE_STATE_DRAINING,
+                        memory_order_release);
 
   pthread_mutex_unlock(&queue->mutex);
   pthread_cond_broadcast(&queue->not_empty_cond);

@@ -25,24 +25,39 @@ static void *managed_thread_trampoline(void *arg) {
   return thread_info.func(thread_info.arg);
 }
 
+static inline bool thread_manager_state_is_live(int state) {
+  return state == THREAD_MANAGER_STATE_ACTIVE ||
+         state == THREAD_MANAGER_STATE_JOINING;
+}
+
 void thread_manager_init(ThreadManager *manager, struct MemoryArena *arena) {
   if (!manager) {
     return;
   }
   memset(manager, 0, sizeof(ThreadManager));
-  pthread_mutex_init(&manager->lock, NULL);
-  manager->state = THREAD_MANAGER_STATE_ACTIVE;
+  if (pthread_mutex_init(&manager->lock, NULL) != 0) {
+    atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_UNINITIALIZED,
+                          memory_order_release);
+    return;
+  }
   manager->num_threads_started = 0;
   manager->arena = arena;
+  atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_ACTIVE,
+                        memory_order_release);
 }
 
 void thread_manager_set_arena(ThreadManager *manager,
                               struct MemoryArena *arena) {
-  if (!manager) {
+  if (!manager ||
+      !thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
     return;
   }
   pthread_mutex_lock(&manager->lock);
-  manager->arena = arena;
+  if (thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
+    manager->arena = arena;
+  }
   pthread_mutex_unlock(&manager->lock);
 }
 
@@ -53,10 +68,16 @@ bool thread_manager_spawn(ThreadManager *manager, const char *name,
     log_error("thread_manager_spawn called with NULL arguments.");
     return false;
   }
+  if (atomic_load_explicit(&manager->state, memory_order_acquire) !=
+      THREAD_MANAGER_STATE_ACTIVE) {
+    log_error("Cannot spawn thread: ThreadManager is not active.");
+    return false;
+  }
 
   pthread_mutex_lock(&manager->lock);
 
-  if (manager->state != THREAD_MANAGER_STATE_ACTIVE) {
+  if (atomic_load_explicit(&manager->state, memory_order_acquire) !=
+      THREAD_MANAGER_STATE_ACTIVE) {
     log_error("Cannot spawn thread: ThreadManager is not active.");
     pthread_mutex_unlock(&manager->lock);
     return false;
@@ -124,13 +145,15 @@ bool thread_manager_spawn(ThreadManager *manager, const char *name,
 }
 
 void thread_manager_join_all(ThreadManager *manager) {
-  if (!manager) {
+  if (!manager ||
+      !thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
     return;
   }
 
   pthread_mutex_lock(&manager->lock);
-  if (manager->state != THREAD_MANAGER_STATE_ACTIVE &&
-      manager->state != THREAD_MANAGER_STATE_JOINING) {
+  if (!thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
     pthread_mutex_unlock(&manager->lock);
     return;
   }
@@ -141,7 +164,8 @@ void thread_manager_join_all(ThreadManager *manager) {
     return;
   }
 
-  manager->state = THREAD_MANAGER_STATE_JOINING;
+  atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_JOINING,
+                        memory_order_release);
   log_debug("Waiting for %d thread(s) to complete...", count);
 
   pthread_t handles[MAX_MANAGED_THREADS];
@@ -159,8 +183,10 @@ void thread_manager_join_all(ThreadManager *manager) {
   }
 
   pthread_mutex_lock(&manager->lock);
-  if (manager->state == THREAD_MANAGER_STATE_JOINING) {
-    manager->state = THREAD_MANAGER_STATE_ACTIVE;
+  if (atomic_load_explicit(&manager->state, memory_order_acquire) ==
+      THREAD_MANAGER_STATE_JOINING) {
+    atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_ACTIVE,
+                          memory_order_release);
   }
   pthread_mutex_unlock(&manager->lock);
 
@@ -168,18 +194,21 @@ void thread_manager_join_all(ThreadManager *manager) {
 }
 
 void thread_manager_destroy(ThreadManager *manager) {
-  if (!manager) {
+  if (!manager ||
+      !thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
     return;
   }
 
   pthread_mutex_lock(&manager->lock);
-  if (manager->state == THREAD_MANAGER_STATE_UNINITIALIZED ||
-      manager->state == THREAD_MANAGER_STATE_DESTROYED) {
+  if (!thread_manager_state_is_live(
+          atomic_load_explicit(&manager->state, memory_order_acquire))) {
     pthread_mutex_unlock(&manager->lock);
     return;
   }
 
-  manager->state = THREAD_MANAGER_STATE_DESTROYED;
+  atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_DESTROYED,
+                        memory_order_release);
   int count = manager->num_threads_started;
   pthread_t handles[MAX_MANAGED_THREADS];
   for (int i = 0; i < count; i++) {
