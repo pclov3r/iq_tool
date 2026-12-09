@@ -149,10 +149,10 @@
 #define WFMHD_REACQUIRE_COOLDOWN_SAMPLES (WFMHD_AUDIO_SAMPLE_RATE) // 1.0 s
 
 #define WFMHD_MAX_PROGRAMS 8U
-#define WFMHD_RING_SECONDS 10U // Supports up to 9 s diversity delay + window
+#define WFMHD_RING_SECONDS 12U // Covers full 252-frame common_delay (11.7 s) + headroom
 #define WFMHD_RING_CAPACITY ((size_t)WFMHD_RING_SECONDS * WFMHD_AUDIO_SAMPLE_RATE)
 #define WFMHD_RING_HEADROOM_SAMPLES 2048U
-#define WFMHD_RING_CLAMP_MARGIN_SAMPLES 4096U
+#define WFMHD_RING_CLAMP_MARGIN_SAMPLES 16384U
 #define WFMHD_MPS_PREBUFFER_MS 140.0
 #define WFMHD_SPS_PREBUFFER_MS 300.0 // Covers 250 ms AN649 0x910C ramp-down
 #define WFMHD_HD_BAILOUT_MARGIN_SAMPLES 1024U
@@ -331,6 +331,7 @@ typedef struct {
   double analog_minus_hd_dsp_delay_sec;
 
   int64_t active_hd_delay_samples;         // Active SY_IDD_1017s post-decode delay
+  bool locked_with_spec_delay;             // Latched at blend-in to prevent late-SIG ASRC pegging
   size_t reacquire_cooldown_samples;
   uint32_t locked_sync_epoch;
   uint32_t last_seen_sync_epoch;
@@ -358,6 +359,7 @@ typedef struct {
 
   // --- Reception Stats (output thread only) ---
   size_t stat_counter;
+  size_t pilot_stats_counter;
   double accum_magnitude_sum;
   double accum_magnitude_sq_sum;
   double accum_pilot_magnitude_sum;
@@ -1732,8 +1734,8 @@ static void wfmhd_demod_dsb_stereo(WfmHdContext *wfmhd,
     liquid_float_complex pll_value;
     nco_crcf_cexpf(wfmhd->nco_pilot_exact, &pll_value);
     float phase_error = cargf(pilot * conjf(pll_value));
-    if ((sample_index & 3U) == 0U) {
-      nco_crcf_pll_step(wfmhd->nco_pilot_exact, phase_error);
+    nco_crcf_pll_step(wfmhd->nco_pilot_exact, phase_error);
+    if ((wfmhd->pilot_stats_counter++ & 3U) == 0U) {
       wfmhd->accum_pilot_error_sq_sum += (phase_error * phase_error);
       wfmhd->accum_pilot_count++;
       wfmhd_running_average_push(&wfmhd->pilot_noise,
@@ -1814,10 +1816,8 @@ static void wfmhd_log_reception_stats(WfmHdContext *wfmhd) {
   if (is_mps) {
     double mean_magnitude =
         wfmhd->accum_magnitude_sum / (double)wfmhd->stat_counter;
-    float snr_db = 10.0f * log10f((float)((mean_magnitude * mean_magnitude) /
-                                          fmax(1e-10, average_power -
-                                                          (mean_magnitude *
-                                                           mean_magnitude))));
+    float snr_db =
+        utility_calculate_envelope_snr_db(average_power, mean_magnitude);
     float average_pilot_mse =
         (wfmhd->accum_pilot_count > 0)
             ? (float)(wfmhd->accum_pilot_error_sq_sum /
@@ -2083,8 +2083,8 @@ static void wfmhd_track_clock_drift(WfmHdContext *wfmhd,
 
   int64_t error_samples = 0;
   unsigned int active_program = wfmhd->active_program;
-  bool use_spec_mps =
-      (active_program == 0U) && (wfmhd->hd_common_delay_frames[0] > 0U);
+  bool use_spec_mps = (active_program == 0U) && wfmhd->locked_with_spec_delay &&
+                      (wfmhd->hd_common_delay_frames[0] > 0U);
 
   if (use_spec_mps) {
     int64_t hd_target_position = wfmhd_compute_spec_hd_target_position(
@@ -2135,6 +2135,7 @@ static void wfmhd_commit_program_switch(WfmHdContext *wfmhd,
   wfmhd->active_program = new_program;
   wfmhd->program_switch_pending = false;
   wfmhd->just_switched_program = true;
+  wfmhd->locked_with_spec_delay = false;
 
   wfmhd_reset_hd_stream_state(wfmhd, true);
 
@@ -2250,6 +2251,7 @@ static void wfmhd_try_begin_blend_to_hd(WfmHdContext *wfmhd,
     wfmhd_apply_analog_delay(wfmhd, target_analog_delay);
 
   wfmhd->active_hd_delay_samples = effective_delay;
+  wfmhd->locked_with_spec_delay = used_spec_delay;
   wfmhd->hd_total_consumed = proposed_start;
   wfmhd->hd_clean_end = wfmhd->hd_total_pushed;
   wfmhd->hd_first_bad_position = UINT64_MAX;
@@ -2322,8 +2324,12 @@ static void wfmhd_check_hd_bailout(WfmHdContext *wfmhd,
              WFMHD_DEFAULT_BLEND_OUT_MS);
   } else if (rf_dropout && hd_clean_remaining <= bailout_floor) {
     wfmhd->blend_state = WFMHD_BLEND_TO_ANALOG;
-    // Fit ramp cleanly inside remaining pre-dropout audio when shorter
-    if (hd_clean_remaining > 240U && hd_clean_remaining < target_out_samples) {
+    // Fit ramp cleanly inside remaining pre-dropout audio when shorter;
+    // when <= 240 samples (~5 ms) remain, use a fast 5 ms anti-click bailout
+    // rather than falling back to the slow 100-250 ms ramp through silence.
+    if (hd_clean_remaining <= 240U) {
+      wfmhd->active_blend_out_step = 1.0f / 240.0f;
+    } else if (hd_clean_remaining < target_out_samples) {
       wfmhd->active_blend_out_step = 1.0f / (float)hd_clean_remaining;
     } else {
       wfmhd->active_blend_out_step = target_out_step;
@@ -2905,8 +2911,12 @@ static void output_wfmhd_reset(ModuleContext *context) {
   wfmhd->last_hd_right = 0.0f;
   wfmhd->reacquire_cooldown_samples = 0;
   wfmhd->active_hd_delay_samples = 0;
+  wfmhd->locked_with_spec_delay = false;
   wfmhd->analog_total_written = 0;
+  wfmhd->analog_delay_active_samples = 0;
+  wfmhd->analog_delay_previous_samples = 0;
   wfmhd->analog_delay_xfade_remaining = 0;
+  wfmhd->pilot_stats_counter = 0;
 
   wfmhd_reset_hd_stream_state(wfmhd, true);
   wfmhd_reset_reception_stats(wfmhd);
