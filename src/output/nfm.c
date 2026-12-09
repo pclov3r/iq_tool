@@ -209,15 +209,21 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
 
   unsigned int frame_count =
       input_bytes / app->module.output_bytes_per_iq_sample;
+  if (frame_count == 0) {
+    return input_bytes;
+  }
   liquid_float_complex *iq = (liquid_float_complex *)buffer;
 
-  // 1. Calculate block-level sum of magnitudes and sum of squares
-  float block_mag_sum = 0.0f;
-  float block_mag_sq_sum = 0.0f;
+  // 1. Calculate block-level sum of magnitudes and sum of squares in double
+  // precision to prevent catastrophic cancellation in variance.
+  double block_mag_sum = 0.0;
+  double block_mag_sq_sum = 0.0;
   for (unsigned int i = 0; i < frame_count; i++) {
-    float mag2 = crealf(iq[i]) * crealf(iq[i]) + cimagf(iq[i]) * cimagf(iq[i]);
+    double re = (double)crealf(iq[i]);
+    double im = (double)cimagf(iq[i]);
+    double mag2 = re * re + im * im;
     block_mag_sq_sum += mag2;
-    block_mag_sum += sqrtf(mag2);
+    block_mag_sum += sqrt(mag2);
   }
 
   // Accumulate for periodic status logging
@@ -225,18 +231,11 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
   nfm_decoder->accum_mag_sq_sum += block_mag_sq_sum;
   nfm_decoder->stat_counter += frame_count;
 
-  // 2. Calculate exact block-level SNR
-  float block_mean_mag = block_mag_sum / (float)frame_count;
-  float block_avg_power = block_mag_sq_sum / (float)frame_count;
-  float block_variance = block_avg_power - (block_mean_mag * block_mean_mag);
-
-  float block_snr_db = 0.0f;
-  if (block_variance > 1e-12f) {
-    block_snr_db =
-        10.0f * log10f((block_mean_mag * block_mean_mag) / block_variance);
-  } else {
-    block_snr_db = 100.0f; // Perfect, noiseless signal limit (DC)
-  }
+  // 2. Calculate exact block-level SNR (silence -> -100 dB, never +100 dB)
+  double block_mean_mag = block_mag_sum / (double)frame_count;
+  double block_avg_power = block_mag_sq_sum / (double)frame_count;
+  float block_snr_db =
+      utility_calculate_envelope_snr_db(block_avg_power, block_mean_mag);
 
   // 3. SNR-based Squelch Logic (Using Hysteresis and Hang-time)
   if (!s_nfm_config.squelch_disabled) {
@@ -245,15 +244,17 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
     if (block_snr_db > s_nfm_config.squelch_snr) {
       nfm_decoder->squelch_open = true;
       nfm_decoder->squelch_hang_counter = nfm_decoder->squelch_hang_max;
-    }
-    // If signal drops, count down the squelch tail (hang-time)
-    else if (nfm_decoder->squelch_hang_counter > 0) {
-      nfm_decoder->squelch_hang_counter -= frame_count;
-    }
-    // Close squelch only if SNR drops below threshold minus hysteresis
-    // (e.g., 10.0 - 2.0 = 8.0 dB)
-    else if (block_snr_db < (s_nfm_config.squelch_snr - SQ_HYSTERESIS_DB)) {
-      nfm_decoder->squelch_open = false;
+    } else if (nfm_decoder->squelch_open) {
+      if (block_snr_db >= (s_nfm_config.squelch_snr - SQ_HYSTERESIS_DB)) {
+        // Inside hysteresis band while open: preserve full hang-time.
+        nfm_decoder->squelch_hang_counter = nfm_decoder->squelch_hang_max;
+      } else if (nfm_decoder->squelch_hang_counter > (int)frame_count) {
+        // Below close threshold: count down the squelch tail (hang-time).
+        nfm_decoder->squelch_hang_counter -= (int)frame_count;
+      } else {
+        nfm_decoder->squelch_hang_counter = 0;
+        nfm_decoder->squelch_open = false;
+      }
     }
   } else {
     nfm_decoder->squelch_open = true;
@@ -269,10 +270,7 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
     if (nfm_decoder->squelch_open) {
       double mean_mag =
           nfm_decoder->accum_mag_sum / (double)nfm_decoder->stat_counter;
-      float snr_db =
-          10.0f *
-          log10f((float)((mean_mag * mean_mag) /
-                         fmax(1e-12, avg_power - (mean_mag * mean_mag))));
+      float snr_db = utility_calculate_envelope_snr_db(avg_power, mean_mag);
       log_info("dBFS: %.1f | SNR: %.1f dB | Squelch: OPEN", dbfs, snr_db);
     } else {
       log_info("dBFS: %5.1f | Squelch: CLOSED", dbfs);

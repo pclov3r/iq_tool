@@ -170,6 +170,7 @@ typedef struct {
 
   // Statistics & Metrics (Moved from static scope)
   size_t stat_counter;
+  size_t pilot_stats_counter;
   double accum_mag_sum;
   double accum_mag_sq_sum;
   double accum_pilot_mag_sum;
@@ -286,6 +287,9 @@ static void deemphasis_destroy(DeEmphasis *de) {
 
 static bool output_wfm_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
+  if (!config) {
+    return false;
+  }
   // Resolve the user's choice from the CLI flag into our clean enum state.
   if (s_wfm_config.use_world_rds) {
     s_wfm_config.rds_standard = RDS_STANDARD_RDS;
@@ -304,12 +308,37 @@ static bool output_wfm_validate_options(AppContext *app) {
   } else {
     // Case B: User specified a rate. Validate range.
     double rate = config->baseband_sample_rate.rate_hz;
-    if (rate < WFM_MIN_MPX_RATE || rate > WFM_MAX_MPX_RATE) {
+    if (!utility_is_finite_f64(rate) || rate < WFM_MIN_MPX_RATE ||
+        rate > WFM_MAX_MPX_RATE) {
       log_error("WFM: Invalid MPX rate %.15g Hz.", rate);
       log_error("Valid range is %.15g Hz to %.15g Hz.", WFM_MIN_MPX_RATE,
                 WFM_MAX_MPX_RATE);
       return false;
     }
+  }
+
+  // 2b. Validate De-emphasis Time Constant & Gain
+  if (!utility_is_finite_f32(s_wfm_config.deemph_us) ||
+      s_wfm_config.deemph_us <= 0.0f) {
+    log_error("WFM: Invalid --wfm-de-emphasis-time %.15g us. Must be positive.",
+              s_wfm_config.deemph_us);
+    return false;
+  }
+  double deemph_cutoff_norm =
+      (1.0 / (2.0 * M_PI * (double)s_wfm_config.deemph_us * 1e-6)) /
+      config->baseband_sample_rate.rate_hz;
+  if (!utility_is_finite_f64(deemph_cutoff_norm) ||
+      deemph_cutoff_norm <= 0.0 || deemph_cutoff_norm >= 0.49) {
+    log_error("WFM: --wfm-de-emphasis-time %.15g us produces out-of-range "
+              "filter cutoff for %.15g Hz MPX rate.",
+              s_wfm_config.deemph_us, config->baseband_sample_rate.rate_hz);
+    return false;
+  }
+  if (!utility_is_finite_f32(s_wfm_config.gain_val) ||
+      s_wfm_config.gain_val < 0.0f) {
+    log_error("WFM: Invalid --wfm-gain %.15g. Must be finite and non-negative.",
+              s_wfm_config.gain_val);
+    return false;
   }
 
   // 3. Check for conflicting forced modes and resolve stereo mode
@@ -864,8 +893,8 @@ static void demod_dsb_stereo(WfmContext *wfm_demod, unsigned int num_frames) {
     liquid_float_complex pll_val;
     nco_crcf_cexpf(wfm_demod->nco_pilot_exact, &pll_val);
     float phase_error = cargf(pilot * conjf(pll_val));
-    if (i % 4 == 0) {
-      nco_crcf_pll_step(wfm_demod->nco_pilot_exact, phase_error);
+    nco_crcf_pll_step(wfm_demod->nco_pilot_exact, phase_error);
+    if ((wfm_demod->pilot_stats_counter++ & 3U) == 0U) {
       wfm_demod->accum_pilot_err_sq_sum += (phase_error * phase_error);
       wfm_demod->accum_pilot_count++;
       running_average_push(&wfm_demod->pilotnoise, phase_error * phase_error);
@@ -905,9 +934,7 @@ static void log_reception_stats(WfmContext *wfm_demod) {
   float dbfs = utility_calculate_dbfs((float)avg_power);
 
   double mean_mag = wfm_demod->accum_mag_sum / (double)wfm_demod->stat_counter;
-  float snr_db =
-      10.0f * log10f((float)((mean_mag * mean_mag) /
-                             fmax(1e-10, avg_power - (mean_mag * mean_mag))));
+  float snr_db = utility_calculate_envelope_snr_db(avg_power, mean_mag);
   float avg_pilot_mse = (wfm_demod->accum_pilot_count > 0)
                             ? (float)(wfm_demod->accum_pilot_err_sq_sum /
                                       (double)wfm_demod->accum_pilot_count)

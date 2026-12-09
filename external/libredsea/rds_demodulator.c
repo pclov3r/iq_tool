@@ -62,8 +62,15 @@ static inline float angular_freq(float hertz, float samplerate) { return hertz *
 
 void rds_subcarrier_init(RdsSubcarrierSet *set, float samplerate) {
     memset(set, 0, sizeof(RdsSubcarrierSet));
+    if (samplerate <= 0.0f) {
+        return;
+    }
     set->resample_ratio = BPSK_TARGET_SAMPLE_RATE / samplerate;
-    set->resampler = resamp_rrrf_create(set->resample_ratio, RESAMPLER_DELAY, 0.45f, 60.0f, 32);
+    // Scale normalized cutoff by resample_ratio when downsampling so out-of-band
+    // FM noise (e.g. 114 kHz) cannot alias onto the 57 kHz RDS subcarrier.
+    float resamp_cutoff =
+        (set->resample_ratio < 1.0f) ? (0.45f * set->resample_ratio) : 0.45f;
+    set->resampler = resamp_rrrf_create(set->resample_ratio, RESAMPLER_DELAY, resamp_cutoff, 60.0f, 32);
 
     for (int i = 0; i < RDS_MAX_STREAMS; i++) {
         RdsDemod *demod = &set->datastream_demods[i];
@@ -77,7 +84,7 @@ void rds_subcarrier_init(RdsSubcarrierSet *set, float samplerate) {
         symsync_crcf_set_lf_bw(demod->symsync, 2200.0f / BPSK_TARGET_SAMPLE_RATE);
         symsync_crcf_set_output_rate(demod->symsync, 1);
 
-        demod->oscillator = nco_crcf_create(LIQUID_NCO);
+        demod->oscillator = nco_crcf_create(LIQUID_VCO);
         nco_crcf_set_frequency(demod->oscillator, angular_freq(57000.0f, BPSK_TARGET_SAMPLE_RATE));
         nco_crcf_pll_set_bandwidth(demod->oscillator, PLL_BANDWIDTH_HZ / BPSK_TARGET_SAMPLE_RATE);
 
@@ -88,13 +95,19 @@ void rds_subcarrier_init(RdsSubcarrierSet *set, float samplerate) {
 void rds_subcarrier_free(RdsSubcarrierSet *set) {
     if (!set)
         return;
-    resamp_rrrf_destroy(set->resampler);
+    if (set->resampler)
+        resamp_rrrf_destroy(set->resampler);
     for (int i = 0; i < RDS_MAX_STREAMS; i++) {
-        agc_crcf_destroy(set->datastream_demods[i].agc);
-        firfilt_crcf_destroy(set->datastream_demods[i].fir_lpf);
-        symsync_crcf_destroy(set->datastream_demods[i].symsync);
-        nco_crcf_destroy(set->datastream_demods[i].oscillator);
-        modemcf_destroy(set->datastream_demods[i].modem);
+        if (set->datastream_demods[i].agc)
+            agc_crcf_destroy(set->datastream_demods[i].agc);
+        if (set->datastream_demods[i].fir_lpf)
+            firfilt_crcf_destroy(set->datastream_demods[i].fir_lpf);
+        if (set->datastream_demods[i].symsync)
+            symsync_crcf_destroy(set->datastream_demods[i].symsync);
+        if (set->datastream_demods[i].oscillator)
+            nco_crcf_destroy(set->datastream_demods[i].oscillator);
+        if (set->datastream_demods[i].modem)
+            modemcf_destroy(set->datastream_demods[i].modem);
     }
 }
 

@@ -101,6 +101,7 @@ typedef struct {
   float carrier_tracking_alpha;
   unsigned int filter_warmup_samples_remaining;
   size_t carrier_averager_sample_count;
+  size_t carrier_averager_warmup_limit;
 
   // Processing & PLL State Machine
   float input_sample_rate;
@@ -182,6 +183,18 @@ static bool output_am_validate_options(AppContext *app) {
                 sample_rate, AM_MAX_INPUT_RATE);
       return false;
     }
+  }
+  if (!utility_is_finite_f32(s_am_config.audio_cutoff_hz) ||
+      s_am_config.audio_cutoff_hz <= 0.0f) {
+    log_error("AM: Invalid --am-cutoff %.15g Hz. Must be a positive finite value.",
+              s_am_config.audio_cutoff_hz);
+    return false;
+  }
+  if (!utility_is_finite_f32(s_am_config.audio_gain) ||
+      s_am_config.audio_gain < 0.0f) {
+    log_error("AM: Invalid --am-gain %.15g. Must be finite and non-negative.",
+              s_am_config.audio_gain);
+    return false;
   }
   return true;
 }
@@ -288,6 +301,10 @@ static bool output_am_initialize(ModuleContext *context) {
   am_context->carrier_amplitude_estimate = AM_MIN_CARRIER_ENVELOPE;
   am_context->filter_warmup_samples_remaining = FIR_FILTER_TAP_LENGTH;
   am_context->carrier_averager_sample_count = 0;
+  am_context->carrier_averager_warmup_limit =
+      (am_context->carrier_tracking_alpha > 0.0f)
+          ? (size_t)ceilf(1.0f / am_context->carrier_tracking_alpha)
+          : 0U;
 
   // 2. E. Resampler
   float output_resample_ratio = (float)AUDIO_SAMPLE_RATE / input_sample_rate;
@@ -375,6 +392,12 @@ static void output_am_reset(ModuleContext *context) {
     am_context->pll_state = AM_PLL_STATE_ACQUIRING;
   }
   am_context->unlock_timeout_count = 0;
+  am_context->statistics_sample_counter = 0;
+  am_context->accumulated_magnitude_squared_sum = 0.0;
+  am_context->accumulated_carrier_frequency_sum = 0.0;
+  am_context->accumulated_in_phase_sum = 0.0;
+  am_context->accumulated_quadrature_squared_sum = 0.0;
+  am_context->accumulated_pll_sample_count = 0;
 }
 
 static void output_am_flush(ModuleContext *context) {
@@ -398,6 +421,9 @@ static size_t output_am_write_chunk(ModuleContext *context, const void *buffer,
   }
   unsigned int frame_count =
       (unsigned int)(input_bytes / app->module.output_bytes_per_iq_sample);
+  if (frame_count == 0) {
+    return input_bytes;
+  }
   const liquid_float_complex *input_iq_samples =
       (const liquid_float_complex *)buffer;
 
@@ -490,12 +516,19 @@ static size_t output_am_write_chunk(ModuleContext *context, const void *buffer,
     // Dual-mode single-multiply exponential averager tracking the carrier DC
     // amplitude (Lyons Section 13.33.1 Eq. 13-141' & Section 13.33.3
     // Fig. 13-81(e)): uses exact 1/K running mean during initial convergence
-    // until 1/K <= carrier_tracking_alpha, then switches to steady-state EMA.
-    am_context->carrier_averager_sample_count++;
-    float reciprocal_sample_count =
-        1.0f / (float)am_context->carrier_averager_sample_count;
-    float effective_tracking_alpha =
-        fmaxf(am_context->carrier_tracking_alpha, reciprocal_sample_count);
+    // until 1/K <= carrier_tracking_alpha, then switches to steady-state EMA
+    // (stopping the counter to prevent 32-bit wraparound and avoid per-sample
+    // division).
+    float effective_tracking_alpha = am_context->carrier_tracking_alpha;
+    if (am_context->carrier_averager_sample_count <
+        am_context->carrier_averager_warmup_limit) {
+      am_context->carrier_averager_sample_count++;
+      float reciprocal_sample_count =
+          1.0f / (float)am_context->carrier_averager_sample_count;
+      if (reciprocal_sample_count > effective_tracking_alpha) {
+        effective_tracking_alpha = reciprocal_sample_count;
+      }
+    }
     am_context->carrier_amplitude_estimate +=
         effective_tracking_alpha *
         (envelope_magnitude - am_context->carrier_amplitude_estimate);
