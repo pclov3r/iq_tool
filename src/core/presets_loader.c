@@ -12,6 +12,7 @@
 #include "utilities.h"
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -130,12 +131,15 @@ static bool preset_key_equals(const char *first_key, const char *second_key) {
 }
 
 bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
+  if (!config || !arena)
+    return false;
+
   config->presets = NULL;
   config->num_presets = 0;
 
   char full_path_buffer[APP_MAX_PATH_BUFFER];
 
-  char *found_preset_files[5];
+  char *found_preset_files[10];
   int num_found_files = 0;
 
   const char *search_paths_list[10];
@@ -155,20 +159,42 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
     }
 
     if (platform_is_file(full_path_buffer)) {
-      if (num_found_files <
-          (int)(sizeof(found_preset_files) / sizeof(found_preset_files[0]))) {
-        found_preset_files[num_found_files] =
-            mem_arena_strdup(arena, full_path_buffer);
-        if (!found_preset_files[num_found_files]) {
-          return false;
+      char *canonical = platform_resolve_input_path(full_path_buffer, arena);
+      char *candidate =
+          canonical ? canonical : mem_arena_strdup(arena, full_path_buffer);
+      if (!candidate) {
+        return false;
+      }
+
+      // Deduplicate identical resolved paths (e.g. cwd == install dir or
+      // symlink pointing to the same file).
+      bool duplicate = false;
+      for (int j = 0; j < num_found_files; j++) {
+#ifdef _WIN32
+        if (strcasecmp(found_preset_files[j], candidate) == 0) {
+          duplicate = true;
+          break;
         }
-        num_found_files++;
+#else
+        if (strcmp(found_preset_files[j], candidate) == 0) {
+          duplicate = true;
+          break;
+        }
+#endif
+      }
+      if (!duplicate &&
+          num_found_files < (int)(sizeof(found_preset_files) /
+                                  sizeof(found_preset_files[0]))) {
+        found_preset_files[num_found_files++] = candidate;
       }
     }
   }
 
   if (num_found_files > 1) {
-    log_warn("Conflicting presets files found. No presets will be loaded.");
+    log_warn("Conflicting presets files found. No presets will be loaded:");
+    for (int j = 0; j < num_found_files; j++) {
+      log_warn("  [%d] %s", j + 1, found_preset_files[j]);
+    }
     return true;
   } else if (num_found_files == 0) {
     log_info("No presets file '%s' found.", PRESETS_FILENAME);
@@ -177,8 +203,9 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
 
   FILE *preset_file = platform_file_open_read(found_preset_files[0]);
   if (!preset_file) {
+    char err_buf[128];
     log_error("Error opening presets file '%s': %s", found_preset_files[0],
-              strerror(errno));
+              platform_strerror(errno, err_buf, sizeof(err_buf)));
     return false;
   }
 
@@ -208,6 +235,16 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
   int line_num = 0;
   while (fgets(line, sizeof(line), preset_file)) {
     line_num++;
+    size_t raw_len = strlen(line);
+    if (raw_len == sizeof(line) - 1 && line[raw_len - 1] != '\n') {
+      int ch;
+      while ((ch = fgetc(preset_file)) != '\n' && ch != EOF) {
+      }
+      log_warn("Presets file line %d exceeds %d characters and was ignored.",
+               line_num, PRESETS_MAX_LINE_LENGTH - 1);
+      continue;
+    }
+
     char *trimmed_line = utility_trim_whitespace(line);
 
     if (trimmed_line[0] == '#' || trimmed_line[0] == ';' ||
@@ -215,7 +252,7 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
       continue;
     }
 
-    if (trimmed_line[0] == '[' && strstr(trimmed_line, "preset:")) {
+    if (strncmp(trimmed_line, "[preset:", 8) == 0) {
       if (config->num_presets >= PRESETS_MAX_COUNT) {
         log_warn("Maximum number of presets (%d) reached at line %d. Ignoring "
                  "further presets.",
@@ -223,46 +260,51 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
         current_preset = NULL;
         continue;
       }
+      char *name_start = trimmed_line + 8;
+      char *name_end = strchr(name_start, ']');
+      if (!name_end) {
+        log_warn("Malformed preset header at line %d: %s", line_num,
+                 trimmed_line);
+        current_preset = NULL;
+        continue;
+      }
+      *name_end = '\0';
+      char *trimmed_name = utility_trim_whitespace(name_start);
+      if (trimmed_name[0] == '\0') {
+        log_warn("Empty preset name at line %d.", line_num);
+        current_preset = NULL;
+        continue;
+      }
       if (config->num_presets == capacity) {
         int old_capacity = capacity;
         capacity *= 2;
         PresetDefinition *new_presets = (PresetDefinition *)mem_arena_alloc(
-            arena, capacity * sizeof(PresetDefinition), true);
+            arena, (size_t)capacity * sizeof(PresetDefinition), true);
         if (!new_presets) {
           fclose(preset_file);
           return false;
         }
         memcpy(new_presets, config->presets,
-               old_capacity * sizeof(PresetDefinition));
+               (size_t)old_capacity * sizeof(PresetDefinition));
         config->presets = new_presets;
       }
       current_preset = &config->presets[config->num_presets];
       memset(current_preset, 0, sizeof(PresetDefinition));
-      char *name_start = trimmed_line + strlen("[preset:");
-      char *name_end = strchr(name_start, ']');
-      if (name_end) {
-        *name_end = '\0';
-        current_preset->name =
-            mem_arena_strdup(arena, utility_trim_whitespace(name_start));
-        if (!current_preset->name) {
-          fclose(preset_file);
-          return false;
-        }
-        config->num_presets++;
-      } else {
-        log_warn("Malformed preset header at line %d: %s", line_num,
-                 trimmed_line);
-        current_preset = NULL;
+      current_preset->name = mem_arena_strdup(arena, trimmed_name);
+      if (!current_preset->name) {
+        fclose(preset_file);
+        return false;
       }
+      config->num_presets++;
     } else if (current_preset && strchr(trimmed_line, '=')) {
-      char *key = strtok(trimmed_line, "=");
-      char *value = strtok(NULL, "");
-      if (!key || !value) {
+      char *eq = strchr(trimmed_line, '=');
+      *eq = '\0';
+      char *key = utility_trim_whitespace(trimmed_line);
+      char *value = utility_trim_whitespace(eq + 1);
+      if (key[0] == '\0' || value[0] == '\0') {
         log_warn("Malformed key-value pair at line %d.", line_num);
         continue;
       }
-      key = utility_trim_whitespace(key);
-      value = utility_trim_whitespace(value);
 
       bool key_found = false;
       for (size_t handler_index = 0; handler_index < num_key_handlers;
@@ -281,8 +323,10 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
             break;
           case PRESET_KEY_STRTOD: {
             char *parse_end = NULL;
+            errno = 0;
             double parsed_double = strtod(value, &parse_end);
-            if (parse_end == value || *parse_end != '\0') {
+            if (errno == ERANGE || parse_end == value || *parse_end != '\0' ||
+                !utility_is_finite_f64(parsed_double)) {
               log_warn("Invalid numeric value '%s' for key '%s' in preset '%s' "
                        "at line %d.",
                        value, key, current_preset->name, line_num);
@@ -293,8 +337,10 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
           }
           case PRESET_KEY_STRTOF: {
             char *parse_end = NULL;
+            errno = 0;
             float parsed_float = strtof(value, &parse_end);
-            if (parse_end == value || *parse_end != '\0') {
+            if (errno == ERANGE || parse_end == value || *parse_end != '\0' ||
+                !utility_is_finite_f32(parsed_float)) {
               log_warn("Invalid numeric value '%s' for key '%s' in preset '%s' "
                        "at line %d.",
                        value, key, current_preset->name, line_num);
@@ -305,8 +351,10 @@ bool presets_load_from_file(AppConfig *config, MemoryArena *arena) {
           }
           case PRESET_KEY_STRTOL: {
             char *parse_end = NULL;
+            errno = 0;
             long parsed_long = strtol(value, &parse_end, 10);
-            if (parse_end == value || *parse_end != '\0') {
+            if (errno == ERANGE || parse_end == value || *parse_end != '\0' ||
+                parsed_long < INT_MIN || parsed_long > INT_MAX) {
               log_warn("Invalid integer value '%s' for key '%s' in preset '%s' "
                        "at line %d.",
                        value, key, current_preset->name, line_num);

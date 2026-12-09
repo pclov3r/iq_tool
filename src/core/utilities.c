@@ -88,27 +88,21 @@ char *utility_trim_whitespace(char *input_string) {
 
 void utility_format_duration(double total_seconds, char *buffer,
                              size_t buffer_size) {
-  if (!isfinite(total_seconds) || total_seconds < 0) {
+  if (!buffer || buffer_size == 0)
+    return;
+  if (!utility_is_finite_f64(total_seconds) || total_seconds < 0.0 ||
+      total_seconds > 3.6e15) {
     snprintf(buffer, buffer_size, "N/A");
     return;
   }
-  if (total_seconds > 0 && total_seconds < 1.0) {
+  if (total_seconds > 0.0 && total_seconds < 1.0) {
     total_seconds = 1.0;
   }
-  int hours = (int)(total_seconds / 3600);
-  total_seconds -= hours * 3600;
-  int minutes = (int)(total_seconds / 60);
-  total_seconds -= minutes * 60;
-  int seconds = (int)round(total_seconds);
-  if (seconds >= 60) {
-    minutes++;
-    seconds = 0;
-  }
-  if (minutes >= 60) {
-    hours++;
-    minutes = 0;
-  }
-  snprintf(buffer, buffer_size, "%02d:%02d:%02d", hours, minutes, seconds);
+  long long total_rounded = (long long)llround(total_seconds);
+  long long hours = total_rounded / 3600LL;
+  int minutes = (int)((total_rounded % 3600LL) / 60LL);
+  int seconds = (int)(total_rounded % 60LL);
+  snprintf(buffer, buffer_size, "%02lld:%02d:%02d", hours, minutes, seconds);
 }
 
 bool utility_prompt_for_overwrite(const char *path_for_messages) {
@@ -122,6 +116,7 @@ bool utility_prompt_for_overwrite(const char *path_for_messages) {
 
   fprintf(stderr,
           "\nOutput file %s exists.\nOverwrite? (y/n): ", path_for_messages);
+  fflush(stderr);
   int response = fgetc(tty);
   if (response != '\n' && response != EOF) {
     int c;

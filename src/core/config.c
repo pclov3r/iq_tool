@@ -91,12 +91,18 @@ bool validate_output_type_and_sample_format(AppConfig *config) {
 
 bool validate_option_combinations(AppConfig *config) {
 
-  if (config->audio.path_arg != NULL || config->audio.mute) {
+  if (config->audio.path_arg != NULL || config->audio.mute ||
+      config->audio.writer_rf64) {
     if (config->output_module.payload != PAYLOAD_AUDIO) {
-      log_error("Options --audio-writer and --mute-audio can only be used with "
-                "audio demodulation modules.");
+      log_error("Options --audio-writer, --audio-writer-rf64, and --mute-audio "
+                "can only be used with audio demodulation modules.");
       return false;
     }
+  }
+  if (config->audio.writer_rf64 &&
+      (config->audio.path_arg == NULL || config->audio.path_arg[0] == '\0')) {
+    log_error("Option --audio-writer-rf64 requires --audio-writer <path>.");
+    return false;
   }
 
   if (config->dsp.output_agc.enable) {
@@ -185,10 +191,15 @@ bool validate_option_combinations(AppConfig *config) {
   }
   if (config->dsp.raw_passthrough) {
     if (config->dsp.filter.count > 0 ||
-        config->dsp.frequency_shift_hz != 0.0f ||
-        config->dsp.iq_correction.enable || config->dsp.dc_block.enable ||
-        config->dsp.output_agc.enable || config->dsp.output_gain != 1.0f) {
-      log_error("--raw-passthrough cannot be used with any other DSP options.");
+        config->dsp.frequency_shift_hz != 0.0 ||
+        config->dsp.shift_after_resample || config->dsp.iq_correction.enable ||
+        config->dsp.dc_block.enable || config->dsp.output_agc.enable ||
+        config->dsp.baseband_agc.enable || config->dsp.input_gain != 1.0f ||
+        config->dsp.output_gain != 1.0f || config->dsp.baseband_gain != 1.0f ||
+        config->output_sample_rate.source >= CONFIG_SOURCE_PRESET ||
+        config->baseband_sample_rate.source >= CONFIG_SOURCE_PRESET) {
+      log_error("--raw-passthrough cannot be used with any other DSP or "
+                "resampling options.");
       return false;
     }
     if (config->output_module.payload == PAYLOAD_AUDIO) {
