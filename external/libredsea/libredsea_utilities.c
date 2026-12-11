@@ -1,5 +1,6 @@
 /**
  * @file libredsea_utilities.c
+ * @brief EBU Latin (IEC 62106 Annex E) to UTF-8 conversion for RDS text.
  */
 
 /*
@@ -55,48 +56,46 @@
 #include "libredsea.h"
 #include <string.h>
 
-void libredsea_utility_translate_to_utf8(const char *raw_input, char *utf8_output, int max_output_length) {
-    if (!raw_input || !utf8_output || max_output_length <= 0) return;
+// RDS characters 0x80-0xFF in the EBU Latin character set
+static const char *const ebu_latin_to_utf8[128] = {
+    "á", "à", "é", "è", "í", "ì", "ó", "ò",
+    "ú", "ù", "Ñ", "Ç", "Ş", "β", "¡", "Ĳ",
+    "â", "ä", "ê", "ë", "î", "ï", "ô", "ö",
+    "û", "ü", "ñ", "ç", "ş", "ǧ", "ı", "ĳ",
+    "ª", "α", "©", "‰", "Ǧ", "ě", "ň", "ő",
+    "π", "€", "£", "$", "←", "↑", "→", "↓",
+    "º", "¹", "²", "³", "±", "İ", "ń", "ű",
+    "µ", "¿", "÷", "°", "¼", "½", "¾", "§",
+    "Á", "À", "É", "È", "Í", "Ì", "Ó", "Ò",
+    "Ú", "Ù", "Ř", "Č", "Š", "Ž", "Ð", "Ŀ",
+    "Â", "Ä", "Ê", "Ë", "Î", "Ï", "Ô", "Ö",
+    "Û", "Ü", "ř", "č", "š", "ž", "đ", "ŀ",
+    "Ã", "Å", "Æ", "Œ", "ŷ", "Ý", "Õ", "Ø",
+    "Þ", "Ŋ", "Ŕ", "Ć", "Ś", "Ź", "Ŧ", "ð",
+    "ã", "å", "æ", "œ", "ŵ", "ý", "õ", "ø",
+    "þ", "ŋ", "ŕ", "ć", "ś", "ź", "ŧ", " "
+};
 
-    static const char* ebu_charset[128] = {
-        "á", "à", "é", "è", "í", "ì", "ó", "ò",
-        "ú", "ù", "Ñ", "Ç", "Ş", "β", "¡", "Ĳ",
-        "â", "ä", "ê", "ë", "î", "ï", "ô", "ö",
-        "û", "ü", "ñ", "ç", "ş", "ǧ", "ı", "ĳ",
-        "ª", "α", "©", "‰", "Ǧ", "ě", "ň", "ő",
-        "π", "€", "£", "$", "←", "↑", "→", "↓",
-        "º", "¹", "²", "³", "±", "İ", "ń", "ű",
-        "µ", "¿", "÷", "°", "¼", "½", "¾", "§",
-        "Á", "À", "É", "È", "Í", "Ì", "Ó", "Ò",
-        "Ú", "Ù", "Ř", "Č", "Š", "Ž", "Ð", "Ŀ",
-        "Â", "Ä", "Ê", "Ë", "Î", "Ï", "Ô", "Ö",
-        "Û", "Ü", "ř", "č", "š", "ž", "đ", "ŀ",
-        "Ã", "Å", "Æ", "Œ", "ŷ", "Ý", "Õ", "Ø",
-        "Þ", "Ŋ", "Ŕ", "Ć", "Ś", "Ź", "Ŧ", "ð",
-        "ã", "å", "æ", "œ", "ŵ", "ý", "õ", "ø",
-        "þ", "ŋ", "ŕ", "ć", "ś", "ź", "ŧ", " "
-    };
+void rds_convert_to_utf8(const char *rds_text, char *utf8_output, size_t utf8_output_size) {
+    if (!rds_text || !utf8_output || utf8_output_size == 0)
+        return;
 
-    int out_length = 0;
-    for (int i = 0; raw_input[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)raw_input[i];
-        const char *mapped = NULL;
+    size_t length = 0;
+    for (const unsigned char *input = (const unsigned char *)rds_text; *input != '\0'; input++) {
+        char ascii[2] = {(char)*input, '\0'};
+        const char *character;
+        if (*input >= 0x20 && *input <= 0x7E)
+            character = ascii;
+        else if (*input >= 0x80)
+            character = ebu_latin_to_utf8[*input - 0x80];
+        else
+            continue; // Control codes are not displayable
 
-        if (c >= 0x20 && c <= 0x7E) {
-            // Standard ASCII maps 1:1
-            if (out_length < max_output_length - 1) {
-                utf8_output[out_length++] = c;
-            }
-            continue;
-        } else if (c >= 0x80) {
-            mapped = ebu_charset[c - 0x80];
-        }
-
-        if (mapped) {
-            while (*mapped && out_length < max_output_length - 1) {
-                utf8_output[out_length++] = *mapped++;
-            }
-        }
+        size_t character_length = strlen(character);
+        if (length + character_length >= utf8_output_size)
+            break; // Never split a multi-byte character
+        memcpy(utf8_output + length, character, character_length);
+        length += character_length;
     }
-    utf8_output[out_length] = '\0';
+    utf8_output[length] = '\0';
 }

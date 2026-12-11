@@ -1,5 +1,6 @@
 /**
  * @file tmc_events.c
+ * @brief ISO 14819-2 TMC event and supplementary information descriptions.
  */
 
 /*
@@ -38,7 +39,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-static const char *tmc_event_array[2048] = {
+static const char *const tmc_event_array[2048] = {
     [1] = "traffic problem",
     [2] = "queuing traffic. Danger of stationary traffic",
     [11] = "overheight warning system triggered",
@@ -1593,14 +1594,13 @@ static const char *tmc_event_array[2048] = {
     [2047] = "(null message) {completely silent message, see protocol, sect. 3.5.4}",
 };
 
-const char *get_tmc_event_description(uint16_t code) {
-    if (code < 2048 && tmc_event_array[code] != NULL) {
-        return tmc_event_array[code];
-    }
+const char *rds_get_tmc_event_description(uint16_t event_code) {
+    if (event_code < 2048 && tmc_event_array[event_code] != NULL)
+        return tmc_event_array[event_code];
     return "";
 }
 
-static const char *tmc_suppl_array[256] = {
+static const char *const tmc_supplementary_array[256] = {
     [1] = "heavy lorries are recommended to avoid the area",
     [2] = "follow signs",
     [3] = "follow diversion signs",
@@ -1836,9 +1836,8 @@ static const char *tmc_suppl_array[256] = {
     [255] = "Traffic queue length decreasing",
 };
 
-const char *get_tmc_supplementary_description(uint16_t code) {
-    if (code < 256 && tmc_suppl_array[code] != NULL) {
-        return tmc_suppl_array[code];
-    }
+const char *rds_get_tmc_supplementary_description(uint16_t supplementary_code) {
+    if (supplementary_code < 256 && tmc_supplementary_array[supplementary_code] != NULL)
+        return tmc_supplementary_array[supplementary_code];
     return "";
 }

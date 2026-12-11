@@ -1,5 +1,6 @@
 /**
  * @file libredsea.c
+ * @brief Public decoder API: wires the demodulator, block sync and group decoder together.
  */
 
 /*
@@ -34,88 +35,68 @@
  * (at your option) any later version.
  */
 
-#include "libredsea.h"
-#include "rds_demodulator.h"
-#include "block_sync.h"
-#include "group_types.h"
-#include "mem_arena.h"
+#include "libredsea_internal.h"
+#include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
-struct RDSContext_T {
-    RdsSubcarrierSet dsp;
-    RdsBlockStream stream;
-    bool is_rbds;
-    RdsState state;
+struct RdsDecoder {
+    RdsDemodulator demodulator;
+    RdsBlockSync block_sync;
+    RdsGroupDecoder group_decoder;
 };
 
-// Forward declaration
-void rds_group_decode(RdsState *state, const RdsGroup *group);
-void rds_group_extract(RdsGroup *group);
-
-LibRedseaHandle libredsea_init(float sample_rate, bool is_rbds, void *arena) {
-    struct RDSContext_T *ctx = (struct RDSContext_T *)mem_arena_alloc((MemoryArena *)arena, sizeof(struct RDSContext_T), true);
-    if (!ctx)
+RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds) {
+    if (!isfinite(mpx_sample_rate) || mpx_sample_rate < RDS_MIN_MPX_SAMPLE_RATE)
         return NULL;
 
-    rds_subcarrier_init(&ctx->dsp, sample_rate);
-    rds_block_stream_init(&ctx->stream);
-    ctx->is_rbds = is_rbds;
-    memset(&ctx->state, 0, sizeof(RdsState));
-    ctx->state.is_rbds = is_rbds;
-    ctx->state.rt_ab_flag = -1;
-    ctx->state.ptyn_ab_flag = -1;
-
-    return ctx;
-}
-
-void libredsea_free(LibRedseaHandle context) {
-    if (!context)
-        return;
-    // context struct is arena-owned; only free liquid-dsp internal objects.
-    rds_subcarrier_free(&context->dsp);
-}
-
-void libredsea_process_mpx(LibRedseaHandle context, const float *mpx_data, int num_samples, RdsState *out_state) {
-    if (!context || !mpx_data || !out_state || num_samples <= 0)
-        return;
-
-    RdsTimedBit out_bits[RDS_MAX_STREAMS][4096];
-    int out_bit_counts[RDS_MAX_STREAMS];
-
-    rds_subcarrier_process(&context->dsp, mpx_data, num_samples, 1, out_bits, out_bit_counts);
-
-    // We only process stream 0 for standard RDS
-    int bit_count = out_bit_counts[0];
-    for (int i = 0; i < bit_count; i++) {
-        rds_block_stream_push_bit(&context->stream, out_bits[0][i].bit);
-
-        if (context->stream.has_group_ready) {
-            RdsGroup group = rds_block_stream_pop_group(&context->stream);
-            rds_group_extract(&group);
-            rds_group_decode(&context->state, &group);
-        }
+    RdsDecoder *decoder = calloc(1, sizeof(*decoder));
+    if (!decoder)
+        return NULL;
+    if (!rds_demodulator_init(&decoder->demodulator, mpx_sample_rate)) {
+        rds_decoder_destroy(decoder);
+        return NULL;
     }
-
-    *out_state = context->state;
+    rds_block_sync_init(&decoder->block_sync);
+    rds_group_decoder_init(&decoder->group_decoder, is_rbds);
+    return decoder;
 }
 
-void libredsea_clear_events(LibRedseaHandle context) {
-    if (!context)
+void rds_decoder_destroy(RdsDecoder *decoder) {
+    if (!decoder)
         return;
-    context->state.tmc_event_count = 0;
-    context->state.tdc_event_count = 0;
-    context->state.iha_event_count = 0;
-    context->state.rt_plus_event_count = 0;
+    rds_demodulator_free(&decoder->demodulator);
+    free(decoder);
 }
 
-float libredsea_get_bler(LibRedseaHandle context) {
-    if (!context) return 0.0f;
-    // error_sum_total counts bad blocks over the last 50 blocks
-    return (context->stream.error_sum_total / 50.0f) * 100.0f;
+static void handle_demodulated_bit(void *user_data, bool bit) {
+    RdsDecoder *decoder = user_data;
+    RdsGroup group;
+    if (rds_block_sync_push_bit(&decoder->block_sync, bit, &group))
+        rds_group_decoder_process(&decoder->group_decoder, &group);
 }
 
-bool libredsea_get_sync(LibRedseaHandle context) {
-    if (!context) return false;
-    return context->stream.is_in_sync;
+void rds_process_mpx(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count) {
+    if (!decoder || !mpx_samples)
+        return;
+    rds_demodulator_process(&decoder->demodulator, mpx_samples, sample_count, handle_demodulated_bit, decoder);
+}
+
+const RdsState *rds_get_state(const RdsDecoder *decoder) { return decoder ? &decoder->group_decoder.state : NULL; }
+
+void rds_clear_events(RdsDecoder *decoder) {
+    if (!decoder)
+        return;
+    RdsState *state = &decoder->group_decoder.state;
+    state->tmc_event_count = 0;
+    state->tdc_event_count = 0;
+    state->iha_event_count = 0;
+    state->rt_plus_event_count = 0;
+}
+
+bool rds_is_synchronized(const RdsDecoder *decoder) { return decoder && decoder->block_sync.is_in_sync; }
+
+float rds_get_block_error_rate(const RdsDecoder *decoder) {
+    if (!decoder || decoder->block_sync.blocks_in_window == 0)
+        return 0.0f;
+    return 100.0f * (float)decoder->block_sync.block_error_count / (float)decoder->block_sync.blocks_in_window;
 }

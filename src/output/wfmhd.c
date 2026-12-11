@@ -343,7 +343,7 @@ typedef struct {
   size_t drift_check_samples;
 
   // --- WFM RBDS & Deduplication State (output thread only) ---
-  LibRedseaHandle redsea;
+  RdsDecoder *rds_decoder;
   RdsState last_rds_state;
   bool rds_has_logged;
   char last_rds_ps[32];
@@ -352,8 +352,8 @@ typedef struct {
   char last_rds_pty[32];
   char last_rds_ptyn[16];
   uint16_t last_rds_pi;
-  RdsRTPlusEvent active_rt_plus_tags[66];
-  bool active_rt_plus_tags_valid[66];
+  RdsRtPlusEvent active_rt_plus_tags[RDS_RT_PLUS_TAG_COUNT];
+  bool active_rt_plus_tags_valid[RDS_RT_PLUS_TAG_COUNT];
   size_t rds_display_counter;
   size_t rds_display_threshold;
 
@@ -1509,13 +1509,13 @@ static void wfmhd_log_rds_station_identity(WfmHdContext *wfmhd,
 }
 
 static void wfmhd_log_rds_text_and_rt_plus(WfmHdContext *wfmhd,
-                                           RdsState *current,
+                                           const RdsState *current,
                                            const char *rds_tag,
                                            const char *clean_ps,
                                            const char *clean_rt) {
   if (clean_ps[0] != '\0') {
     char utf8_ps[32];
-    libredsea_utility_translate_to_utf8(clean_ps, utf8_ps, sizeof(utf8_ps));
+    rds_convert_to_utf8(clean_ps, utf8_ps, sizeof(utf8_ps));
     if (wfmhd_update_dedup_string(wfmhd->last_rds_ps, sizeof(wfmhd->last_rds_ps),
                                   utf8_ps)) {
       log_info("WFMHD [%s]: PS: %s", rds_tag, utf8_ps);
@@ -1524,7 +1524,7 @@ static void wfmhd_log_rds_text_and_rt_plus(WfmHdContext *wfmhd,
 
   if (clean_rt[0] != '\0') {
     char utf8_rt[256];
-    libredsea_utility_translate_to_utf8(clean_rt, utf8_rt, sizeof(utf8_rt));
+    rds_convert_to_utf8(clean_rt, utf8_rt, sizeof(utf8_rt));
     if (wfmhd_update_dedup_string(wfmhd->last_rds_rt, sizeof(wfmhd->last_rds_rt),
                                   utf8_rt)) {
       log_info("WFMHD [%s]: RT: %s", rds_tag, utf8_rt);
@@ -1533,31 +1533,30 @@ static void wfmhd_log_rds_text_and_rt_plus(WfmHdContext *wfmhd,
 
   for (int event_index = 0; event_index < current->rt_plus_event_count;
        event_index++) {
-    RdsRTPlusEvent *event = &current->rt_plus_events[event_index];
-    if (event->content_type >= 66 || event->text[0] == '\0')
+    const RdsRtPlusEvent *event = &current->rt_plus_events[event_index];
+    if (event->content_type >= RDS_RT_PLUS_TAG_COUNT || event->text[0] == '\0')
       continue;
 
-    size_t text_length = strlen(event->text);
-    while (text_length > 0 && (event->text[text_length - 1] == ' ' ||
-                               event->text[text_length - 1] == '\r')) {
-      event->text[--text_length] = '\0';
+    RdsRtPlusEvent tag = *event;
+    size_t text_length = strlen(tag.text);
+    while (text_length > 0 && (tag.text[text_length - 1] == ' ' ||
+                               tag.text[text_length - 1] == '\r')) {
+      tag.text[--text_length] = '\0';
     }
     bool is_new =
-        !wfmhd->active_rt_plus_tags_valid[event->content_type] ||
-        strcmp(wfmhd->active_rt_plus_tags[event->content_type].text,
-               event->text) != 0;
-    wfmhd->active_rt_plus_tags[event->content_type] = *event;
-    wfmhd->active_rt_plus_tags_valid[event->content_type] = true;
-    if (is_new && event->text[0] != '\0') {
+        !wfmhd->active_rt_plus_tags_valid[tag.content_type] ||
+        strcmp(wfmhd->active_rt_plus_tags[tag.content_type].text, tag.text) != 0;
+    wfmhd->active_rt_plus_tags[tag.content_type] = tag;
+    wfmhd->active_rt_plus_tags_valid[tag.content_type] = true;
+    if (is_new && tag.text[0] != '\0') {
       log_info("WFMHD [%s]: RT+: %s = %s", rds_tag,
-               libredsea_get_rt_plus_tag_name(event->content_type),
-               event->text);
+               rds_get_rt_plus_tag_name(tag.content_type), tag.text);
     }
   }
 }
 
 static void wfmhd_log_rds_extended_events(WfmHdContext *wfmhd,
-                                          RdsState *current,
+                                          const RdsState *current,
                                           const char *rds_tag) {
   if (current->clock_time[0] != '\0' &&
       strcmp(current->clock_time, wfmhd->last_rds_state.clock_time) != 0) {
@@ -1599,7 +1598,7 @@ static void wfmhd_log_rds_extended_events(WfmHdContext *wfmhd,
       log_info("WFMHD [%s]: TMC: Loc=%u | Event=%u %s | Supp=%u %s", rds_tag,
                event->location_id, event->event_code, event->event_description,
                event->supplementary_code,
-               get_tmc_supplementary_description(event->supplementary_code));
+               rds_get_tmc_supplementary_description(event->supplementary_code));
     } else {
       log_info("WFMHD [%s]: TMC: Loc=%u | Event=%u %s", rds_tag,
                event->location_id, event->event_code, event->event_description);
@@ -1632,15 +1631,13 @@ static void wfmhd_log_rds_extended_events(WfmHdContext *wfmhd,
     }
   }
 
-  libredsea_clear_events(wfmhd->redsea);
-
-  for (int network_index = 0; network_index < MAX_EON_NETWORKS;
+  for (int network_index = 0; network_index < RDS_MAX_EON_NETWORKS;
        network_index++) {
-    RdsEonNetwork *current_network = &current->eon.networks[network_index];
-    if (!current_network->is_valid || !current_network->is_update)
+    const RdsEonNetwork *current_network = &current->eon_networks[network_index];
+    if (!current_network->is_valid || !current_network->has_data)
       continue;
     const RdsEonNetwork *previous_network =
-        &wfmhd->last_rds_state.eon.networks[network_index];
+        &wfmhd->last_rds_state.eon_networks[network_index];
     bool changed =
         (!previous_network->is_valid ||
          current_network->pi != previous_network->pi ||
@@ -1674,14 +1671,13 @@ static void wfmhd_log_rds_extended_events(WfmHdContext *wfmhd,
     log_debug("WFMHD [%s]: EON: PI=%04X PS=%s TP=%d TA=%d PTY=%u%s", rds_tag,
               current_network->pi, eon_ps, current_network->tp,
               current_network->ta, current_network->pty, af_buffer);
-    current_network->is_update = false;
   }
 }
 
-static void wfmhd_log_rds_data(WfmHdContext *wfmhd, RdsState *current) {
+static void wfmhd_log_rds_data(WfmHdContext *wfmhd, const RdsState *current) {
   // Analog RDS describes HD1 (MPS); suppress it while listening to HD2-HD8 SPS
   if (wfmhd->active_program > 0U) {
-    libredsea_clear_events(wfmhd->redsea);
+    rds_clear_events(wfmhd->rds_decoder);
     return;
   }
 
@@ -1697,17 +1693,19 @@ static void wfmhd_log_rds_data(WfmHdContext *wfmhd, RdsState *current) {
   wfmhd_log_rds_text_and_rt_plus(wfmhd, current, rds_tag, clean_ps, clean_rt);
   wfmhd_log_rds_extended_events(wfmhd, current, rds_tag);
 
+  // Snapshot before clearing so the next pass can skip repeated TMC events
   wfmhd->last_rds_state = *current;
+  rds_clear_events(wfmhd->rds_decoder);
 }
 
 static void wfmhd_demod_rds(WfmHdContext *wfmhd, unsigned int mpx_frames) {
-  RdsState current;
-  libredsea_process_mpx(wfmhd->redsea, wfmhd->mpx_buffer, mpx_frames, &current);
+  rds_process_mpx(wfmhd->rds_decoder, wfmhd->mpx_buffer, mpx_frames);
   wfmhd->rds_display_counter += mpx_frames;
+  const RdsState *rds_state = rds_get_state(wfmhd->rds_decoder);
   if (wfmhd->rds_display_counter >= wfmhd->rds_display_threshold &&
-      current.valid) {
+      rds_state->valid) {
     wfmhd->rds_display_counter = 0;
-    wfmhd_log_rds_data(wfmhd, &current);
+    wfmhd_log_rds_data(wfmhd, rds_state);
   }
 }
 
@@ -1842,11 +1840,11 @@ static void wfmhd_log_reception_stats(WfmHdContext *wfmhd) {
                                     " | Stereo: %.0f%%",
                                     average_stereo_percent);
     }
-    if (wfmhd->redsea && wfmhd->blend_state != WFMHD_BLEND_HD &&
-        libredsea_get_sync(wfmhd->redsea)) {
+    if (wfmhd->rds_decoder && wfmhd->blend_state != WFMHD_BLEND_HD &&
+        rds_is_synchronized(wfmhd->rds_decoder)) {
       offset = wfmhd_buffer_appendf(status_line, sizeof(status_line), offset,
                                     " | RBDS BER: %.1f%%",
-                                    libredsea_get_bler(wfmhd->redsea));
+                                    rds_get_block_error_rate(wfmhd->rds_decoder));
     }
   }
 
@@ -2858,8 +2856,11 @@ static bool output_wfmhd_initialize(ModuleContext *context) {
   wfmhd_init_blend_parameters(wfmhd);
 
   // 5. US RBDS decoder
-  wfmhd->redsea = libredsea_init(wfmhd->mpx_samplerate, true,
-                                 &app->process_chain.setup_arena);
+  wfmhd->rds_decoder = rds_decoder_create(wfmhd->mpx_samplerate, true);
+  if (!wfmhd->rds_decoder) {
+    log_fatal("WFMHD: Failed to initialize the RBDS decoder.");
+    return false;
+  }
   memset(&wfmhd->last_rds_state, 0, sizeof(RdsState));
   wfmhd->rds_display_threshold =
       (size_t)(wfmhd->mpx_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
@@ -3017,7 +3018,7 @@ static void wfmhd_process_iq_slice(WfmHdContext *wfmhd,
   // 3. Analog WFM discriminator -> MPX baseband -> RBDS -> Stereo -> 48 kHz
   wfmhd_demod_fm_to_mpx(wfmhd, mpx_frames);
 
-  if (wfmhd->redsea)
+  if (wfmhd->rds_decoder)
     wfmhd_demod_rds(wfmhd, mpx_frames);
 
   wfmhd_demod_dsb_stereo(wfmhd, mpx_frames);
@@ -3135,9 +3136,9 @@ static void output_wfmhd_cleanup(ModuleContext *context) {
     wfmhd->wfm_resampler_right = NULL;
   }
 
-  if (wfmhd->redsea) {
-    libredsea_free(wfmhd->redsea);
-    wfmhd->redsea = NULL;
+  if (wfmhd->rds_decoder) {
+    rds_decoder_destroy(wfmhd->rds_decoder);
+    wfmhd->rds_decoder = NULL;
   }
 }
 

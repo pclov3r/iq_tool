@@ -1,5 +1,6 @@
 /**
- * @file subcarrier.c
+ * @file rds_demodulator.c
+ * @brief 57 kHz RDS subcarrier demodulator: MPX samples -> differentially decoded data bits.
  */
 
 /*
@@ -34,202 +35,176 @@
  * (at your option) any later version.
  */
 
-#include "rds_demodulator.h"
+#include "libredsea_internal.h"
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
-#define AGC_BANDWIDTH_HZ 500.0f
-#define AGC_INITIAL_GAIN 0.08f
-#define LOWPASS_CUTOFF_HZ 2400.0f
-#define SYMSYNC_BANDWIDTH_HZ 2200.0f
-#define SYMSYNC_DELAY 3
-#define RESAMPLER_DELAY 13
-#define SYMSYNC_BETA 0.8f
-#define PLL_BANDWIDTH_HZ 0.03f
-#define PLL_MULTIPLIER 12.0f
-#define SAMPLES_PER_SYMBOL 3
-
 #ifndef M_PI
-#define M_PI 3.14159265358979323846f
+#define M_PI 3.14159265358979323846
 #endif
 
-#ifndef M_2PI
-#define M_2PI (2.0f * M_PI)
-#endif
+#define WORKING_SAMPLE_RATE 171000.0f // 3 x 57 kHz
+#define SUBCARRIER_HZ 57000.0f
 
-static inline float angular_freq(float hertz, float samplerate) { return hertz * M_2PI / samplerate; }
+// 171 kHz / (1187.5 bit/s * 2 biphase symbols per bit * 3 samples per symbol)
+#define DECIMATION_FACTOR 24U
+#define SAMPLES_PER_SYMBOL 3U
 
-void rds_subcarrier_init(RdsSubcarrierSet *set, float samplerate) {
-    memset(set, 0, sizeof(RdsSubcarrierSet));
-    if (samplerate <= 0.0f) {
-        return;
-    }
-    set->resample_ratio = BPSK_TARGET_SAMPLE_RATE / samplerate;
-    // Scale normalized cutoff by resample_ratio when downsampling so out-of-band
-    // FM noise (e.g. 114 kHz) cannot alias onto the 57 kHz RDS subcarrier.
-    float resamp_cutoff =
-        (set->resample_ratio < 1.0f) ? (0.45f * set->resample_ratio) : 0.45f;
-    set->resampler = resamp_rrrf_create(set->resample_ratio, RESAMPLER_DELAY, resamp_cutoff, 60.0f, 32);
+#define RESAMPLER_FILTER_DELAY 13U
+#define RESAMPLER_CUTOFF 0.45f
+#define RESAMPLER_STOPBAND_DB 60.0f
+#define RESAMPLER_FILTER_BANKS 32U
 
-    for (int i = 0; i < RDS_MAX_STREAMS; i++) {
-        RdsDemod *demod = &set->datastream_demods[i];
-        demod->agc = agc_crcf_create();
-        agc_crcf_set_bandwidth(demod->agc, AGC_BANDWIDTH_HZ / BPSK_TARGET_SAMPLE_RATE);
+#define LOWPASS_TAPS 255U
+#define LOWPASS_CUTOFF_HZ 2400.0f
+#define LOWPASS_STOPBAND_DB 60.0f
 
-        demod->fir_lpf = firfilt_crcf_create_kaiser(255, LOWPASS_CUTOFF_HZ / BPSK_TARGET_SAMPLE_RATE, 60.0f, 0.0f);
+#define AGC_BANDWIDTH_HZ 500.0f
 
-        int samples_per_symbol = 3;
-        demod->symsync = symsync_crcf_create_rnyquist(LIQUID_FIRFILT_RRC, samples_per_symbol, 3, 0.8f, 32);
-        symsync_crcf_set_lf_bw(demod->symsync, 2200.0f / BPSK_TARGET_SAMPLE_RATE);
-        symsync_crcf_set_output_rate(demod->symsync, 1);
+#define SYMBOL_SYNC_FILTER_DELAY 3U
+#define SYMBOL_SYNC_EXCESS_BANDWIDTH 0.8f
+#define SYMBOL_SYNC_FILTER_BANKS 32U
+#define SYMBOL_SYNC_LOOP_BANDWIDTH_HZ 2200.0f
 
-        demod->oscillator = nco_crcf_create(LIQUID_VCO);
-        nco_crcf_set_frequency(demod->oscillator, angular_freq(57000.0f, BPSK_TARGET_SAMPLE_RATE));
-        nco_crcf_pll_set_bandwidth(demod->oscillator, PLL_BANDWIDTH_HZ / BPSK_TARGET_SAMPLE_RATE);
+#define PLL_BANDWIDTH_HZ 0.03f
+#define PLL_GAIN 12.0f
 
-        demod->modem = modemcf_create(LIQUID_MODEM_PSK2);
-    }
+#define CLOCK_HISTORY_LENGTH 128U
+
+static float subcarrier_angular_frequency(void) {
+    return (float)(SUBCARRIER_HZ * (2.0f * M_PI) / WORKING_SAMPLE_RATE);
 }
 
-void rds_subcarrier_free(RdsSubcarrierSet *set) {
-    if (!set)
-        return;
-    if (set->resampler)
-        resamp_rrrf_destroy(set->resampler);
-    for (int i = 0; i < RDS_MAX_STREAMS; i++) {
-        if (set->datastream_demods[i].agc)
-            agc_crcf_destroy(set->datastream_demods[i].agc);
-        if (set->datastream_demods[i].fir_lpf)
-            firfilt_crcf_destroy(set->datastream_demods[i].fir_lpf);
-        if (set->datastream_demods[i].symsync)
-            symsync_crcf_destroy(set->datastream_demods[i].symsync);
-        if (set->datastream_demods[i].oscillator)
-            nco_crcf_destroy(set->datastream_demods[i].oscillator);
-        if (set->datastream_demods[i].modem)
-            modemcf_destroy(set->datastream_demods[i].modem);
+bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
+    memset(demodulator, 0, sizeof(*demodulator));
+
+    float resample_ratio = WORKING_SAMPLE_RATE / mpx_sample_rate;
+    if (resample_ratio != 1.0f) {
+        // Scale the cutoff when downsampling so FM noise above the new Nyquist (e.g. 114 kHz)
+        // cannot alias onto the 57 kHz subcarrier.
+        float cutoff = (resample_ratio < 1.0f) ? RESAMPLER_CUTOFF * resample_ratio : RESAMPLER_CUTOFF;
+        demodulator->resampler = resamp_rrrf_create(resample_ratio, RESAMPLER_FILTER_DELAY, cutoff,
+                                                    RESAMPLER_STOPBAND_DB, RESAMPLER_FILTER_BANKS);
+        if (!demodulator->resampler)
+            return false;
     }
+
+    demodulator->oscillator = nco_crcf_create(LIQUID_VCO);
+    demodulator->lowpass_filter = firfilt_crcf_create_kaiser(LOWPASS_TAPS, LOWPASS_CUTOFF_HZ / WORKING_SAMPLE_RATE,
+                                                             LOWPASS_STOPBAND_DB, 0.0f);
+    demodulator->agc = agc_crcf_create();
+    demodulator->symbol_sync =
+        symsync_crcf_create_rnyquist(LIQUID_FIRFILT_RRC, SAMPLES_PER_SYMBOL, SYMBOL_SYNC_FILTER_DELAY,
+                                     SYMBOL_SYNC_EXCESS_BANDWIDTH, SYMBOL_SYNC_FILTER_BANKS);
+    demodulator->bpsk_modem = modemcf_create(LIQUID_MODEM_PSK2);
+    if (!demodulator->oscillator || !demodulator->lowpass_filter || !demodulator->agc ||
+        !demodulator->symbol_sync || !demodulator->bpsk_modem)
+        return false;
+
+    nco_crcf_set_frequency(demodulator->oscillator, subcarrier_angular_frequency());
+    nco_crcf_pll_set_bandwidth(demodulator->oscillator, PLL_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
+    agc_crcf_set_bandwidth(demodulator->agc, AGC_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
+    symsync_crcf_set_lf_bw(demodulator->symbol_sync, SYMBOL_SYNC_LOOP_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
+    symsync_crcf_set_output_rate(demodulator->symbol_sync, 1);
+    return true;
 }
 
-void rds_subcarrier_reset(RdsSubcarrierSet *set) {
-    set->sample_num_since_reset = 0;
-    for (int i = 0; i < RDS_MAX_STREAMS; i++) {
-        symsync_crcf_reset(set->datastream_demods[i].symsync);
-        nco_crcf_reset(set->datastream_demods[i].oscillator);
-        nco_crcf_set_frequency(set->datastream_demods[i].oscillator,
-                               angular_freq(57000.0f, BPSK_TARGET_SAMPLE_RATE));
-    }
+void rds_demodulator_free(RdsDemodulator *demodulator) {
+    if (demodulator->resampler)
+        resamp_rrrf_destroy(demodulator->resampler);
+    if (demodulator->oscillator)
+        nco_crcf_destroy(demodulator->oscillator);
+    if (demodulator->lowpass_filter)
+        firfilt_crcf_destroy(demodulator->lowpass_filter);
+    if (demodulator->agc)
+        agc_crcf_destroy(demodulator->agc);
+    if (demodulator->symbol_sync)
+        symsync_crcf_destroy(demodulator->symbol_sync);
+    if (demodulator->bpsk_modem)
+        modemcf_destroy(demodulator->bpsk_modem);
+    memset(demodulator, 0, sizeof(*demodulator));
 }
 
-// Internal decoder logic
-static bool biphase_push(RdsBiphaseDecoder *dec, float complex psk_symbol, bool *out_bit) {
-    float complex biphase_symbol = (psk_symbol - dec->prev_psk_symbol) * 0.5f;
-    bool result = crealf(biphase_symbol) >= 0.0f;
-    bool has_value = (dec->clock % 2 == dec->clock_polarity);
+// Each data bit is two PSK symbols of opposite phase. Their difference is the biphase symbol;
+// which symbol pairs form a bit is decided by comparing energy on even vs. odd clock positions.
+static bool biphase_decode(RdsDemodulator *demodulator, float complex psk_symbol, bool *biphase_bit) {
+    float complex biphase_symbol = (psk_symbol - demodulator->previous_psk_symbol) * 0.5f;
+    bool has_bit = (demodulator->clock % 2U == demodulator->clock_polarity);
+    *biphase_bit = crealf(biphase_symbol) >= 0.0f;
 
-    dec->prev_psk_symbol = psk_symbol;
-    dec->clock_history[dec->clock] = fabsf(crealf(biphase_symbol));
-    dec->clock++;
+    demodulator->previous_psk_symbol = psk_symbol;
+    demodulator->clock_history[demodulator->clock] = fabsf(crealf(biphase_symbol));
+    demodulator->clock++;
 
-    if (dec->clock == 128) {
-        float even_sum = 0, odd_sum = 0;
-        for (int i = 0; i < 128; i += 2) {
-            even_sum += dec->clock_history[i];
-            odd_sum += dec->clock_history[i + 1];
+    if (demodulator->clock == CLOCK_HISTORY_LENGTH) {
+        float even_sum = 0.0f;
+        float odd_sum = 0.0f;
+        for (unsigned int i = 0; i < CLOCK_HISTORY_LENGTH; i += 2) {
+            even_sum += demodulator->clock_history[i];
+            odd_sum += demodulator->clock_history[i + 1];
         }
         if (even_sum > odd_sum)
-            dec->clock_polarity = 0;
+            demodulator->clock_polarity = 0;
         else if (odd_sum > even_sum)
-            dec->clock_polarity = 1;
+            demodulator->clock_polarity = 1;
 
-        memset(dec->clock_history, 0, sizeof(dec->clock_history));
-        dec->clock = 0;
+        memset(demodulator->clock_history, 0, sizeof(demodulator->clock_history));
+        demodulator->clock = 0;
     }
-
-    if (has_value) {
-        *out_bit = result;
-        return true;
-    }
-    return false;
+    return has_bit;
 }
 
-static bool delta_decode(RdsDeltaDecoder *dec, bool input_bit) {
-    bool output_bit = (input_bit != dec->prev_input);
-    dec->prev_input = input_bit;
-    return output_bit;
-}
+static void process_working_rate_sample(RdsDemodulator *demodulator, float sample, RdsBitHandler bit_handler,
+                                        void *user_data) {
+    float complex baseband;
+    nco_crcf_mix_down(demodulator->oscillator, sample, &baseband);
+    firfilt_crcf_push(demodulator->lowpass_filter, baseband);
 
-void rds_subcarrier_process(RdsSubcarrierSet *set, const float *mpx_data, int num_samples, int num_data_streams,
-                            RdsTimedBit out_bits[RDS_MAX_STREAMS][4096],
-                            int out_bit_counts[RDS_MAX_STREAMS]) {
+    if (demodulator->decimation_phase == 0) {
+        float complex filtered;
+        firfilt_crcf_execute(demodulator->lowpass_filter, &filtered);
+        agc_crcf_execute(demodulator->agc, filtered, &filtered);
 
-    for (int i = 0; i < num_data_streams; i++)
-        out_bit_counts[i] = 0;
+        float complex symbols[4];
+        unsigned int symbol_count = 0;
+        symsync_crcf_execute(demodulator->symbol_sync, &filtered, 1, symbols, &symbol_count);
 
-    for (int i = 0; i < num_samples; i++) {
-        float resamp_out[4];
-        unsigned int num_resampled = 0;
+        for (unsigned int i = 0; i < symbol_count; i++) {
+            unsigned int unused_symbol;
+            modemcf_demodulate(demodulator->bpsk_modem, symbols[i], &unused_symbol);
 
-        if (set->resample_ratio == 1.0f) {
-            resamp_out[0] = mpx_data[i];
-            num_resampled = 1;
-        } else {
-            resamp_rrrf_execute(set->resampler, mpx_data[i], resamp_out, &num_resampled);
-        }
+            float phase_error = modemcf_get_demodulator_phase_error(demodulator->bpsk_modem);
+            if (phase_error > M_PI)
+                phase_error = M_PI;
+            if (phase_error < -M_PI)
+                phase_error = -M_PI;
+            nco_crcf_pll_step(demodulator->oscillator, phase_error * PLL_GAIN);
 
-        const int kSamplesPerSymbol = 3;
-        const int kDecimateRatio = (int)(BPSK_TARGET_SAMPLE_RATE / 1187.5f / 2.0f / kSamplesPerSymbol);
-        int processing_delay = (int)(13 * set->resample_ratio + 127 + 1.5f * 3 * kDecimateRatio);
-
-        for (unsigned int j = 0; j < num_resampled; j++) {
-            float chunk_sample = resamp_out[j];
-
-            for (int n = 0; n < num_data_streams; n++) {
-                RdsDemod *demod = &set->datastream_demods[n];
-
-                float complex sample_baseband;
-                nco_crcf_mix_down(demod->oscillator, chunk_sample + 0.0f * I, &sample_baseband);
-
-                firfilt_crcf_push(demod->fir_lpf, sample_baseband);
-
-                if (set->sample_num % kDecimateRatio == 0) {
-                    liquid_float_complex sample_lopass;
-                    firfilt_crcf_execute(demod->fir_lpf, &sample_lopass);
-
-                    agc_crcf_execute(demod->agc, sample_lopass, &sample_lopass);
-
-                    liquid_float_complex symbols[4];
-                    unsigned int num_symbols = 0;
-                    symsync_crcf_execute(demod->symsync, &sample_lopass, 1, symbols, &num_symbols);
-
-                    for (unsigned int s = 0; s < num_symbols; s++) {
-                        unsigned int unused_sym_out;
-                        modemcf_demodulate(demod->modem, symbols[s], &unused_sym_out);
-
-                        float phase_error = modemcf_get_demodulator_phase_error(demod->modem);
-                        if (phase_error > M_PI)
-                            phase_error = M_PI;
-                        if (phase_error < -M_PI)
-                            phase_error = -M_PI;
-                        nco_crcf_pll_step(demod->oscillator, phase_error * PLL_MULTIPLIER);
-
-                        bool biphase_bit = false;
-                        if (biphase_push(&demod->biphase_decoder, symbols[s], &biphase_bit)) {
-                            bool bit = delta_decode(&demod->delta_decoder, biphase_bit);
-                            int idx = out_bit_counts[n];
-                            if (idx < 4096) {
-                                out_bits[n][idx].bit = bit;
-                                out_bits[n][idx].time_from_start =
-                                    (float)((int)set->sample_num - processing_delay) / BPSK_TARGET_SAMPLE_RATE;
-                                out_bit_counts[n]++;
-                            }
-                        }
-                    }
-                }
-                nco_crcf_step(demod->oscillator);
+            bool biphase_bit;
+            if (biphase_decode(demodulator, symbols[i], &biphase_bit)) {
+                bool data_bit = (biphase_bit != demodulator->previous_biphase_bit);
+                demodulator->previous_biphase_bit = biphase_bit;
+                bit_handler(user_data, data_bit);
             }
-            set->sample_num++;
-            set->sample_num_since_reset++;
         }
+    }
+    demodulator->decimation_phase = (demodulator->decimation_phase + 1U) % DECIMATION_FACTOR;
+    nco_crcf_step(demodulator->oscillator);
+}
+
+void rds_demodulator_process(RdsDemodulator *demodulator, const float *mpx_samples, size_t sample_count,
+                             RdsBitHandler bit_handler, void *user_data) {
+    for (size_t i = 0; i < sample_count; i++) {
+        if (!demodulator->resampler) {
+            process_working_rate_sample(demodulator, mpx_samples[i], bit_handler, user_data);
+            continue;
+        }
+        // The MPX rate is at least 120 kHz, so the upsampling ratio is below 1.5 and at most
+        // 2 samples come out per input sample.
+        float resampled[4];
+        unsigned int resampled_count = 0;
+        resamp_rrrf_execute(demodulator->resampler, mpx_samples[i], resampled, &resampled_count);
+        for (unsigned int j = 0; j < resampled_count; j++)
+            process_working_rate_sample(demodulator, resampled[j], bit_handler, user_data);
     }
 }

@@ -1,5 +1,6 @@
 /**
  * @file libredsea.h
+ * @brief Public API of the FM RDS/RBDS decoder (MPX in, decoded station data out).
  */
 
 /*
@@ -41,102 +42,32 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define RDS_MAX_EVENTS 16 // Per event type between rds_clear_events() calls (~11.4 groups/s max)
+#define RDS_MAX_EON_NETWORKS 16
+#define RDS_MAX_ALT_FREQS 25 // AF method A announces at most 25 frequencies
+#define RDS_RT_PLUS_TAG_COUNT 64 // RT+ content types are 6 bits wide
 
-// --- RT+ Data Structures ---
-typedef struct {
-    int toggle;
-    int item_running;
-    bool is_update;
-} RdsRTPlusState;
-
-// --- Extended Data Structures for RDS Groups ---
-
-typedef struct {
-    uint16_t location_id;
-    uint16_t event_code;
-    uint16_t extent;
-    uint8_t direction;
-    bool duration_flag;
-    uint8_t duration;
-    bool diversion_advised;
-    char event_description[128]; // Raw event description from static table
-    bool is_update;
-
-    // Multi-group buffering
-    uint8_t continuity_index;
-    uint16_t multi_parts[5][2];
-    bool multi_parts_received[5];
-
-    // Supplementary
-    uint16_t supplementary_code;
-} RdsTmcState;
-
-#define MAX_EON_NETWORKS 16
-
-typedef struct {
-    uint16_t pi;
-    bool is_valid;
-    bool is_update;
-
-    // EON Flags
-    bool tp;
-    bool ta;
-    uint8_t pty;
-
-    // Program Service Name (Variant 0-3)
-    char ps[9];
-    bool ps_received[4]; // Track the 4 chunks
-    bool ps_complete;
-
-    // Alternative Frequencies
-    int mapped_freq_khz;
-    int alt_freqs[25];
-    int alt_freq_count;
-    int alt_freq_expected;
-} RdsEonNetwork;
-
-typedef struct {
-    RdsEonNetwork networks[MAX_EON_NETWORKS];
-} RdsEonState;
-
-typedef struct {
-    uint16_t app_id;     // AID
-    uint16_t group_type; // e.g., 0x0A for 10A
-} RdsOdaState;
-
-typedef struct {
-    uint8_t item_type_1;
-    uint8_t item_type_2;
-    uint8_t start_1;
-    uint8_t length_1;
-    uint8_t start_2;
-    uint8_t length_2;
-} RdsRtPlusState;
-
-// --- Main RDS Decoder State ---
-// Designed to be a drop-in replacement for RdsState while appending future fields
-
-// Transparent Data Channel (Group 5A/5B)
+// Group 5A/5B: Transparent Data Channel
 typedef struct {
     uint8_t channel;
     uint8_t data[4];
     int data_length;
 } RdsTdcEvent;
 
-// In-House Applications (Group 6A/6B)
+// Group 6A/6B: In-House Application
 typedef struct {
     uint8_t address;
     uint8_t data[4];
     int data_length;
 } RdsIhaEvent;
 
-// RadioText Plus Event
+// RadioText+ tag: a typed substring of the current RadioText
 typedef struct {
     uint8_t content_type;
     char text[65];
-} RdsRTPlusEvent;
+} RdsRtPlusEvent;
 
-// TMC Event
+// Group 8A: Traffic Message Channel user message
 typedef struct {
     uint16_t location_id;
     uint16_t event_code;
@@ -145,132 +76,95 @@ typedef struct {
     uint16_t duration;
     uint16_t supplementary_code;
     bool diversion_advised;
-    char event_description[128];
+    const char *event_description; // Static string, never NULL
 } RdsTmcEvent;
 
-typedef struct RdsState {
-    // 1. Basic Identification (Compatible with iq_tool)
-    uint16_t pi_code;      // Program Identification
-    char callsign[64];     // RBDS Callsign
-    char ps_name[9];       // Program Service Name (8 chars + null)
-    char radiotext[65];    // RadioText (64 chars + null)
-    char program_type[17]; // PTY Category (16 chars + null)
-    char pty_name[9];      // PTY Name (PTYN) (8 chars + null)
-    // 2. Dynamic ODA Routing
-    uint16_t oda_app_for_group[32];
-    bool valid;       // True if enough frames received
-    bool is_rbds;     // True if using RBDS semantics
-    bool is_music;    // True for music, false for speech
-    bool tp;          // Traffic Program
-    bool ta;          // Traffic Announcement
-    int rt_ab_flag;   // RadioText A/B toggle flag
-    int ptyn_ab_flag; // PTY Name A/B toggle flag
+// Group 14A/14B: Enhanced Other Networks
+typedef struct {
+    bool is_valid; // Slot is in use
+    bool has_data; // PS, AF, mapped frequency, PTY or TA has been received
+    uint16_t pi;
+    bool tp;
+    bool ta;
+    uint8_t pty;
+    char ps[9];
+    int mapped_freq_khz;
+    int alt_freqs[RDS_MAX_ALT_FREQS];
+    int alt_freq_count;
+} RdsEonNetwork;
 
-    RdsRTPlusState rt_plus; // RT+ Metadata
+typedef struct {
+    // Station identification
+    bool valid; // At least one PI code has been received
+    bool is_rbds;
+    uint16_t pi_code;
+    char callsign[64]; // RBDS only
+    char country_code[3];
 
-    // 3. Decoder Identification (DI) Flags
-    bool stereo;     // Station broadcasting in Stereo
-    bool compressed; // Audio is compressed
-    bool dynamic;    // PTY is dynamic
-    bool binaural;   // Artificial Head recording
+    // Program information
+    char ps_name[9];
+    char radiotext[65];
+    char program_type[32];
+    char pty_name[9]; // PTYN
+    char clock_time[128];
+    int alt_freqs[RDS_MAX_ALT_FREQS];
+    int alt_freq_count;
 
-    // 4. Extended Info
-    char clock_time[128];   // ISO8601 or custom formatted time
-    int alt_freqs[32];     // Alternative Frequencies
-    int alt_freq_count;    // Count of AFs
-    int alt_freq_expected; // Expected count of AFs
-    char country_code[3];  // Country Code
+    // Flags
+    bool tp;
+    bool ta;
+    bool is_music;
+    bool stereo;
+    bool compressed;
+    bool dynamic;
+    bool binaural;
+    bool has_tmc; // Station announced a TMC Open Data Application
 
-    // ----------------------------------------------------
-    // APPENDED FIELDS (Future Proofing for LibRedsea Groups)
-    // ----------------------------------------------------
-    uint16_t ecc;            // Extended Country Code
-    char country_string[32]; // ECC Country String
-    bool is_ecc_update;      // True if ECC just updated
+    RdsEonNetwork eon_networks[RDS_MAX_EON_NETWORKS];
 
-    // Internal subsystem states
-    RdsTmcState tmc;
-    RdsEonState eon;
-
-    // ----------------------------------------------------
-    // MATHEMATICALLY SAFE EVENT BUFFERS (Max 11.4 per sec)
-    // ----------------------------------------------------
-#define RDS_MAX_EVENTS 16
-
+    // Events accumulated since the last rds_clear_events()
     RdsTmcEvent tmc_events[RDS_MAX_EVENTS];
     int tmc_event_count;
-
     RdsTdcEvent tdc_events[RDS_MAX_EVENTS];
     int tdc_event_count;
-
     RdsIhaEvent iha_events[RDS_MAX_EVENTS];
     int iha_event_count;
-
-    RdsRTPlusEvent rt_plus_events[RDS_MAX_EVENTS];
+    RdsRtPlusEvent rt_plus_events[RDS_MAX_EVENTS];
     int rt_plus_event_count;
 } RdsState;
 
-// Opaque context for the decoder
-typedef struct RDSContext_T *LibRedseaHandle;
+typedef struct RdsDecoder RdsDecoder;
 
 /**
- * @brief Initialize a new native C LibRedsea decoder.
- * @param sample_rate Sample rate of the MPX input buffer
- * @param is_rbds True for North American RBDS, False for World RDS
- * @param arena Pointer to a MemoryArena to allocate from (must outlive the handle)
- * @return Opaque handle to decoder instance
+ * @brief Create a decoder for an FM MPX stream.
+ * @param mpx_sample_rate MPX sample rate in Hz; must be at least 120 kHz to carry the 57 kHz subcarrier
+ * @param is_rbds True for North American RBDS, false for world RDS
+ * @return New decoder, or NULL on invalid sample rate or allocation failure
  */
-LibRedseaHandle libredsea_init(float sample_rate, bool is_rbds, void *arena);
+RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds);
+void rds_decoder_destroy(RdsDecoder *decoder);
+
+void rds_process_mpx(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count);
 
 /**
- * @brief Process raw MPX audio and update the RDS state.
- * @param context Decoder handle
- * @param mpx_data Raw MPX samples (float)
- * @param num_samples Number of samples
- * @param out_state State struct populated with decoded RDS data
+ * @brief Current decoded state. The pointer stays valid until the decoder is destroyed;
+ * its contents change on every rds_process_mpx() and rds_clear_events() call.
  */
-void libredsea_process_mpx(LibRedseaHandle context, const float *mpx_data, int num_samples, RdsState *out_state);
+const RdsState *rds_get_state(const RdsDecoder *decoder);
 
-/**
- * @brief Clear event buffers. Must be called after processing/printing events to avoid overflow.
- * @param context Decoder handle
- */
-void libredsea_clear_events(LibRedseaHandle context);
+// Empty the event lists. Call after consuming events so the buffers don't fill up.
+void rds_clear_events(RdsDecoder *decoder);
 
-// RT+ Utilities
-const char* libredsea_get_rt_plus_tag_name(uint8_t id);
+bool rds_is_synchronized(const RdsDecoder *decoder);
 
-// TMC Utilities
-const char *get_tmc_event_description(uint16_t code);
-const char *get_tmc_supplementary_description(uint16_t code);
+// Percentage of blocks with errors over the last 50 blocks (0-100).
+float rds_get_block_error_rate(const RdsDecoder *decoder);
 
-/**
- * @brief Get the Block Error Rate (BLER) percentage over the last 50 blocks
- * @param context Decoder handle
- * @return BLER percentage (0.0 to 100.0)
- */
-float libredsea_get_bler(LibRedseaHandle context);
+const char *rds_get_rt_plus_tag_name(uint8_t content_type);
+const char *rds_get_tmc_event_description(uint16_t event_code);
+const char *rds_get_tmc_supplementary_description(uint16_t supplementary_code);
 
-/**
- * @brief Check whether the block synchronizer is currently locked.
- * @param context Decoder handle
- * @return true if in sync, false if not synced
- */
-bool libredsea_get_sync(LibRedseaHandle context);
-
-/**
- * @brief Helper to translate raw 8-bit RDS characters into standard UTF-8 string for UI display.
- * @param raw_input Raw null-terminated RDS character array
- * @param utf8_output Pre-allocated destination buffer (should be 3x size of input)
- * @param max_output_length Size of utf8_output buffer
- */
-void libredsea_utility_translate_to_utf8(const char *raw_input, char *utf8_output, int max_output_length);
-
-/**
- * @brief Free the native C LibRedsea decoder.
- * @param context Decoder handle
- */
-void libredsea_free(LibRedseaHandle context);
-
+// Convert RDS text (EBU Latin character set) to UTF-8. Output is truncated on a whole character.
+void rds_convert_to_utf8(const char *rds_text, char *utf8_output, size_t utf8_output_size);
 
 #endif // LIBREDSEA_H
