@@ -29,11 +29,11 @@
 // Standard NOAA Weather Radio FM deviation = 5kHz
 #define NOAAWX_FM_DEVIATION 5000.0f
 
-// De-emphasis Time Constant (75us)
+// De-emphasis corner for the 75 us time constant: 1 / (2 * pi * 75 us)
 #define NOAAWX_DEEMPH_FREQ 2122.0f
 
-// Brickwall Audio LPF (Voice Band cutoff)
-#define NOAAWX_AUDIO_CUTOFF 4000.0f
+// Voice-band audio low-pass; passes the SAME AFSK tones (1562.5 / 2083.3 Hz)
+#define NOAAWX_AUDIO_CUTOFF 3000.0f
 
 // --- Alert Printing Configuration ---
 // Total Prints = 1 (Initial Decode) + SAME_ALERT_EXTRA_REPEATS
@@ -171,13 +171,13 @@ static bool output_noaawx_initialize(ModuleContext *context) {
 
   // B. De-emphasis Filter (75us -> approx 2122 Hz cutoff)
   decoder->deemph_filter =
-      iirfilt_rrrf_create_lowpass(1, 2122.0f / decoder->input_samplerate);
+      iirfilt_rrrf_create_lowpass(1, NOAAWX_DEEMPH_FREQ / decoder->input_samplerate);
   if (!decoder->deemph_filter)
     return false;
 
   // C. Audio Lowpass Filter (3 kHz)
   decoder->audio_lpf =
-      iirfilt_rrrf_create_lowpass(4, 3000.0f / decoder->input_samplerate);
+      iirfilt_rrrf_create_lowpass(4, NOAAWX_AUDIO_CUTOFF / decoder->input_samplerate);
   if (!decoder->audio_lpf)
     return false;
 

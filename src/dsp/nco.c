@@ -15,10 +15,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 typedef struct NcoState {
   nco_crcf pre_resample_nco;
   nco_crcf post_resample_nco;

@@ -17,10 +17,6 @@
 // The cutoff frequency for the DC blocking high-pass filter.
 #define DC_BLOCK_CUTOFF_HZ 50.0f
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 // === DSP Module Interface Implementation ===
 
 static void *dc_block_initialize(ModuleContext *context, double input_rate,

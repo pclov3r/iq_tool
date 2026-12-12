@@ -78,10 +78,6 @@
 // --- Default Configuration ---
 #define IQ_FFT_BINS 4096
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 // --- Constants ---
 #define IQ_EDGE_BINS_TO_SKIP (IQ_FFT_BINS / 22)
 #define IQ_CENTER_BINS_TO_SKIP 2

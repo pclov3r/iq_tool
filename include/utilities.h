@@ -21,6 +21,11 @@
 
 #include "config/constants.h" // For APP_MAX_SUMMARY_ITEMS
 
+// Not every C library exposes M_PI in strict standard modes
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /**
  * @struct SummaryItem
  * @brief A single key-value pair for displaying in the configuration summary.

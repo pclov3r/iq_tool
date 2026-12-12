@@ -11,8 +11,8 @@
 #include "config/constants.h" // Added for NETWORK_SOCKET_TIMEOUT_MS
 #include "log.h"
 #include "mem_arena.h"
+#include "platform.h" // Sets WIN32_LEAN_AND_MEAN before <windows.h>
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -23,7 +23,6 @@
 #include <unistd.h>
 #endif
 
-#include "platform.h"
 #include <stdatomic.h>
 #include <string.h>
 

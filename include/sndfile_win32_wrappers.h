@@ -9,8 +9,7 @@
 #include <sndfile.h>
 
 #if defined(_WIN32)
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 
 static inline SNDFILE *win32_sndfile_open_utf8(const char *utf8_path, int mode,
                                                SF_INFO *sound_file_info) {

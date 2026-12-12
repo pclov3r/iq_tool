@@ -39,10 +39,6 @@
 #include <stdint.h> // For int8_t, uint8_t, etc.
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 #define CF32_TO_BLOCK_SIGNED(TYPE, TYPE_MAX_CONST, TYPE_MIN_CONST, SCALE)      \
   do {                                                                         \
     TYPE *out = (TYPE *)output_buffer;                                         \

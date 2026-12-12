@@ -16,7 +16,7 @@
 // == Tier 1: High-Level Application Behavior
 // =============================================================================
 
-#define APP_NAME "iq_tool"
+// APP_NAME and GIT_HASH come from CMake (project name and git revision).
 #define PRESETS_FILENAME "iq_tool_presets.conf"
 
 // Defines the interval in seconds for console status updates and warning

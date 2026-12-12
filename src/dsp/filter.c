@@ -18,10 +18,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 // --- Filter Design & Analysis Tuning ---
 #define FILTER_MINIMUM_TAPS 21
 #define FILTER_MAXIMUM_AUTO_TAPS 65536

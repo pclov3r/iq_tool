@@ -11,6 +11,11 @@
 #include <time.h>
 
 #ifdef _WIN32
+// Lean <windows.h> (no winsock.h and other legacy APIs) for every file that
+// includes this header; it must be set before the first <windows.h>.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 // Includes required for Windows-specific function signatures below
 #include <io.h>
 #include <malloc.h>

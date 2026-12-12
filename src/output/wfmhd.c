@@ -96,10 +96,6 @@
 #include <string.h>
 #include <time.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 // --- Shared Sample-Rate & Filter Constants ---
 #define WFMHD_SAFE_STR(text) ((text) ? (text) : "(null)")
 #define WFMHD_AUDIO_SAMPLE_RATE 48000
