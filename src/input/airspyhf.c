@@ -89,7 +89,7 @@ static bool input_airspyhf_validate_generic_options(const AppConfig *config) {
 }
 
 static bool input_airspyhf_validate_options(AppContext *app) {
-  AppConfig *config = app ? (AppConfig *)app->config : NULL;
+  (void)app;
   // AGC Mode Validation
   if (s_airspyhf_config.agc_mode) {
     s_airspyhf_config.agc_mode_provided = true;
@@ -145,36 +145,8 @@ static bool input_airspyhf_validate_options(AppContext *app) {
     s_airspyhf_config.serial_number = (uint64_t)parsed_serial;
   }
 
-  // Sample Rate Validation
-  static const uint32_t VALID_AIRSPYHF_RATES[] = {
-      192000, // 192 kHz
-      228000, // 228 kHz
-      384000, // 384 kHz
-      456000, // 456 kHz
-      768000, // 768 kHz
-      912000  // 912 kHz
-  };
-  const size_t NUM_RATES =
-      sizeof(VALID_AIRSPYHF_RATES) / sizeof(VALID_AIRSPYHF_RATES[0]);
-
-  bool rate_found = false;
-  uint32_t requested_rate_hz = (uint32_t)config->input_sample_rate_hz;
-
-  for (size_t rate_index = 0; rate_index < NUM_RATES; rate_index++) {
-    if (requested_rate_hz == VALID_AIRSPYHF_RATES[rate_index]) {
-      rate_found = true;
-      break;
-    }
-  }
-
-  if (!rate_found) {
-    log_error("Invalid Airspy HF+ sample rate %u Hz.", requested_rate_hz);
-    log_error("Common sample rates: 192000, 228000, 384000, 456000, 768000, "
-              "912000");
-    log_error("Note: Supported rates vary by device model. The device will "
-              "report actual supported rates during initialization.");
-    return false;
-  }
+  // The sample rate is checked against the rates the device reports in
+  // initialize(); supported rates differ between models.
 
   // Warn if both AGC and manual attenuation are specified
   if (s_airspyhf_config.agc_mode_provided &&
