@@ -294,30 +294,25 @@ static void *input_hackrf_push_samples_to_queue(ModuleContext *context,
     wait_event_wait(app->process_chain.shutdown_event);
   }
 
-  if (!is_shutdown_requested()) {
-    input_hackrf_stop_sample_queue_push(context);
+  // Stop on this thread: shutdown is often requested from the library's own
+  // callback thread, where stopping would make the library join itself.
+  driver_stop_streaming(&private_data->state);
+  if (hackrf_is_streaming(private_data->dev) == HACKRF_TRUE) {
+    log_debug("Stopping HackRF stream...");
+    result = hackrf_stop_rx(private_data->dev);
+    if (result != HACKRF_SUCCESS) {
+      log_error("Failed to stop HackRF RX: %s (%d)", hackrf_error_name(result), result);
+    }
   }
-
-  driver_finish_streaming(&private_data->state);
   return NULL;
 }
 
+// May run on the library's callback thread, so it only flags the stream; the
+// streaming thread stops the hardware once shutdown_event wakes it.
 static void input_hackrf_stop_sample_queue_push(ModuleContext *context) {
   AppContext *app = context ? context->app : NULL;
-  if (!app) {
-    return;
-  }
-  HackrfContext *private_data = (HackrfContext *)app->module.input_private_data;
-  if (private_data && driver_stop_streaming(&private_data->state)) {
-    if (private_data->dev &&
-        hackrf_is_streaming(private_data->dev) == HACKRF_TRUE) {
-      log_debug("Stopping HackRF stream...");
-      int result = hackrf_stop_rx(private_data->dev);
-      if (result != HACKRF_SUCCESS) {
-        log_error("Failed to stop HackRF RX: %s (%d)",
-                  hackrf_error_name(result), result);
-      }
-    }
+  if (app && app->module.input_private_data) {
+    driver_stop_streaming(&((HackrfContext *)app->module.input_private_data)->state);
   }
 }
 
