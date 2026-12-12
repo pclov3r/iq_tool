@@ -185,7 +185,7 @@ typedef struct {
   void (*close)(nrsc5_t *nrsc5);
   int (*set_mode)(nrsc5_t *nrsc5, int mode);
   void (*set_callback)(nrsc5_t *nrsc5, nrsc5_callback_t callback, void *opaque);
-  int (*start)(nrsc5_t *nrsc5);
+  void (*start)(nrsc5_t *nrsc5);
   void (*stop)(nrsc5_t *nrsc5);
   int (*reset)(nrsc5_t *nrsc5);
   int (*pipe_samples_cf32)(nrsc5_t *nrsc5, const float *samples,

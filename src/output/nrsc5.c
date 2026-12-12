@@ -8,6 +8,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,8 +38,8 @@ typedef struct {
   void (*close)(nrsc5_t *nrsc5);
   int (*set_mode)(nrsc5_t *nrsc5, int mode);
   void (*set_callback)(nrsc5_t *nrsc5, nrsc5_callback_t callback, void *opaque);
-  int (*start)(nrsc5_t *nrsc5);
-  int (*stop)(nrsc5_t *nrsc5);
+  void (*start)(nrsc5_t *nrsc5);
+  void (*stop)(nrsc5_t *nrsc5);
   int (*pipe_samples_cf32)(nrsc5_t *nrsc5, const float *samples,
                            unsigned int length);
   void (*program_type_name)(unsigned int pty, const char **name);
@@ -97,6 +98,7 @@ static bool load_nrsc5_dll(void) {
 typedef struct {
   nrsc5_t *nrsc5_instance;
   AudioOutputContext *audio_out;
+  bool pipe_error_logged;
   atomic_uint active_program;
   atomic_bool flush_requested;
   atomic_bool is_synchronized;
@@ -165,6 +167,27 @@ static void sanitize_aas_filename(const char *raw, char *out,
   out[j] = '\0';
 }
 
+static size_t nrsc5_buffer_appendf(char *buffer, size_t capacity, size_t offset,
+                                   const char *format, ...)
+    __attribute__((format(printf, 4, 5)));
+
+// snprintf at an offset, clamped so a full buffer can never be overrun.
+static size_t nrsc5_buffer_appendf(char *buffer, size_t capacity, size_t offset,
+                                   const char *format, ...) {
+  if (capacity == 0 || offset >= capacity - 1U)
+    return (capacity > 0) ? (capacity - 1U) : 0U;
+
+  va_list args;
+  va_start(args, format);
+  int written = vsnprintf(buffer + offset, capacity - offset, format, args);
+  va_end(args);
+
+  if (written < 0)
+    return offset;
+  size_t next_offset = offset + (size_t)written;
+  return (next_offset >= capacity) ? (capacity - 1U) : next_offset;
+}
+
 static void dump_aas_file(nrsc5_context *nrsc5_decoder,
                           const nrsc5_event_t *event_payload) {
   if (is_shutdown_requested())
@@ -213,6 +236,9 @@ static void dump_aas_file(nrsc5_context *nrsc5_decoder,
     if (written == size) {
       log_info("NRSC5: AAS file saved: %s (%u bytes)",
                nrsc5_decoder->filepath_buffer, size);
+    } else {
+      log_warn("NRSC5: AAS file '%s' truncated (%zu of %u bytes written)",
+               nrsc5_decoder->filepath_buffer, written, size);
     }
   } else {
     log_warn("NRSC5: Failed to save AAS file '%s': %s", safe_name,
@@ -267,13 +293,13 @@ static void nrsc5_event_callback(const nrsc5_event_t *event_payload,
     if (event_payload->hdc.program ==
         atomic_load_explicit(&nrsc5_decoder->active_program,
                              memory_order_relaxed)) {
-      nrsc5_decoder->audio_bytes += event_payload->hdc.count;
       nrsc5_decoder->audio_packets++;
 
       if (event_payload->hdc.flags & NRSC5_PKT_FLAGS_CRC_ERROR) {
         nrsc5_decoder->audio_errors++;
         nrsc5_decoder->total_audio_errors++;
       } else {
+        nrsc5_decoder->audio_bytes += event_payload->hdc.count;
         nrsc5_decoder->audio_packets_valid++;
       }
 
@@ -442,23 +468,23 @@ static void nrsc5_event_callback(const nrsc5_event_t *event_payload,
   case NRSC5_EVENT_EMERGENCY_ALERT:
     if (event_payload->emergency_alert.message) {
       char alert_buffer[1024];
-      int offset = 0;
-      offset += snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset,
-                         "Category=[");
+      size_t offset = 0;
+      offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer), offset,
+                                    "Category=[");
       if (event_payload->emergency_alert.category1 >= 1) {
         nrsc5_alert_category_name(event_payload->emergency_alert.category1,
                                   &name_ptr);
-        offset += snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset,
-                           "%s", SAFE_STR(name_ptr));
+        offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer),
+                                      offset, "%s", SAFE_STR(name_ptr));
       }
       if (event_payload->emergency_alert.category2 >= 1) {
         nrsc5_alert_category_name(event_payload->emergency_alert.category2,
                                   &name_ptr);
-        offset += snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset,
-                           ", %s", SAFE_STR(name_ptr));
+        offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer),
+                                      offset, ", %s", SAFE_STR(name_ptr));
       }
-      offset +=
-          snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset, "] ");
+      offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer), offset,
+                                    "] ");
 
       const char *format_label = NULL;
       switch (event_payload->emergency_alert.location_format) {
@@ -474,23 +500,20 @@ static void nrsc5_event_callback(const nrsc5_event_t *event_payload,
       default:
         break;
       }
-
       if (format_label) {
-        offset += snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset,
-                           "%s", format_label);
+        offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer),
+                                      offset, "%s", format_label);
       }
 
-      offset +=
-          snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset, "[");
+      offset = nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer), offset,
+                                    "[");
       for (int i = 0; i < event_payload->emergency_alert.num_locations; i++) {
-        if (i > 0)
-          offset += snprintf(alert_buffer + offset,
-                             sizeof(alert_buffer) - offset, ", ");
-        offset += snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset,
-                           "%d", event_payload->emergency_alert.locations[i]);
+        offset = nrsc5_buffer_appendf(
+            alert_buffer, sizeof(alert_buffer), offset, "%s%d",
+            (i > 0) ? ", " : "", event_payload->emergency_alert.locations[i]);
       }
-      offset +=
-          snprintf(alert_buffer + offset, sizeof(alert_buffer) - offset, "]");
+      (void)nrsc5_buffer_appendf(alert_buffer, sizeof(alert_buffer), offset,
+                                 "]");
       log_info("NRSC5: Alert: %s %s", alert_buffer,
                SAFE_STR(event_payload->emergency_alert.message));
     } else {
@@ -527,7 +550,9 @@ static void nrsc5_event_callback(const nrsc5_event_t *event_payload,
     }
     log_info(
         "NRSC5: LOT file: port=%04X lot=%d name=%s size=%d mime=%08X expiry=%s",
-        event_payload->lot.component->data.port, event_payload->lot.lot,
+        event_payload->lot.component ? event_payload->lot.component->data.port
+                                     : event_payload->lot.port,
+        event_payload->lot.lot,
         SAFE_STR(event_payload->lot.name), event_payload->lot.size,
         event_payload->lot.mime, time_str);
     if (s_nrsc5_config.aas_dir_arg)
@@ -762,8 +787,9 @@ static size_t output_nrsc5_write_chunk(ModuleContext *context,
 
   int res_code = nrsc5_pipe_samples_cf32(nrsc5_decoder->nrsc5_instance,
                                          (const float *)iq, frame_count * 2);
-  if (res_code != 0) {
+  if (res_code != 0 && !nrsc5_decoder->pipe_error_logged) {
     log_error("NRSC5: Failed to pipe samples to decoder.");
+    nrsc5_decoder->pipe_error_logged = true;
   }
 
   return input_bytes;
@@ -776,13 +802,15 @@ static void output_nrsc5_cleanup(ModuleContext *context) {
   nrsc5_context *nrsc5_decoder =
       (nrsc5_context *)app->module.output_private_data;
 
-  audio_output_destroy(nrsc5_decoder->audio_out);
-
+  // libnrsc5's thread writes into audio_out, so stop it before destroying it
   if (nrsc5_decoder->nrsc5_instance) {
     nrsc5_stop(nrsc5_decoder->nrsc5_instance);
     nrsc5_close(nrsc5_decoder->nrsc5_instance);
     nrsc5_decoder->nrsc5_instance = NULL;
   }
+
+  audio_output_destroy(nrsc5_decoder->audio_out);
+  nrsc5_decoder->audio_out = NULL;
 }
 
 static void output_nrsc5_get_summary_info(const ModuleContext *context,
