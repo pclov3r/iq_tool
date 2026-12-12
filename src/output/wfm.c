@@ -268,6 +268,13 @@ static void deemphasis_execute(DeEmphasis *de, float in_l, float in_r,
   iirfilt_rrrf_execute(de->iir_r, in_r, out_r);
 }
 
+static void deemphasis_reset(DeEmphasis *de) {
+  if (de->iir_l)
+    iirfilt_rrrf_reset(de->iir_l);
+  if (de->iir_r)
+    iirfilt_rrrf_reset(de->iir_r);
+}
+
 static void deemphasis_destroy(DeEmphasis *de) {
   if (de->iir_l)
     iirfilt_rrrf_destroy(de->iir_l);
@@ -515,8 +522,40 @@ static bool output_wfm_initialize(ModuleContext *context) {
   return true;
 }
 
+// Runs after an input discontinuity (e.g. an overrun). The RDS decoder isn't
+// reset: it resyncs on its own.
 static void output_wfm_reset(ModuleContext *context) {
-  (void)context; /* TODO: Reset PLL state */
+  WfmContext *wfm_demod =
+      (WfmContext *)context->app->module.output_private_data;
+  if (!wfm_demod)
+    return;
+
+  // Back to the nominal pilot; nco_crcf_reset() would zero the frequency too
+  float pilot_frequency =
+      angular_freq(WFM_PILOT_HZ, wfm_demod->input_samplerate);
+  if (wfm_demod->nco_pilot_approx) {
+    nco_crcf_set_phase(wfm_demod->nco_pilot_approx, 0.0f);
+    nco_crcf_set_frequency(wfm_demod->nco_pilot_approx, pilot_frequency);
+  }
+  if (wfm_demod->nco_pilot_exact) {
+    nco_crcf_set_phase(wfm_demod->nco_pilot_exact, 0.0f);
+    nco_crcf_set_frequency(wfm_demod->nco_pilot_exact, pilot_frequency);
+  }
+
+  if (wfm_demod->fm_demod)
+    freqdem_reset(wfm_demod->fm_demod);
+  if (wfm_demod->fir_pilot)
+    firfilt_crcf_reset(wfm_demod->fir_pilot);
+  if (wfm_demod->fir_sum)
+    firfilt_rrrf_reset(wfm_demod->fir_sum);
+  if (wfm_demod->fir_diff)
+    firfilt_rrrf_reset(wfm_demod->fir_diff);
+  deemphasis_reset(&wfm_demod->deemphasis);
+  running_average_init(&wfm_demod->pilotnoise);
+  if (wfm_demod->resamp_out_l)
+    msresamp_rrrf_reset(wfm_demod->resamp_out_l);
+  if (wfm_demod->resamp_out_r)
+    msresamp_rrrf_reset(wfm_demod->resamp_out_r);
 }
 
 static void output_wfm_flush(ModuleContext *context) {

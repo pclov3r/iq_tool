@@ -181,7 +181,26 @@ static bool output_nfm_initialize(ModuleContext *context) {
   return true;
 }
 
-static void output_nfm_reset(ModuleContext *context) { (void)context; }
+// Runs after an input discontinuity (e.g. an overrun)
+static void output_nfm_reset(ModuleContext *context) {
+  NfmContext *nfm_decoder =
+      (NfmContext *)context->app->module.output_private_data;
+  if (!nfm_decoder)
+    return;
+
+  if (nfm_decoder->fm_demod)
+    freqdem_reset(nfm_decoder->fm_demod);
+  if (nfm_decoder->deemph_filter)
+    iirfilt_rrrf_reset(nfm_decoder->deemph_filter);
+  if (nfm_decoder->audio_lpf)
+    iirfilt_rrrf_reset(nfm_decoder->audio_lpf);
+  if (nfm_decoder->resampler)
+    msresamp_rrrf_reset(nfm_decoder->resampler);
+
+  nfm_decoder->squelch_open = false;
+  nfm_decoder->squelch_hang_counter = 0;
+}
+
 static void output_nfm_flush(ModuleContext *context) {
   NfmContext *nfm_decoder =
       (NfmContext *)context->app->module.output_private_data;

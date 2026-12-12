@@ -40,6 +40,7 @@ typedef struct {
   void (*set_callback)(nrsc5_t *nrsc5, nrsc5_callback_t callback, void *opaque);
   void (*start)(nrsc5_t *nrsc5);
   void (*stop)(nrsc5_t *nrsc5);
+  int (*reset)(nrsc5_t *nrsc5);
   int (*pipe_samples_cf32)(nrsc5_t *nrsc5, const float *samples,
                            unsigned int length);
   void (*program_type_name)(unsigned int pty, const char **name);
@@ -56,6 +57,7 @@ static nrsc5_winapi nrsc5_api = {NULL};
 #define nrsc5_set_callback nrsc5_api.set_callback
 #define nrsc5_start nrsc5_api.start
 #define nrsc5_stop nrsc5_api.stop
+#define nrsc5_reset nrsc5_api.reset
 #define nrsc5_pipe_samples_cf32 nrsc5_api.pipe_samples_cf32
 #define nrsc5_program_type_name nrsc5_api.program_type_name
 #define nrsc5_service_data_type_name nrsc5_api.service_data_type_name
@@ -73,6 +75,7 @@ static bool load_nrsc5_dll(void) {
       {"nrsc5_set_callback", (void **)&nrsc5_api.set_callback},
       {"nrsc5_start", (void **)&nrsc5_api.start},
       {"nrsc5_stop", (void **)&nrsc5_api.stop},
+      {"nrsc5_reset", (void **)&nrsc5_api.reset},
       {"nrsc5_pipe_samples_cf32", (void **)&nrsc5_api.pipe_samples_cf32},
       {"nrsc5_program_type_name", (void **)&nrsc5_api.program_type_name},
       {"nrsc5_service_data_type_name",
@@ -746,7 +749,20 @@ static bool output_nrsc5_initialize(ModuleContext *context) {
   return true;
 }
 
-static void output_nrsc5_reset(ModuleContext *context) { (void)context; }
+// Runs after an input discontinuity (e.g. an overrun). The decoder drops its
+// lock and the SYNC event re-primes the audio once it locks again.
+static void output_nrsc5_reset(ModuleContext *context) {
+  nrsc5_context *nrsc5_decoder =
+      (nrsc5_context *)context->app->module.output_private_data;
+  if (!nrsc5_decoder || !nrsc5_decoder->nrsc5_instance)
+    return;
+
+  nrsc5_stop(nrsc5_decoder->nrsc5_instance);
+  (void)nrsc5_reset(nrsc5_decoder->nrsc5_instance);
+  nrsc5_start(nrsc5_decoder->nrsc5_instance);
+  atomic_store_explicit(&nrsc5_decoder->is_synchronized, false,
+                        memory_order_release);
+}
 
 static void output_nrsc5_flush(ModuleContext *context) {
   nrsc5_context *nrsc5_decoder =
