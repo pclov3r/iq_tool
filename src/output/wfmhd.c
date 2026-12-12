@@ -2903,6 +2903,11 @@ static void output_wfmhd_reset(ModuleContext *context) {
   if (!wfmhd)
     return;
 
+  // A pending switch completes at the end of a fade; the fade is reset here, so
+  // finish the switch now or the output stays muted.
+  if (wfmhd->program_switch_pending)
+    wfmhd_commit_program_switch(wfmhd, wfmhd->pending_program);
+
   wfmhd->decimation_carry_count = 0;
   wfmhd->iq_total_fed = 0;
   wfmhd->blend_state = WFMHD_BLEND_ANALOG;
