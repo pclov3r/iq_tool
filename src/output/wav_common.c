@@ -218,8 +218,9 @@ size_t output_wav_common_write_chunk(ModuleContext *context, const void *buffer,
   if (!data || !data->handle || bytes_to_write == 0)
     return 0;
   sf_count_t written = sf_write_raw(data->handle, buffer, bytes_to_write);
-  if (written > 0)
-    data->total_bytes_written += written;
+  if (written <= 0)
+    return 0; // Reported to the pipeline as a short write
+  data->total_bytes_written += written;
   return (size_t)written;
 }
 
