@@ -190,10 +190,19 @@ typedef struct ModuleState {
 
 // --- 3. DSP Context (Math & Signal Processing) ---
 
-typedef struct DspContext {
-  const struct AppConfig *config; // Injected for DSP access
+struct DspModuleInterface;
 
-  void *states[DSP_MAX_MODULES];
+// One active stage of the DSP chain. The list is decided once per run by
+// process_chain_setup_buffers() so every later step works on the same stages.
+typedef struct DspStage {
+  const struct DspModuleInterface *module;
+  const char *stage_tag;
+  void *state; // Set by the module's initialize(); NULL before that
+} DspStage;
+
+typedef struct DspContext {
+  DspStage stages[DSP_MAX_MODULES]; // Active stages in chain order
+  int num_stages;
 
   double nco_shift_hz;
   double process_chain_sample_rate_hz;

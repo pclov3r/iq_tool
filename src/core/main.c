@@ -287,7 +287,6 @@ cleanup:
 
 static bool init_input_module(AppConfig *config, AppContext *app) {
   app->config = config;
-  app->dsp.config = config;
   ModuleContext context = {.config = config, .app = app};
 
   const Module *selected_input_module =

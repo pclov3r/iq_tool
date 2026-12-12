@@ -34,7 +34,7 @@
   (((size_t)(size) + ((size_t)(align) - 1U)) & ~((size_t)(align) - 1U))
 
 // --- Private Function Prototypes for Setup Helpers ---
-static bool _init_queues_and_buffers(const AppConfig *config, AppContext *app);
+static bool _init_queues_and_buffers(AppContext *app);
 static void _destroy_queues_and_buffers(AppContext *app);
 
 /**
@@ -154,17 +154,12 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
 
   // 2. Adjust target for FFT requirements if necessary by querying DSP modules
   size_t req_block_size = 0;
-  if (!config->dsp.raw_passthrough) {
-    for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
-      const struct DspModuleInterface *module =
-          get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-      if (module &&
-          module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag) &&
-          module->get_required_chunk_size) {
-        size_t module_req_size = module->get_required_chunk_size(config);
-        if (module_req_size > req_block_size) {
-          req_block_size = module_req_size;
-        }
+  for (int i = 0; i < app->dsp.num_stages; i++) {
+    const struct DspModuleInterface *module = app->dsp.stages[i].module;
+    if (module->get_required_chunk_size) {
+      size_t module_req_size = module->get_required_chunk_size(config);
+      if (module_req_size > req_block_size) {
+        req_block_size = module_req_size;
       }
     }
   }
@@ -182,17 +177,11 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   // output size
   size_t calculated_input_samples = target_block_samples;
 
-  if (!config->dsp.raw_passthrough) {
-    for (int i = DEFAULT_PROCESS_CHAIN_LENGTH - 1; i >= 0; i--) {
-      const struct DspModuleInterface *module =
-          get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-      if (module &&
-          module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag)) {
-        if (module->get_ideal_input_size) {
-          calculated_input_samples =
-              module->get_ideal_input_size(app, calculated_input_samples);
-        }
-      }
+  for (int i = app->dsp.num_stages - 1; i >= 0; i--) {
+    const struct DspModuleInterface *module = app->dsp.stages[i].module;
+    if (module->get_ideal_input_size) {
+      calculated_input_samples =
+          module->get_ideal_input_size(app, calculated_input_samples);
     }
   }
 
@@ -208,19 +197,13 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   size_t current_max_size = calculated_input_samples;
   size_t absolute_max_size = current_max_size;
 
-  if (!config->dsp.raw_passthrough) {
-    for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
-      const struct DspModuleInterface *module =
-          get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-      if (module &&
-          module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag)) {
-        if (module->get_max_output_size) {
-          current_max_size = module->get_max_output_size(app, current_max_size);
-        }
-        if (current_max_size > absolute_max_size) {
-          absolute_max_size = current_max_size;
-        }
-      }
+  for (int i = 0; i < app->dsp.num_stages; i++) {
+    const struct DspModuleInterface *module = app->dsp.stages[i].module;
+    if (module->get_max_output_size) {
+      current_max_size = module->get_max_output_size(app, current_max_size);
+    }
+    if (current_max_size > absolute_max_size) {
+      absolute_max_size = current_max_size;
     }
   }
 
@@ -383,10 +366,30 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   return true;
 }
 
+// Decides once which stages of DEFAULT_PROCESS_CHAIN run (none in raw
+// passthrough). Must follow resolve_process_chain_config(): stages such as the
+// resampler depend on the resolved rates.
+static void resolve_dsp_stages(AppContext *app) {
+  app->dsp.num_stages = 0;
+  if (app->config->dsp.raw_passthrough)
+    return;
+  for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
+    const struct DspModuleInterface *module =
+        get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
+    if (module && module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag)) {
+      DspStage *stage = &app->dsp.stages[app->dsp.num_stages++];
+      stage->module = module;
+      stage->stage_tag = DEFAULT_PROCESS_CHAIN[i].stage_tag;
+      stage->state = NULL;
+    }
+  }
+}
+
 bool process_chain_setup_buffers(AppConfig *config, AppContext *app) {
   // --- Step 1: Resolve Config & Allocate Memory Pools ---
   if (!resolve_process_chain_config(config, app))
     return false;
+  resolve_dsp_stages(app);
   if (!allocate_processing_buffers(config, app))
     return false;
 
@@ -406,7 +409,7 @@ bool process_chain_execute(AppContext *app) {
   }
 
   // --- Step 3: Create and wire all communication channels ---
-  if (!_init_queues_and_buffers(config, app)) {
+  if (!_init_queues_and_buffers(app)) {
     log_fatal("Failed to initialize process_chain queues and buffers.");
     _destroy_queues_and_buffers(app);
     process_chain_close_dsp_modules(app);
@@ -456,34 +459,21 @@ bool process_chain_execute(AppContext *app) {
     threads_ok = false;
 
   // Start DSP chains
-  if (threads_ok && !config->dsp.raw_passthrough) {
-    const struct DspModuleInterface *dsp_modules[DSP_MAX_MODULES];
-    void *dsp_states[DSP_MAX_MODULES];
-    int num_dsp_modules = 0;
-    for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
-      const struct DspModuleInterface *module =
-          get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-      if (module &&
-          module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag)) {
-        dsp_modules[num_dsp_modules] = module;
-        dsp_states[num_dsp_modules] = app->dsp.states[i];
-        num_dsp_modules++;
+  if (threads_ok) {
+    for (int i = 0; i < app->dsp.num_stages; i++) {
+      const DspStage *stage = &app->dsp.stages[i];
+      if (stage->module->start_background_threads &&
+          !stage->module->start_background_threads(stage->state, manager)) {
+        threads_ok = false;
+        break;
       }
     }
 
-    for (int i = 0; i < num_dsp_modules; i++) {
-      if (dsp_modules[i]->start_background_threads) {
-        if (!dsp_modules[i]->start_background_threads(dsp_states[i], manager)) {
-          threads_ok = false;
-          break;
-        }
-      }
-    }
-
-    for (int i = 0; i < num_dsp_modules; i++) {
+    for (int i = 0; threads_ok && i < app->dsp.num_stages; i++) {
       if (!process_chain_start_dsp_stage(
-              manager, &app->process_chain.setup_arena, dsp_modules[i],
-              dsp_states[i], app->process_chain.active_queues[i],
+              manager, &app->process_chain.setup_arena,
+              app->dsp.stages[i].module, app->dsp.stages[i].state,
+              app->process_chain.active_queues[i],
               app->process_chain.active_queues[i + 1],
               app->process_chain.free_sample_chunk_queue)) {
         threads_ok = false;
@@ -521,15 +511,10 @@ void process_chain_teardown_buffers(AppContext *app) {
 }
 
 void process_chain_get_summary_info(const AppContext *app, SummaryInfo *info) {
-  for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
-    const struct DspModuleInterface *module =
-        get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-    if (module &&
-        module->is_active((AppContext *)app,
-                          DEFAULT_PROCESS_CHAIN[i].stage_tag) &&
-        module->get_summary_info) {
-      module->get_summary_info(app->dsp.states[i], info);
-    }
+  for (int i = 0; i < app->dsp.num_stages; i++) {
+    const DspStage *stage = &app->dsp.stages[i];
+    if (stage->module->get_summary_info)
+      stage->module->get_summary_info(stage->state, info);
   }
 }
 
@@ -547,20 +532,14 @@ bool process_chain_init_dsp_modules(AppContext *app) {
   }
 
   double current_stream_rate = config->input_sample_rate_hz;
-  for (int stage_index = 0; stage_index < DEFAULT_PROCESS_CHAIN_LENGTH;
-       stage_index++) {
-    app->dsp.states[stage_index] = NULL;
-    const struct DspModuleInterface *module =
-        get_dsp_module(DEFAULT_PROCESS_CHAIN[stage_index].module_name);
-    if (module &&
-        module->is_active(app, DEFAULT_PROCESS_CHAIN[stage_index].stage_tag)) {
-      if (module->initialize) {
-        app->dsp.states[stage_index] = module->initialize(
-            &mctx, current_stream_rate, app->dsp.process_chain_sample_rate_hz,
-            &current_stream_rate);
-        if (!app->dsp.states[stage_index])
-          return false;
-      }
+  for (int i = 0; i < app->dsp.num_stages; i++) {
+    DspStage *stage = &app->dsp.stages[i];
+    if (stage->module->initialize) {
+      stage->state = stage->module->initialize(
+          &mctx, current_stream_rate, app->dsp.process_chain_sample_rate_hz,
+          &current_stream_rate);
+      if (!stage->state)
+        return false;
     }
   }
 
@@ -577,37 +556,19 @@ bool process_chain_init_dsp_modules(AppContext *app) {
 void process_chain_close_dsp_modules(AppContext *app) {
   if (!app)
     return;
-  for (int i = DEFAULT_PROCESS_CHAIN_LENGTH - 1; i >= 0; i--) {
-    // Use states[i] != NULL as the canonical check — not is_active(), which
-    // may return false after shutdown even if the module was initialized.
-    if (!app->dsp.states[i])
-      continue;
-    const struct DspModuleInterface *module =
-        get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-    if (module && module->cleanup) {
-      module->cleanup(app->dsp.states[i]);
-      app->dsp.states[i] = NULL;
+  for (int i = app->dsp.num_stages - 1; i >= 0; i--) {
+    DspStage *stage = &app->dsp.stages[i];
+    if (stage->state && stage->module->cleanup) {
+      stage->module->cleanup(stage->state);
+      stage->state = NULL;
     }
   }
 }
 
-static bool _init_queues_and_buffers(const AppConfig *config, AppContext *app) {
+static bool _init_queues_and_buffers(AppContext *app) {
   MemoryArena *arena = &app->process_chain.setup_arena;
   size_t queue_capacity = app->process_chain.num_chunks;
-
-  // Collect requested modules
-  int num_dsp_modules = 0;
-
-  if (!config->dsp.raw_passthrough) {
-    for (int i = 0; i < DEFAULT_PROCESS_CHAIN_LENGTH; i++) {
-      const struct DspModuleInterface *module =
-          get_dsp_module(DEFAULT_PROCESS_CHAIN[i].module_name);
-      if (module &&
-          module->is_active(app, DEFAULT_PROCESS_CHAIN[i].stage_tag)) {
-        num_dsp_modules++;
-      }
-    }
-  }
+  int num_dsp_modules = app->dsp.num_stages;
 
   app->process_chain.num_active_queues =
       (num_dsp_modules > 0) ? num_dsp_modules + 1 : 1;
