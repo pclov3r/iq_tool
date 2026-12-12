@@ -16,8 +16,8 @@
 #include <string.h>
 #include <time.h>
 
-// --- Private Helper ---
-// This helper remains private to the common implementation.
+// Written to the metadata when the input gives no center frequency
+#define WAV_UNKNOWN_CENTER_FREQ_HZ 10e6
 
 // --- Shared Implementation ---
 
@@ -111,9 +111,15 @@ bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
 #define GIT_HASH "unknown"
 #endif
 
-  // Determine the effective center frequency
-  double center_freq_hz =
-      (config->rf_freq_hz > 0.0) ? config->rf_freq_hz : 0.0;
+  double center_freq_hz = config->rf_freq_hz;
+  // SDR Console can't use a 0 Hz center frequency and assumes 10 MHz when
+  // none is known, so do the same (e.g. raw or stdin input).
+  if (center_freq_hz <= 0.0) {
+    center_freq_hz = WAV_UNKNOWN_CENTER_FREQ_HZ;
+    log_info("Center frequency unknown, recording %.0f MHz in the WAV "
+             "metadata.",
+             center_freq_hz / 1e6);
+  }
 
   // Construct the strictly formatted filename exclusively for the XML
   // attributes to satisfy SDR Console's regex parser
