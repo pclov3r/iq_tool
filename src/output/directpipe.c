@@ -9,6 +9,7 @@
 #include "module.h"
 #include "module_registry.h"
 #include "platform.h"
+#include "signal_handler.h"
 #include "utilities.h"
 #include <errno.h>
 #include <stdatomic.h>
@@ -78,7 +79,8 @@ static size_t output_directpipe_write_chunk(ModuleContext *context,
         // OS interrupted by a signal. Try again.
         continue;
       }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if ((errno == EAGAIN || errno == EWOULDBLOCK) &&
+          !is_shutdown_requested()) {
         // Pipe is temporarily full. Yield CPU briefly.
         platform_sleep_us(100);
         continue;

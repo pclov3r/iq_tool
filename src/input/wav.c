@@ -902,7 +902,7 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
   size_t bytes_read_total = 0;
   size_t bytes_left = bytes_to_read;
 
-  while (bytes_left > 0) {
+  while (bytes_left > 0 && !is_shutdown_requested()) {
     // Read directly into the offset buffer
     sf_count_t read_this_pass = sf_read_raw(
         wav_input->infile, (char *)buffer + bytes_read_total, bytes_left);

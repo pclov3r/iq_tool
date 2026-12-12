@@ -15,8 +15,11 @@
 #include "signal_handler.h"
 #include "utilities.h"
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 // --- Default Configuration ---
 #define STDIN_DEMOD_AUDIO_BUFFER_SIZE (128 * 1024)
@@ -140,21 +143,38 @@ static void *input_stdin_push_samples_to_queue(ModuleContext *context,
 
 static size_t input_stdin_read_chunk(ModuleContext *context, void *buffer,
                                      size_t bytes_to_read) {
-  size_t total_read = 0;
   unsigned char *ptr = (unsigned char *)buffer;
+  size_t total_read = 0;
 
   while (total_read < bytes_to_read && !is_shutdown_requested()) {
+#ifdef _WIN32
     size_t bytes_read =
         fread(ptr + total_read, 1, bytes_to_read - total_read, stdin);
-    if (bytes_read > 0) {
-      total_read += bytes_read;
-    } else {
-      if (ferror(stdin)) {
+    if (bytes_read == 0) {
+      if (ferror(stdin))
         request_forceful_shutdown("Error reading from stdin pipe.",
                                   context->app);
-      }
-      break; // EOF or Error
+      break; // EOF or error
     }
+#else
+    // Wait in short steps so a stalled upstream pipe can't block shutdown.
+    // read() instead of fread(): stdio could hold buffered bytes poll() can't see.
+    struct pollfd stdin_poll = {.fd = STDIN_FILENO, .events = POLLIN};
+    int ready = poll(&stdin_poll, 1, 100);
+    if (ready == 0 || (ready < 0 && errno == EINTR))
+      continue;
+    ssize_t bytes_read =
+        read(STDIN_FILENO, ptr + total_read, bytes_to_read - total_read);
+    if (bytes_read < 0 && errno == EINTR)
+      continue;
+    if (bytes_read <= 0) {
+      if (bytes_read < 0)
+        request_forceful_shutdown("Error reading from stdin pipe.",
+                                  context->app);
+      break; // EOF or error
+    }
+#endif
+    total_read += (size_t)bytes_read;
   }
   return total_read;
 }
