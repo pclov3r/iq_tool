@@ -36,6 +36,11 @@ void interleave_f32_to_s16(const float *restrict i_plane,
                            const float *restrict q_plane,
                            int16_t *restrict interleaved_out,
                            size_t num_samples);
+
+// Mono float [-1, 1] to S16 with the same scaling and rounding as
+// interleave_f32_to_s16(). Non-finite samples become 0.
+void convert_f32_to_s16(const float *restrict in, int16_t *restrict out,
+                        size_t num_samples);
 void interleave_f32_to_u16(const float *restrict i_plane,
                            const float *restrict q_plane,
                            uint16_t *restrict interleaved_out,

@@ -34,6 +34,7 @@
 #include "module.h"
 #include "module_registry.h"
 #include "signal_handler.h"
+#include "interleave_functions.h"
 #include "utilities.h"
 #include <complex.h>
 #include <liquid.h>
@@ -407,8 +408,6 @@ static size_t output_am_write_chunk(ModuleContext *context, const void *buffer,
   AppContext *app = context->app;
   AmContext *am_context = (AmContext *)app->module.output_private_data;
 
-  const float pcm_full_scale = 32767.0f;
-
   if (input_bytes == 0) {
     return 0;
   }
@@ -645,14 +644,12 @@ static size_t output_am_write_chunk(ModuleContext *context, const void *buffer,
 
   for (unsigned int sample_index = 0; sample_index < resampled_frame_count;
        sample_index++) {
-    float scaled_sample =
-        am_context->final_audio_buffer[sample_index] * output_gain_scale;
-    float clipped_sample = fmaxf(-1.0f, fminf(1.0f, scaled_sample));
-
-    int16_t pcm_sample = (int16_t)(clipped_sample * pcm_full_scale);
-    am_context->interleaved_pcm_buffer[2U * sample_index] = pcm_sample;
-    am_context->interleaved_pcm_buffer[2U * sample_index + 1U] = pcm_sample;
+    am_context->final_audio_buffer[sample_index] *= output_gain_scale;
   }
+  interleave_f32_to_s16(am_context->final_audio_buffer,
+                        am_context->final_audio_buffer,
+                        am_context->interleaved_pcm_buffer,
+                        resampled_frame_count);
 
   audio_output_write(am_context->audio_output,
                      am_context->interleaved_pcm_buffer,

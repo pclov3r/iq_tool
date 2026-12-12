@@ -545,14 +545,8 @@ static void demod_fm_to_mpx(WfmContext *wfm_demod, const ComplexFloat *buffer,
                            wfm_demod->mpx_buffer);
 
   if (s_wfm_config.raw_mpx_stdout && wfm_demod->mpx_s16_buffer) {
-    for (unsigned int k = 0; k < num_frames; k++) {
-      float sample = wfm_demod->mpx_buffer[k] * 32767.0f;
-      if (sample > 32767.0f)
-        sample = 32767.0f;
-      if (sample < -32768.0f)
-        sample = -32768.0f;
-      wfm_demod->mpx_s16_buffer[k] = (int16_t)sample;
-    }
+    convert_f32_to_s16(wfm_demod->mpx_buffer, wfm_demod->mpx_s16_buffer,
+                       num_frames);
     fwrite(wfm_demod->mpx_s16_buffer, sizeof(int16_t), num_frames, stdout);
   }
 }

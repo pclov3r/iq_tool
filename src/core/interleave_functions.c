@@ -4,6 +4,7 @@
  */
 
 #include "interleave_functions.h"
+#include "utilities.h"
 #include <math.h>
 
 // --- Interleaving Helpers Implementation ---
@@ -134,6 +135,16 @@ DEFINE_IQ_INTERLEAVER(u16, uint16_t)
 DEFINE_F32_TO_INT_INTERLEAVER(s8, int8_t, 127.0f, 0.0f)
 DEFINE_F32_TO_INT_INTERLEAVER(u8, uint8_t, 127.0f, 128.0f)
 DEFINE_F32_TO_INT_INTERLEAVER(s16, int16_t, 32767.0f, 0.0f)
+
+void convert_f32_to_s16(const float *restrict in, int16_t *restrict out,
+                        size_t num_samples) {
+  for (size_t sample_index = 0; sample_index < num_samples; sample_index++) {
+    float sample =
+        utility_is_finite_f32(in[sample_index]) ? in[sample_index] : 0.0f;
+    sample = fminf(fmaxf(sample, -1.0f), 1.0f) * 32767.0f;
+    out[sample_index] = (int16_t)((sample > 0.0f) ? sample + 0.5f : sample - 0.5f);
+  }
+}
 DEFINE_F32_TO_INT_INTERLEAVER(u16, uint16_t, 32767.0f, 32768.0f)
 DEFINE_F32_TO_INT24_INTERLEAVER(s24, 8388607.0, 0.0, -8388608.0, 8388607.0)
 DEFINE_F32_TO_INT24_INTERLEAVER(u24, 8388607.5, 8388607.5, 0.0, 16777215.0)

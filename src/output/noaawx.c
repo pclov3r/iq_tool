@@ -11,6 +11,7 @@
 #include "module_registry.h"
 #include "platform.h"
 #include "signal_handler.h"
+#include "interleave_functions.h"
 #include "utilities.h"
 #include <complex.h>
 #include <ctype.h>
@@ -4375,19 +4376,7 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
       }
     }
 
-    for (unsigned int i = 0; i < frame_count; i++) {
-      float raw = decoder->mono_buffer[i];
-      if (!utility_is_finite_f32(raw)) {
-        raw = 0.0f;
-      }
-      float val = raw * 32767.0f;
-      val = (val > 0.0f) ? (val + 0.5f) : (val - 0.5f);
-      if (val > 32767.0f)
-        val = 32767.0f;
-      else if (val < -32768.0f)
-        val = -32768.0f;
-      decoder->pcm_out[i] = (int16_t)val;
-    }
+    convert_f32_to_s16(decoder->mono_buffer, decoder->pcm_out, frame_count);
 
     audio_output_write(decoder->audio_out, decoder->pcm_out,
                        frame_count * sizeof(int16_t), app->process_chain_mode);
