@@ -46,11 +46,18 @@
 
 // --- Demodulator (rds_demodulator.c): MPX samples -> data bits ---
 
+#define RDS_SPIKE_BLANKING_HALF_WIDTH 4U // MPX samples blanked on each side of a spike
+
 // reliability: how far the bit was from the decision threshold (0 = a coin toss, higher = more
 // certain), in the demodulator's AGC-normalized units
 typedef void (*RdsBitHandler)(void *user_data, bool bit, float reliability);
 
 typedef struct {
+    // Spike blanking: the MPX is delayed so the samples just before a spike can be blanked too
+    float spike_delay_line[RDS_SPIKE_BLANKING_HALF_WIDTH];
+    unsigned int spike_delay_position;
+    unsigned int samples_since_spike;
+
     resamp_rrrf resampler; // NULL when the MPX rate already equals the 171 kHz working rate
     firfilt_crcf lowpass_filter;
     agc_crcf agc;

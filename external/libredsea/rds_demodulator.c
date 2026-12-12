@@ -52,6 +52,10 @@
 #define DECIMATED_SAMPLE_RATE (WORKING_SAMPLE_RATE / DECIMATION_FACTOR) // 7125 Hz
 #define SYMBOL_RATE (DECIMATED_SAMPLE_RATE / SAMPLES_PER_SYMBOL)        // 2375 biphase symbols/s
 
+// FM clicks and multipath produce MPX spikes far above any legitimate level, which the RDS filter
+// would smear over several symbols. Blanking them costs a few samples of a ~100-sample symbol.
+#define SPIKE_THRESHOLD 1.2f // MPX units (90 kHz deviation), see rds_process_mpx
+
 #define RESAMPLER_FILTER_DELAY 13U
 #define RESAMPLER_CUTOFF 0.45f
 #define RESAMPLER_STOPBAND_DB 60.0f
@@ -129,6 +133,7 @@ bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
         !demodulator->symbol_sync || !demodulator->bpsk_modem)
         return false;
 
+    demodulator->samples_since_spike = 2U * RDS_SPIKE_BLANKING_HALF_WIDTH + 1U; // No spike yet
     demodulator->pilot_frequency = pilot_angular_frequency();
     nco_crcf_set_frequency(demodulator->pilot_oscillator, (float)demodulator->pilot_frequency);
     demodulator->subcarrier_offset_rotation = 1.0f;
@@ -152,6 +157,21 @@ void rds_demodulator_free(RdsDemodulator *demodulator) {
     if (demodulator->bpsk_modem)
         modemcf_destroy(demodulator->bpsk_modem);
     memset(demodulator, 0, sizeof(*demodulator));
+}
+
+// Returns the MPX delayed by RDS_SPIKE_BLANKING_HALF_WIDTH samples, zeroed when a spike is within
+// that many samples of it on either side.
+static float blank_spikes(RdsDemodulator *demodulator, float sample) {
+    const unsigned int blanking_width = 2U * RDS_SPIKE_BLANKING_HALF_WIDTH;
+    if (fabsf(sample) > SPIKE_THRESHOLD)
+        demodulator->samples_since_spike = 0;
+    else if (demodulator->samples_since_spike <= blanking_width)
+        demodulator->samples_since_spike++;
+
+    float delayed = demodulator->spike_delay_line[demodulator->spike_delay_position];
+    demodulator->spike_delay_line[demodulator->spike_delay_position] = sample;
+    demodulator->spike_delay_position = (demodulator->spike_delay_position + 1U) % RDS_SPIKE_BLANKING_HALF_WIDTH;
+    return (demodulator->samples_since_spike <= blanking_width) ? 0.0f : delayed;
 }
 
 // Mixes a working-rate sample down from the subcarrier (the pilot's third harmonic plus the
@@ -274,15 +294,16 @@ static void process_working_rate_sample(RdsDemodulator *demodulator, float sampl
 void rds_demodulator_process(RdsDemodulator *demodulator, const float *mpx_samples, size_t sample_count,
                              RdsBitHandler bit_handler, void *user_data) {
     for (size_t i = 0; i < sample_count; i++) {
+        float sample = blank_spikes(demodulator, mpx_samples[i]);
         if (!demodulator->resampler) {
-            process_working_rate_sample(demodulator, mpx_samples[i], bit_handler, user_data);
+            process_working_rate_sample(demodulator, sample, bit_handler, user_data);
             continue;
         }
         // The MPX rate is at least 120 kHz, so the upsampling ratio is below 1.5 and at most
         // 2 samples come out per input sample.
         float resampled[4];
         unsigned int resampled_count = 0;
-        resamp_rrrf_execute(demodulator->resampler, mpx_samples[i], resampled, &resampled_count);
+        resamp_rrrf_execute(demodulator->resampler, sample, resampled, &resampled_count);
         for (unsigned int j = 0; j < resampled_count; j++)
             process_working_rate_sample(demodulator, resampled[j], bit_handler, user_data);
     }

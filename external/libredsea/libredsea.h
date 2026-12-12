@@ -147,7 +147,8 @@ void rds_decoder_destroy(RdsDecoder *decoder);
 /**
  * @brief Decode FM multiplex (MPX) samples.
  * @param mpx_samples Demodulated MPX scaled so that 1.0 is 75 kHz deviation, as liquid's freqdem
- *                    gives with kf = 75 kHz / sample rate. The pilot detector relies on this scale.
+ *                    gives with kf = 75 kHz / sample rate. The pilot detector and spike blanking
+ *                    rely on this scale.
  */
 void rds_process_mpx(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count);
 
