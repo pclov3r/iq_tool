@@ -25,7 +25,6 @@
 #include "module_registry.h"
 #include "platform.h"
 #include "presets_loader.h"
-#include "process_chain_context.h"
 #include "process_chain_manager.h"
 #include "sample_format_table.h"
 #include "signal_handler.h"
@@ -68,7 +67,6 @@ int main(int argc, char *argv[]) {
 
   int exit_status = EXIT_FAILURE;
   AppContext app;
-  ProcessChainContext process_chain_context = {0};
   bool resources_initialized = false;
   bool arena_initialized = false;
   bool usage_printed = false;
@@ -165,16 +163,14 @@ int main(int argc, char *argv[]) {
       goto cleanup;
     }
   }
-  process_chain_context.config = &config;
-  process_chain_context.app = &app;
-  if (!process_chain_setup_buffers(&process_chain_context)) {
+  if (!process_chain_setup_buffers(&config, &app)) {
     log_fatal("Failed to setup pipeline buffers.");
     atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_ERROR,
                           memory_order_relaxed);
     goto cleanup;
   }
 
-  if (!process_chain_init_dsp_modules(&process_chain_context)) {
+  if (!process_chain_init_dsp_modules(&app)) {
     log_fatal("Failed to initialize DSP processing chain.");
     atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_ERROR,
                           memory_order_relaxed);
@@ -210,7 +206,7 @@ int main(int argc, char *argv[]) {
                         memory_order_release);
   app.stats.start_time = platform_get_time();
 
-  if (!process_chain_execute(&process_chain_context)) {
+  if (!process_chain_execute(&app)) {
     log_fatal("Processing execution failed.");
     atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_ERROR,
                           memory_order_relaxed);
@@ -244,8 +240,8 @@ cleanup:
   }
 
   // Close DSP components and free buffers (Mirror of setup phase)
-  process_chain_close_dsp_modules(&process_chain_context);
-  process_chain_teardown_buffers(&process_chain_context);
+  process_chain_close_dsp_modules(&app);
+  process_chain_teardown_buffers(&app);
 
   if (app.module.input_api) {
     if (resources_initialized) {

@@ -12,7 +12,6 @@
 #include "mem_arena.h"
 #include "packet_serializer.h"
 #include "platform.h"
-#include "process_chain_context.h"
 #include "process_chain_io.h"
 #include "queue.h"
 #include "ring_buffer.h"
@@ -71,9 +70,8 @@ static bool process_chain_queue_samples(void *context, const void *data,
 }
 
 void *process_chain_thread_input(void *arg) {
-  ProcessChainContext *args = (ProcessChainContext *)arg;
-  AppContext *app = args->app;
-  ModuleContext context = {.config = args->config, .app = app};
+  AppContext *app = (AppContext *)arg;
+  ModuleContext context = {.config = app->config, .app = app};
 
   app->module.input_api->push_samples_to_queue(
       &context, process_chain_queue_samples, app);
@@ -87,9 +85,8 @@ void *process_chain_thread_input(void *arg) {
 }
 
 void *process_chain_thread_chunker(void *arg) {
-  ProcessChainContext *args = (ProcessChainContext *)arg;
-  AppContext *app = args->app;
-  AppConfig *config = args->config;
+  AppContext *app = (AppContext *)arg;
+  const AppConfig *config = app->config;
 
   switch (app->process_chain_mode) {
   case PROCESS_CHAIN_MODE_ASYNCHRONOUS_PUSH: {
@@ -284,10 +281,10 @@ void *process_chain_thread_chunker(void *arg) {
 }
 
 void *process_chain_thread_output(void *arg) {
-  ProcessChainContext *args = (ProcessChainContext *)arg;
-  AppContext *app = args->app;
+  AppContext *app = (AppContext *)arg;
+  const AppConfig *config = app->config;
   OutputModuleInterface *out_api = app->module.output_api;
-  ModuleContext context = {.config = args->config, .app = app};
+  ModuleContext context = {.config = config, .app = app};
 
   if (!out_api || !out_api->write_chunk) {
     request_forceful_shutdown("Output module does not implement write_chunk.",
@@ -304,7 +301,7 @@ void *process_chain_thread_output(void *arg) {
     // 1. Process payload FIRST if it exists
     // This ensures the partial "tail" of a file is written before we exit.
     if (item->frames_to_write > 0 && item->state != CHUNK_STATE_STREAM_RESET) {
-      if (!args->config->dsp.raw_passthrough) {
+      if (!config->dsp.raw_passthrough) {
         if (app->dsp.process_chain_gain != 1.0f) {
           float gain = app->dsp.process_chain_gain;
           for (unsigned int i = 0; i < item->frames_to_write; i++) {
@@ -328,7 +325,7 @@ void *process_chain_thread_output(void *arg) {
                                             bytes_to_write);
 
       // Stats & Progress Reporting (Only for file outputs)
-      if (args->config->output_module.path_arg != NULL &&
+      if (config->output_module.path_arg != NULL &&
           app->stats.progress_callback && written > 0) {
         size_t frames_written =
             (app->module.output_bytes_per_iq_sample > 0)

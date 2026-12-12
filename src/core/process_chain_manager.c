@@ -16,7 +16,6 @@
 #include "keyboard_handler.h"
 #include "log.h"
 #include "module_registry.h"
-#include "process_chain_context.h"
 #include "process_chain_io.h"
 #include "queue.h"
 #include "ring_buffer.h"
@@ -35,7 +34,7 @@
   (((size_t)(size) + ((size_t)(align) - 1U)) & ~((size_t)(align) - 1U))
 
 // --- Private Function Prototypes for Setup Helpers ---
-static bool _init_queues_and_buffers(AppConfig *config, AppContext *app);
+static bool _init_queues_and_buffers(const AppConfig *config, AppContext *app);
 static void _destroy_queues_and_buffers(AppContext *app);
 
 /**
@@ -384,10 +383,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   return true;
 }
 
-bool process_chain_setup_buffers(ProcessChainContext *context) {
-  AppConfig *config = context->config;
-  AppContext *app = context->app;
-
+bool process_chain_setup_buffers(AppConfig *config, AppContext *app) {
   // --- Step 1: Resolve Config & Allocate Memory Pools ---
   if (!resolve_process_chain_config(config, app))
     return false;
@@ -397,16 +393,15 @@ bool process_chain_setup_buffers(ProcessChainContext *context) {
   return true;
 }
 
-bool process_chain_execute(ProcessChainContext *context) {
-  AppConfig *config = context->config;
-  AppContext *app = context->app;
+bool process_chain_execute(AppContext *app) {
+  const AppConfig *config = app->config;
   bool success = false;
 
   // --- Step 2: Verify memory pools (Allocated during initialization) ---
   if (!app->process_chain.chunk_data_pool) {
     log_fatal(
         "ProcessChain memory pool not allocated. Initialization order error.");
-    process_chain_close_dsp_modules(context);
+    process_chain_close_dsp_modules(app);
     return false;
   }
 
@@ -414,7 +409,7 @@ bool process_chain_execute(ProcessChainContext *context) {
   if (!_init_queues_and_buffers(config, app)) {
     log_fatal("Failed to initialize process_chain queues and buffers.");
     _destroy_queues_and_buffers(app);
-    process_chain_close_dsp_modules(context);
+    process_chain_close_dsp_modules(app);
     return false;
   }
 
@@ -452,12 +447,12 @@ bool process_chain_execute(ProcessChainContext *context) {
   if (threads_ok &&
       app->process_chain_mode != PROCESS_CHAIN_MODE_SYNCHRONOUS_PULL) {
     if (!thread_manager_spawn(manager, "input", PRIORITY_REALTIME,
-                              process_chain_thread_input, context))
+                              process_chain_thread_input, app))
       threads_ok = false;
   }
   if (threads_ok &&
       !thread_manager_spawn(manager, "chunker", PRIORITY_NORMAL,
-                            process_chain_thread_chunker, context))
+                            process_chain_thread_chunker, app))
     threads_ok = false;
 
   // Start DSP chains
@@ -498,7 +493,7 @@ bool process_chain_execute(ProcessChainContext *context) {
   }
 
   if (threads_ok && !thread_manager_spawn(manager, "output", PRIORITY_HIGHEST,
-                                          process_chain_thread_output, context))
+                                          process_chain_thread_output, app))
     threads_ok = false;
 
   if (!threads_ok) {
@@ -519,10 +514,10 @@ bool process_chain_execute(ProcessChainContext *context) {
   return success;
 }
 
-void process_chain_teardown_buffers(ProcessChainContext *context) {
-  if (!context || !context->app)
+void process_chain_teardown_buffers(AppContext *app) {
+  if (!app)
     return;
-  _destroy_queues_and_buffers(context->app);
+  _destroy_queues_and_buffers(app);
 }
 
 void process_chain_get_summary_info(const AppContext *app, SummaryInfo *info) {
@@ -540,9 +535,8 @@ void process_chain_get_summary_info(const AppContext *app, SummaryInfo *info) {
 
 // --- Private Helper Function Implementations ---
 
-bool process_chain_init_dsp_modules(ProcessChainContext *context) {
-  AppConfig *config = context->config;
-  AppContext *app = context->app;
+bool process_chain_init_dsp_modules(AppContext *app) {
+  const AppConfig *config = app->config;
   ModuleContext mctx = {.config = config, .app = app};
 
   if (config->dsp.raw_passthrough) {
@@ -580,8 +574,7 @@ bool process_chain_init_dsp_modules(ProcessChainContext *context) {
   return true;
 }
 
-void process_chain_close_dsp_modules(ProcessChainContext *context) {
-  AppContext *app = context->app;
+void process_chain_close_dsp_modules(AppContext *app) {
   if (!app)
     return;
   for (int i = DEFAULT_PROCESS_CHAIN_LENGTH - 1; i >= 0; i--) {
@@ -598,7 +591,7 @@ void process_chain_close_dsp_modules(ProcessChainContext *context) {
   }
 }
 
-static bool _init_queues_and_buffers(AppConfig *config, AppContext *app) {
+static bool _init_queues_and_buffers(const AppConfig *config, AppContext *app) {
   MemoryArena *arena = &app->process_chain.setup_arena;
   size_t queue_capacity = app->process_chain.num_chunks;
 

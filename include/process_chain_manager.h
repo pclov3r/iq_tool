@@ -13,20 +13,21 @@
 
 #include <stdbool.h>
 
-// --- Forward Declaration ---
-// This header is self-contained and only needs to know that this struct exists.
-struct ProcessChainContext;
+struct AppConfig;
+struct AppContext;
 
 /**
- * @brief Sets up process_chain buffers and calculates resample ratio.
+ * @brief Resolves the final process_chain configuration (output rate/format)
+ * into config and allocates the process_chain buffers.
  * Must be called before initializing the output module.
  */
-bool process_chain_setup_buffers(struct ProcessChainContext *context);
+bool process_chain_setup_buffers(struct AppConfig *config,
+                                 struct AppContext *app);
 
-bool process_chain_init_dsp_modules(struct ProcessChainContext *context);
-bool process_chain_execute(struct ProcessChainContext *context);
-void process_chain_close_dsp_modules(struct ProcessChainContext *context);
-void process_chain_teardown_buffers(struct ProcessChainContext *context);
+bool process_chain_init_dsp_modules(struct AppContext *app);
+bool process_chain_execute(struct AppContext *app);
+void process_chain_close_dsp_modules(struct AppContext *app);
+void process_chain_teardown_buffers(struct AppContext *app);
 
 #include "utilities.h" // For SummaryInfo
 void process_chain_get_summary_info(const struct AppContext *app,
