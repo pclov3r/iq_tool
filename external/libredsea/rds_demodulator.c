@@ -44,7 +44,7 @@
 #endif
 
 #define WORKING_SAMPLE_RATE 171000.0f // 3 x 57 kHz
-#define SUBCARRIER_HZ 57000.0f
+#define PILOT_HZ 19000.0f             // The 57 kHz subcarrier is its third harmonic
 
 // 171 kHz / (1187.5 bit/s * 2 biphase symbols per bit * 3 samples per symbol)
 #define DECIMATION_FACTOR 24U
@@ -71,13 +71,36 @@
 // slipping bits.
 #define SYMBOL_SYNC_LOOP_BANDWIDTH_HZ 2.8f
 
-#define PLL_BANDWIDTH_HZ 0.03f
-#define PLL_GAIN 12.0f
+// Carrier recovery. On stereo transmissions the subcarrier is locked to the third harmonic of the
+// pilot (IEC 62106). The pilot is a strong, clean tone, so a PLL on it holds the subcarrier's
+// frequency and phase through fades where the RDS signal itself drops out. A second loop tracks
+// the subcarrier's offset from that harmonic: a fixed phase on compliant stations, a drift on
+// encoders not locked to the pilot, and the whole carrier on mono stations, which have no pilot.
+#define LOOP_DAMPING 0.707f
+#define PILOT_FILTER_CUTOFF_HZ 150.0f
+#define PILOT_LOOP_NATURAL_FREQUENCY_HZ 2.0f
+#define SUBCARRIER_LOOP_NATURAL_FREQUENCY_HZ 3.0f
+// Pilot amplitude in MPX units (see rds_process_mpx; a standard pilot is 0.09), with hysteresis
+#define PILOT_PRESENT_LEVEL 0.03f
+#define PILOT_ABSENT_LEVEL 0.015f
+#define PILOT_LEVEL_TIME_CONSTANT_S 0.3f
 
 #define CLOCK_HISTORY_LENGTH 128U
 
-static float subcarrier_angular_frequency(void) {
-    return (float)(SUBCARRIER_HZ * (2.0f * M_PI) / WORKING_SAMPLE_RATE);
+typedef struct {
+    float phase_gain;     // Phase correction per update, per radian of error
+    float frequency_gain; // Frequency correction per update, per radian of error
+} LoopGains;
+
+// Gains of a second-order phase-locked loop updated `update_rate` times per second
+static LoopGains loop_gains(float natural_frequency_hz, float update_rate) {
+    float natural_frequency = 2.0f * (float)M_PI * natural_frequency_hz / update_rate;
+    return (LoopGains){.phase_gain = 2.0f * LOOP_DAMPING * natural_frequency,
+                       .frequency_gain = natural_frequency * natural_frequency};
+}
+
+static float pilot_angular_frequency(void) {
+    return 2.0f * (float)M_PI * PILOT_HZ / WORKING_SAMPLE_RATE;
 }
 
 bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
@@ -94,7 +117,7 @@ bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
             return false;
     }
 
-    demodulator->oscillator = nco_crcf_create(LIQUID_VCO);
+    demodulator->pilot_oscillator = nco_crcf_create(LIQUID_VCO);
     demodulator->lowpass_filter = firfilt_crcf_create_kaiser(LOWPASS_TAPS, LOWPASS_CUTOFF_HZ / WORKING_SAMPLE_RATE,
                                                              LOWPASS_STOPBAND_DB, 0.0f);
     demodulator->agc = agc_crcf_create();
@@ -102,12 +125,13 @@ bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
         symsync_crcf_create_rnyquist(LIQUID_FIRFILT_RRC, SAMPLES_PER_SYMBOL, SYMBOL_SYNC_FILTER_DELAY,
                                      SYMBOL_SYNC_EXCESS_BANDWIDTH, SYMBOL_SYNC_FILTER_BANKS);
     demodulator->bpsk_modem = modemcf_create(LIQUID_MODEM_PSK2);
-    if (!demodulator->oscillator || !demodulator->lowpass_filter || !demodulator->agc ||
+    if (!demodulator->pilot_oscillator || !demodulator->lowpass_filter || !demodulator->agc ||
         !demodulator->symbol_sync || !demodulator->bpsk_modem)
         return false;
 
-    nco_crcf_set_frequency(demodulator->oscillator, subcarrier_angular_frequency());
-    nco_crcf_pll_set_bandwidth(demodulator->oscillator, PLL_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
+    demodulator->pilot_frequency = pilot_angular_frequency();
+    nco_crcf_set_frequency(demodulator->pilot_oscillator, (float)demodulator->pilot_frequency);
+    demodulator->subcarrier_offset_rotation = 1.0f;
     agc_crcf_set_bandwidth(demodulator->agc, AGC_BANDWIDTH_HZ / DECIMATED_SAMPLE_RATE);
     symsync_crcf_set_lf_bw(demodulator->symbol_sync, SYMBOL_SYNC_LOOP_BANDWIDTH_HZ / SYMBOL_RATE);
     symsync_crcf_set_output_rate(demodulator->symbol_sync, 1);
@@ -117,8 +141,8 @@ bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
 void rds_demodulator_free(RdsDemodulator *demodulator) {
     if (demodulator->resampler)
         resamp_rrrf_destroy(demodulator->resampler);
-    if (demodulator->oscillator)
-        nco_crcf_destroy(demodulator->oscillator);
+    if (demodulator->pilot_oscillator)
+        nco_crcf_destroy(demodulator->pilot_oscillator);
     if (demodulator->lowpass_filter)
         firfilt_crcf_destroy(demodulator->lowpass_filter);
     if (demodulator->agc)
@@ -128,6 +152,51 @@ void rds_demodulator_free(RdsDemodulator *demodulator) {
     if (demodulator->bpsk_modem)
         modemcf_destroy(demodulator->bpsk_modem);
     memset(demodulator, 0, sizeof(*demodulator));
+}
+
+// Mixes a working-rate sample down from the subcarrier (the pilot's third harmonic plus the
+// tracked offset), and feeds the pilot filter on the way.
+static float complex mix_down_subcarrier(RdsDemodulator *demodulator, float sample) {
+    float complex pilot;
+    nco_crcf_cexpf(demodulator->pilot_oscillator, &pilot);
+    nco_crcf_step(demodulator->pilot_oscillator);
+
+    float complex pilot_down = conjf(pilot);
+    const float filter_coefficient = 2.0f * (float)M_PI * PILOT_FILTER_CUTOFF_HZ / WORKING_SAMPLE_RATE;
+    demodulator->pilot_baseband += filter_coefficient * (sample * pilot_down - demodulator->pilot_baseband);
+    return sample * pilot_down * pilot_down * pilot_down * demodulator->subcarrier_offset_rotation;
+}
+
+// Pilot PLL, updated at the decimated rate. Without a pilot the oscillator free-runs at 19 kHz
+// and the subcarrier loop does all the tracking.
+static void track_pilot(RdsDemodulator *demodulator) {
+    float amplitude = 2.0f * cabsf(demodulator->pilot_baseband); // A tone mixes down to half amplitude
+    demodulator->pilot_level +=
+        (amplitude - demodulator->pilot_level) / (PILOT_LEVEL_TIME_CONSTANT_S * DECIMATED_SAMPLE_RATE);
+    if (demodulator->has_pilot ? demodulator->pilot_level < PILOT_ABSENT_LEVEL
+                               : demodulator->pilot_level > PILOT_PRESENT_LEVEL)
+        demodulator->has_pilot = !demodulator->has_pilot;
+
+    if (demodulator->has_pilot) {
+        LoopGains gains = loop_gains(PILOT_LOOP_NATURAL_FREQUENCY_HZ, DECIMATED_SAMPLE_RATE);
+        float phase_error = cargf(demodulator->pilot_baseband);
+        // The oscillator's frequency is per sample, the loop runs once per DECIMATION_FACTOR samples
+        demodulator->pilot_frequency += gains.frequency_gain / DECIMATION_FACTOR * phase_error;
+        nco_crcf_adjust_phase(demodulator->pilot_oscillator, gains.phase_gain * phase_error);
+    } else {
+        demodulator->pilot_frequency = pilot_angular_frequency();
+    }
+    nco_crcf_set_frequency(demodulator->pilot_oscillator, (float)demodulator->pilot_frequency);
+}
+
+// Subcarrier offset loop, updated once per symbol from the BPSK phase error
+static void track_subcarrier(RdsDemodulator *demodulator, float phase_error) {
+    LoopGains gains = loop_gains(SUBCARRIER_LOOP_NATURAL_FREQUENCY_HZ, SYMBOL_RATE);
+    demodulator->subcarrier_offset_frequency += gains.frequency_gain * phase_error;
+    float advanced_phase = demodulator->subcarrier_offset_phase + demodulator->subcarrier_offset_frequency +
+                           gains.phase_gain * phase_error;
+    demodulator->subcarrier_offset_phase = remainderf(advanced_phase, 2.0f * (float)M_PI);
+    demodulator->subcarrier_offset_rotation = cexpf(-I * demodulator->subcarrier_offset_phase);
 }
 
 // Each data bit is two PSK symbols of opposite phase. Their difference is the biphase symbol;
@@ -161,11 +230,11 @@ static bool biphase_decode(RdsDemodulator *demodulator, float complex psk_symbol
 
 static void process_working_rate_sample(RdsDemodulator *demodulator, float sample, RdsBitHandler bit_handler,
                                         void *user_data) {
-    float complex baseband;
-    nco_crcf_mix_down(demodulator->oscillator, sample, &baseband);
-    firfilt_crcf_push(demodulator->lowpass_filter, baseband);
+    firfilt_crcf_push(demodulator->lowpass_filter, mix_down_subcarrier(demodulator, sample));
 
     if (demodulator->decimation_phase == 0) {
+        track_pilot(demodulator);
+
         float complex filtered;
         firfilt_crcf_execute(demodulator->lowpass_filter, &filtered);
         agc_crcf_execute(demodulator->agc, filtered, &filtered);
@@ -183,7 +252,7 @@ static void process_working_rate_sample(RdsDemodulator *demodulator, float sampl
                 phase_error = M_PI;
             if (phase_error < -M_PI)
                 phase_error = -M_PI;
-            nco_crcf_pll_step(demodulator->oscillator, phase_error * PLL_GAIN);
+            track_subcarrier(demodulator, phase_error);
 
             bool biphase_bit;
             if (biphase_decode(demodulator, symbols[i], &biphase_bit)) {
@@ -194,7 +263,6 @@ static void process_working_rate_sample(RdsDemodulator *demodulator, float sampl
         }
     }
     demodulator->decimation_phase = (demodulator->decimation_phase + 1U) % DECIMATION_FACTOR;
-    nco_crcf_step(demodulator->oscillator);
 }
 
 void rds_demodulator_process(RdsDemodulator *demodulator, const float *mpx_samples, size_t sample_count,

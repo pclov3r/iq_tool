@@ -50,12 +50,21 @@ typedef void (*RdsBitHandler)(void *user_data, bool bit);
 
 typedef struct {
     resamp_rrrf resampler; // NULL when the MPX rate already equals the 171 kHz working rate
-    nco_crcf oscillator;
     firfilt_crcf lowpass_filter;
     agc_crcf agc;
     symsync_crcf symbol_sync;
     modemcf bpsk_modem;
     unsigned int decimation_phase;
+
+    // Carrier recovery: the subcarrier is the pilot's third harmonic plus a tracked offset
+    nco_crcf pilot_oscillator;
+    double pilot_frequency;       // Radians per sample; double so the tiny loop corrections add up
+    float complex pilot_baseband; // The pilot mixed down to 0 Hz and low-pass filtered
+    float pilot_level;
+    bool has_pilot;
+    float subcarrier_offset_phase;
+    float subcarrier_offset_frequency; // Radians per symbol
+    float complex subcarrier_offset_rotation;
 
     // Biphase (Manchester) symbol pairing
     float complex previous_psk_symbol;
