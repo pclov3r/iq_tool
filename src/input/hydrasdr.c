@@ -338,6 +338,104 @@ static void input_hydrasdr_get_summary_info(const ModuleContext *context,
                                                              : "Disabled");
 }
 
+static bool hydrasdr_set_gain_checked(struct hydrasdr_device *dev,
+                                      hydrasdr_gain_type_t type, int value,
+                                      const char *name) {
+  int result = hydrasdr_set_gain(dev, type, (uint8_t)value);
+  if (result != HYDRASDR_SUCCESS) {
+    log_error("Failed to set HydraSDR %s: %s (%d)", name,
+              hydrasdr_error_name(result), result);
+    return false;
+  }
+  return true;
+}
+
+// Gain stages the board lacks (per its capability flags) are skipped.
+static bool input_hydrasdr_configure_gain(struct hydrasdr_device *dev,
+                                          uint32_t features) {
+  bool has_lna_agc = (features & HYDRASDR_CAP_LNA_AGC) != 0;
+  bool has_mixer_agc = (features & HYDRASDR_CAP_MIXER_AGC) != 0;
+
+  if (!s_hydrasdr_config.gain_mode_provided) {
+    log_info("Enabling automatic gain control (AGC)...");
+    return (!has_lna_agc || hydrasdr_set_gain_checked(
+                                dev, HYDRASDR_GAIN_TYPE_LNA_AGC, 1, "LNA AGC")) &&
+           (!has_mixer_agc ||
+            hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_MIXER_AGC, 1,
+                                      "mixer AGC"));
+  }
+
+  if ((has_lna_agc && !hydrasdr_set_gain_checked(
+                          dev, HYDRASDR_GAIN_TYPE_LNA_AGC, 0, "LNA AGC")) ||
+      (has_mixer_agc && !hydrasdr_set_gain_checked(
+                            dev, HYDRASDR_GAIN_TYPE_MIXER_AGC, 0, "mixer AGC")))
+    return false;
+
+  const char *mode = s_hydrasdr_config.gain_mode;
+  if (strcasecmp(mode, "linearity") == 0) {
+    if (!(features & HYDRASDR_CAP_LINEARITY_GAIN)) {
+      log_error("Linearity gain mode is not supported by this hardware.");
+      return false;
+    }
+    return hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_LINEARITY,
+                                     s_hydrasdr_config.gain_value,
+                                     "linearity gain");
+  }
+  if (strcasecmp(mode, "sensitivity") == 0) {
+    if (!(features & HYDRASDR_CAP_SENSITIVITY_GAIN)) {
+      log_error("Sensitivity gain mode is not supported by this hardware.");
+      return false;
+    }
+    return hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_SENSITIVITY,
+                                     s_hydrasdr_config.gain_value,
+                                     "sensitivity gain");
+  }
+  // Manual
+  return (!(features & HYDRASDR_CAP_LNA_GAIN) ||
+          hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_LNA,
+                                    s_hydrasdr_config.lna_gain, "LNA gain")) &&
+         (!(features & HYDRASDR_CAP_MIXER_GAIN) ||
+          hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_MIXER,
+                                    s_hydrasdr_config.mixer_gain,
+                                    "mixer gain")) &&
+         (!(features & HYDRASDR_CAP_VGA_GAIN) ||
+          hydrasdr_set_gain_checked(dev, HYDRASDR_GAIN_TYPE_VGA,
+                                    s_hydrasdr_config.vga_gain, "VGA gain"));
+}
+
+// Same order as the libhydrasdr README: frequency, sample rate, sample type,
+// then gains. Decimation and bandwidth are left to the library defaults.
+static bool input_hydrasdr_configure_device(HydraSDRContext *private_data,
+                                            const AppConfig *config) {
+  hydrasdr_device_info_t info = {0};
+  int result = hydrasdr_get_device_info(private_data->dev, &info);
+  if (result != HYDRASDR_SUCCESS) {
+    log_error("hydrasdr_get_device_info() failed: %s (%d)",
+              hydrasdr_error_name(result), result);
+    return false;
+  }
+  result = hydrasdr_set_freq(private_data->dev, (uint64_t)config->rf_freq_hz);
+  if (result != HYDRASDR_SUCCESS) {
+    log_error("hydrasdr_set_freq() failed: %s (%d)",
+              hydrasdr_error_name(result), result);
+    return false;
+  }
+  result = hydrasdr_set_samplerate(private_data->dev,
+                                   (uint32_t)config->input_sample_rate_hz);
+  if (result != HYDRASDR_SUCCESS) {
+    log_error("hydrasdr_set_samplerate() failed: %s (%d)",
+              hydrasdr_error_name(result), result);
+    return false;
+  }
+  result = hydrasdr_set_sample_type(private_data->dev, private_data->sample_type);
+  if (result != HYDRASDR_SUCCESS) {
+    log_error("hydrasdr_set_sample_type() failed: %s (%d)",
+              hydrasdr_error_name(result), result);
+    return false;
+  }
+  return input_hydrasdr_configure_gain(private_data->dev, info.features);
+}
+
 static bool input_hydrasdr_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
@@ -462,6 +560,10 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
     }
   }
 
+  if (!input_hydrasdr_configure_device(private_data, config)) {
+    goto cleanup;
+  }
+
   // Set Bias-T if requested
   if (config->sdr_general.bias_t_enable) {
     log_info("Enabling Bias-T...");
@@ -497,119 +599,6 @@ static void *input_hydrasdr_push_samples_to_queue(ModuleContext *context,
   HydraSDRContext *private_data =
       (HydraSDRContext *)app->module.input_private_data;
   int result;
-
-  // Initialization order matching libhydrasdr README
-  hydrasdr_device_info_t info = {0};
-  result = hydrasdr_get_device_info(private_data->dev, &info);
-  if (result != HYDRASDR_SUCCESS) {
-    char error_buffer[256];
-    snprintf(error_buffer, sizeof(error_buffer),
-             "hydrasdr_get_device_info() failed: %s (%d)",
-             hydrasdr_error_name(result), result);
-    request_forceful_shutdown(error_buffer, app);
-    return NULL;
-  }
-
-  uint32_t sample_rate_count = 0;
-  hydrasdr_get_samplerates(private_data->dev, &sample_rate_count, 0);
-  uint32_t *samplerates = (uint32_t *)mem_arena_alloc(
-      &app->process_chain.setup_arena, sample_rate_count * sizeof(uint32_t),
-      false);
-  if (samplerates) {
-    hydrasdr_get_samplerates(private_data->dev, samplerates, sample_rate_count);
-  }
-
-  result =
-      hydrasdr_set_freq(private_data->dev, (uint64_t)app->config->rf_freq_hz);
-  if (result != HYDRASDR_SUCCESS) {
-    char error_buffer[256];
-    snprintf(error_buffer, sizeof(error_buffer),
-             "hydrasdr_set_freq() failed: %s (%d)", hydrasdr_error_name(result),
-             result);
-    request_forceful_shutdown(error_buffer, app);
-    return NULL;
-  }
-
-  // TODO: We skip setting decimation for now so it defaults to LOW_BANDWIDTH.
-  // In the future, we may want to expose a CLI option to toggle HD mode.
-  // Skipped bandwidth (Auto-bandwidth selected by library)
-
-  result = hydrasdr_set_samplerate(private_data->dev,
-                                   (uint32_t)app->config->input_sample_rate_hz);
-  if (result != HYDRASDR_SUCCESS) {
-    char error_buffer[256];
-    snprintf(error_buffer, sizeof(error_buffer),
-             "hydrasdr_set_samplerate() failed: %s (%d)",
-             hydrasdr_error_name(result), result);
-    request_forceful_shutdown(error_buffer, app);
-    return NULL;
-  }
-
-  result =
-      hydrasdr_set_sample_type(private_data->dev, private_data->sample_type);
-  if (result != HYDRASDR_SUCCESS) {
-    char error_buffer[256];
-    snprintf(error_buffer, sizeof(error_buffer),
-             "hydrasdr_set_sample_type() failed: %s (%d)",
-             hydrasdr_error_name(result), result);
-    request_forceful_shutdown(error_buffer, app);
-    return NULL;
-  }
-
-  bool any_gain_option_specified = s_hydrasdr_config.gain_mode_provided ||
-                                   s_hydrasdr_config.lna_gain_provided ||
-                                   s_hydrasdr_config.mixer_gain_provided ||
-                                   s_hydrasdr_config.vga_gain_provided;
-
-  if (!any_gain_option_specified) {
-    // Enable AGC only if supported
-    log_info("Enabling automatic gain control (AGC)...");
-    if (info.features & HYDRASDR_CAP_LNA_AGC) {
-      hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_LNA_AGC, 1);
-    }
-    if (info.features & HYDRASDR_CAP_MIXER_AGC) {
-      hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_MIXER_AGC, 1);
-    }
-  } else {
-    // Disable AGC if supported
-    if (info.features & HYDRASDR_CAP_LNA_AGC)
-      hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_LNA_AGC, 0);
-    if (info.features & HYDRASDR_CAP_MIXER_AGC)
-      hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_MIXER_AGC, 0);
-
-    // Apply gain settings
-    if (s_hydrasdr_config.gain_mode_provided) {
-      if (strcasecmp(s_hydrasdr_config.gain_mode, "linearity") == 0) {
-        if (info.features & HYDRASDR_CAP_LINEARITY_GAIN) {
-          hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_LINEARITY,
-                            s_hydrasdr_config.gain_value);
-        } else {
-          request_forceful_shutdown(
-              "Linearity gain mode is not supported by this hardware.", app);
-          return NULL;
-        }
-      } else if (strcasecmp(s_hydrasdr_config.gain_mode, "sensitivity") == 0) {
-        if (info.features & HYDRASDR_CAP_SENSITIVITY_GAIN) {
-          hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_SENSITIVITY,
-                            s_hydrasdr_config.gain_value);
-        } else {
-          request_forceful_shutdown(
-              "Sensitivity gain mode is not supported by this hardware.", app);
-          return NULL;
-        }
-      } else if (strcasecmp(s_hydrasdr_config.gain_mode, "manual") == 0) {
-        if (info.features & HYDRASDR_CAP_LNA_GAIN)
-          hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_LNA,
-                            s_hydrasdr_config.lna_gain);
-        if (info.features & HYDRASDR_CAP_MIXER_GAIN)
-          hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_MIXER,
-                            s_hydrasdr_config.mixer_gain);
-        if (info.features & HYDRASDR_CAP_VGA_GAIN)
-          hydrasdr_set_gain(private_data->dev, HYDRASDR_GAIN_TYPE_VGA,
-                            s_hydrasdr_config.vga_gain);
-      }
-    }
-  }
 
   hydrasdr_sample_block_cb_fn callback_fn =
       input_hydrasdr_buffered_stream_callback;
