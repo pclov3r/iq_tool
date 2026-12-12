@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <string.h>
 
 // Module-specific includes
@@ -184,6 +185,20 @@ static void input_rtlsdr_stream_callback(unsigned char *buffer, uint32_t length,
   }
 }
 
+// A serial of the form "PPM<n>" (any case) stores the dongle's PPM correction.
+static bool rtlsdr_ppm_from_serial(const char *serial, int *ppm) {
+  if (strncasecmp(serial, "ppm", 3) != 0)
+    return false;
+  char *end = NULL;
+  errno = 0;
+  long value = strtol(serial + 3, &end, 10);
+  if (end == serial + 3 || *end != '\0' || errno != 0 || value < -1000 ||
+      value > 1000)
+    return false;
+  *ppm = (int)value;
+  return true;
+}
+
 static bool input_rtlsdr_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
@@ -233,7 +248,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
            private_data->manufact, private_data->product, private_data->serial);
   result = rtlsdr_open(&private_data->dev, device_index);
   if (result < 0) {
-    log_fatal("Failed to open RTL-SDR device: %s", strerror(-result));
+    log_fatal("Failed to open RTL-SDR device (error %d).", result);
     private_data->dev = NULL; // Ensure dev is NULL on failure
     goto cleanup;
   }
@@ -245,7 +260,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   result = rtlsdr_set_sample_rate(private_data->dev,
                                   (uint32_t)config->input_sample_rate_hz);
   if (result < 0) {
-    log_fatal("Failed to set sample rate: %s", strerror(-result));
+    log_fatal("Failed to set sample rate (error %d).", result);
     goto cleanup;
   }
   uint32_t actual_rate = rtlsdr_get_sample_rate(private_data->dev);
@@ -257,7 +272,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   result =
       rtlsdr_set_center_freq(private_data->dev, (uint32_t)config->rf_freq_hz);
   if (result < 0) {
-    log_fatal("Failed to set center frequency: %s", strerror(-result));
+    log_fatal("Failed to set center frequency (error %d).", result);
     goto cleanup;
   }
 
@@ -290,10 +305,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
     log_info("RTL-SDR: Using manually provided PPM correction: %d",
              resolved_ppm);
   } else {
-    int temp_ppm = 0;
-    // Parse "PPMxxxx" or "ppmxxxx" format from the serial string
-    if (sscanf(private_data->serial, "%*3[PpMm]%d", &temp_ppm) == 1) {
-      resolved_ppm = temp_ppm;
+    if (rtlsdr_ppm_from_serial(private_data->serial, &resolved_ppm)) {
       ppm_from_serial = true;
       log_info("RTL-SDR: Auto-detected PPM correction from serial: %d",
                resolved_ppm);
@@ -305,11 +317,11 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
     if (result < 0) {
       if (ppm_from_serial) {
         log_warn("RTL-SDR: Failed to set automatic PPM correction from serial "
-                 "(%d): %s",
-                 resolved_ppm, strerror(-result));
+                 "(%d), error %d.",
+                 resolved_ppm, result);
       } else {
-        log_warn("RTL-SDR: Failed to set manual PPM correction (%d): %s",
-                 resolved_ppm, strerror(-result));
+        log_warn("RTL-SDR: Failed to set manual PPM correction (%d), error %d.",
+                 resolved_ppm, result);
       }
     }
   }
@@ -371,7 +383,7 @@ static void *input_rtlsdr_push_samples_to_queue(ModuleContext *context,
   if (result < 0) {
     char error_buffer[256];
     snprintf(error_buffer, sizeof(error_buffer),
-             "rtlsdr_read_async() failed: %s", strerror(-result));
+             "rtlsdr_read_async() failed (error %d).", result);
     request_forceful_shutdown(error_buffer, app);
     return NULL;
   }
