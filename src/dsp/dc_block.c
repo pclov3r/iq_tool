@@ -4,7 +4,6 @@
  */
 
 #include "app_context.h"
-#include "config/constants.h"
 #include "log.h"
 #include "module.h"
 #include "module_registry.h"

@@ -6,18 +6,11 @@
 
 #include "config.h"
 #include "app_context.h"
-#include "config/constants.h"
 #include "log.h"
 #include "module_registry.h"
-#include "platform.h"
 #include "sample_format_table.h"
 #include "utilities.h"
-#include <ctype.h>
-#include <errno.h>
-#include <limits.h>
-#include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 bool validate_output_type_and_sample_format(AppConfig *config) {
   const Module *out_mod =

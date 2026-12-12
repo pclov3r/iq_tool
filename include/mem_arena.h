@@ -9,7 +9,6 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
 
 // Forward declaration of internal chunk block
 typedef struct ArenaBlock ArenaBlock;

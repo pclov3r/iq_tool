@@ -7,9 +7,7 @@
 #include "config/constants.h"
 #include "log.h"
 #include "platform.h"
-#include <assert.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 // Ensure arena alignment is a power of 2 for our bitwise alignment math

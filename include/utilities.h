@@ -14,7 +14,6 @@
 
 #include "app_context.h"
 #include "mem_arena.h"
-#include "module.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>

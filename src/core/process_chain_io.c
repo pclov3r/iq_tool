@@ -10,7 +10,6 @@
 #include "config/constants.h"
 #include "log.h"
 #include "mem_arena.h"
-#include "module_registry.h"
 #include "packet_serializer.h"
 #include "platform.h"
 #include "process_chain_context.h"

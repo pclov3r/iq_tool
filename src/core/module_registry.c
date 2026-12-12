@@ -5,7 +5,6 @@
  */
 
 #include "module_registry.h"
-#include "app_context.h"
 #include "log.h"
 #include "mem_arena.h"
 #include "platform.h"

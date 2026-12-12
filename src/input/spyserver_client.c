@@ -45,7 +45,6 @@
 #include "networking.h"
 #include "packet_serializer.h"
 #include "platform.h"
-#include "queue.h"
 #include "ring_buffer.h"
 #include "sample_format_table.h"
 #include "signal_handler.h"
@@ -53,10 +52,8 @@
 #include "utilities.h"
 #include "wait_event.h"
 #include <math.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 // --- Default Configuration ---

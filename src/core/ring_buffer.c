@@ -12,7 +12,6 @@
 #include <stdatomic.h> // C11 Atomics
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #if defined(_WIN32)

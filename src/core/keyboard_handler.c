@@ -14,14 +14,12 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
-#include <string.h>
 
 #ifdef _WIN32
 #include <conio.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <pthread.h>
 #include <termios.h>
 #include <unistd.h>
 #endif

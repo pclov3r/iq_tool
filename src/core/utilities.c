@@ -13,9 +13,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 const char *utility_format_size(long long size_bytes, char *buffer,
                                 size_t buffer_size) {

@@ -14,10 +14,7 @@
 
 #include "argparse.h"
 #include "module_registry.h"
-#include <ctype.h>
-#include <errno.h>
 #include <limits.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

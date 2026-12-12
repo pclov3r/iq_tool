@@ -16,8 +16,6 @@
 #include <liquid.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 // --- Constants ---
 #define NFM_AUDIO_RATE 48000

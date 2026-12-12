@@ -32,7 +32,6 @@
 #include "thread_manager.h"
 #include "utilities.h"
 #include "utility_threads.h"
-#include <errno.h>
 #include <locale.h>
 #include <math.h>
 #include <pthread.h>

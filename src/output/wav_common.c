@@ -6,17 +6,13 @@
 #include "output/wav_common.h"
 #include "app_context.h"
 #include "log.h"
-#include "module_registry.h"
 #include "platform.h"
 #include "sample_format_table.h"
 #include "utilities.h"
-#include <ctype.h>
-#include <errno.h>
 #include "sndfile_win32_wrappers.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 

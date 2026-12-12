@@ -16,7 +16,6 @@
 #include "keyboard_handler.h"
 #include "log.h"
 #include "module_registry.h"
-#include "packet_serializer.h"
 #include "process_chain_context.h"
 #include "process_chain_io.h"
 #include "queue.h"
@@ -26,11 +25,9 @@
 #include "thread_manager.h"
 #include "utility_threads.h"
 #include "wait_event.h"
-#include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 // Helper macro to align a size up to the next power of 2 boundary

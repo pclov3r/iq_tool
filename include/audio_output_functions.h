@@ -9,11 +9,9 @@
 
 #include "app_context.h"
 #include "common_types.h" // For ProcessChainMode
-#include <stdbool.h>
 #include <stddef.h>
 
 // Forward declaration of the memory arena
-struct MemoryArena;
 
 // Opaque handle for the audio output instance
 typedef struct AudioOutputContext AudioOutputContext;

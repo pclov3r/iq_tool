@@ -33,16 +33,12 @@
 #include "log.h"
 #include "module.h"
 #include "module_registry.h"
-#include "platform.h"
 #include "signal_handler.h"
 #include "utilities.h"
 #include <complex.h>
 #include <liquid.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif

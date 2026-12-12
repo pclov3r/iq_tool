@@ -12,7 +12,6 @@
 #include "process_chain_types.h"
 #include "sample_format_table.h"
 #include "utilities.h"
-#include <ctype.h>
 #include <liquid.h>
 #include <math.h>
 #include <stdio.h>

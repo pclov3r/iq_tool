@@ -7,7 +7,6 @@
 #include "config/constants.h"
 #include "platform.h"
 #include <sndfile.h>
-#include <string.h>
 
 // --- The Master Table ---
 static const SampleFormatInfo MASTER_FORMAT_TABLE[] = {
