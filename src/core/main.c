@@ -40,7 +40,6 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 // --- Global Variable Definitions ---
 pthread_mutex_t g_console_mutex;
@@ -210,7 +209,7 @@ int main(int argc, char *argv[]) {
   app.stats.progress_callback_udata = &g_console_mutex;
   atomic_store_explicit(&app.stats.stream_state, STREAM_STATE_RUNNING,
                         memory_order_release);
-  app.stats.start_time = time(NULL);
+  app.stats.start_time = platform_get_time();
 
   if (!process_chain_execute(&process_chain_context)) {
     log_fatal("Processing execution failed.");
@@ -523,10 +522,17 @@ static void print_configuration_summary(const AppConfig *config,
   fprintf(stderr, "\n");
 }
 
+// Sample values per frame: 2 for complex I/Q formats, 1 for real formats.
+static unsigned int samples_per_frame(SampleFormat format) {
+  const SampleFormatInfo *info = get_format_info_by_enum(format);
+  if (!info || info->bits_per_sample < 8)
+    return 2;
+  return (unsigned int)(info->bytes_per_iq_sample /
+                        ((size_t)info->bits_per_sample / 8U));
+}
+
 static void print_final_summary(const AppConfig *config, const AppContext *app,
                                 bool success) {
-  (void)config;
-
   // If the output target is not a file (e.g., stdout), don't print a summary.
   if (config->output_module.path_arg == NULL) {
     return;
@@ -540,14 +546,16 @@ static void print_final_summary(const AppConfig *config, const AppContext *app,
       (long long)atomic_load_explicit(&app->stats.final_output_size_bytes,
                                       memory_order_relaxed),
       size_buffer, sizeof(size_buffer));
-  double duration_secs = difftime(time(NULL), app->stats.start_time);
+  double duration_secs = platform_get_time() - app->stats.start_time;
   utility_format_duration(duration_secs, duration_buffer,
                           sizeof(duration_buffer));
 
   unsigned long long total_input_samples =
-      (unsigned long long)atomic_load(&app->stats.total_frames_read) * 2;
+      (unsigned long long)atomic_load(&app->stats.total_frames_read) *
+      samples_per_frame(app->module.input_format);
   unsigned long long total_output_samples =
-      (unsigned long long)atomic_load(&app->stats.total_output_frames) * 2;
+      (unsigned long long)atomic_load(&app->stats.total_output_frames) *
+      samples_per_frame(config->output_sample_format.format);
 
   double avg_write_speed_mbps = 0.0;
   if (duration_secs > 0.001) {

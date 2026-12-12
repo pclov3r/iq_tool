@@ -227,7 +227,7 @@ typedef struct RuntimeState {
   atomic_uint_least64_t total_output_frames;
   atomic_int_least64_t final_output_size_bytes;
   atomic_int_least64_t expected_total_output_frames;
-  time_t start_time;
+  double start_time; // platform_get_time() seconds
 
   ProgressUpdateFn progress_callback;
   void *progress_callback_udata;

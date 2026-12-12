@@ -189,7 +189,7 @@ include_directories(external/argparse)
 include_directories(external/libredsea)
 include_directories(${SndFile_INCLUDE_DIRS})
 include_directories(${LiquidDSP_INCLUDE_DIRS})
-include_directories(${Expat_INCLUDE_DIRS})
+include_directories(${EXPAT_INCLUDE_DIRS})
 
 
 set(COMPILE_WITH_FFAST_MATH_SOURCES
@@ -394,7 +394,8 @@ message(STATUS "Configuration Summary:")
 message(STATUS "  Build Type:          ${CMAKE_BUILD_TYPE}")
 message(STATUS "  CPU Target Arch:     ${CPU_TARGET_ARCHITECTURE}")
 message(STATUS "  Build Target:        ${CMAKE_SYSTEM_NAME}")
-if(LTO_SUPPORTED AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+get_property(LTO_ENABLED TARGET iq_tool PROPERTY INTERPROCEDURAL_OPTIMIZATION)
+if(LTO_ENABLED)
     message(STATUS "  Link-Time Opt:       ENABLED")
 else()
     message(STATUS "  Link-Time Opt:       DISABLED")
