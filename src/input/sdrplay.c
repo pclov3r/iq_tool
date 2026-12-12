@@ -693,6 +693,12 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
   memcpy(private_data->sdr_device, &devs[s_sdrplay_config.device_index],
          sizeof(sdrplay_api_DeviceT));
 
+  // The RSPduo tuner mode has to be chosen before the device is selected.
+  if (private_data->sdr_device->hwVer == SDRPLAY_RSPduo_ID) {
+    private_data->sdr_device->rspDuoMode = sdrplay_api_RspDuoMode_Single_Tuner;
+    private_data->sdr_device->tuner = sdrplay_api_Tuner_A;
+  }
+
   api_error = sdrplay_api_SelectDevice(private_data->sdr_device);
 
   // --- UNLOCK API ---
@@ -751,65 +757,64 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
   // undocumented and extremely brittle LO-to-filter mappings that crash the
   // process_chain without warning. It is currently disabled. Good luck!
 
-  if (private_data->sdr_device->hwVer == SDRPLAY_RSPduo_ID) {
-    private_data->sdr_device->rspDuoMode = sdrplay_api_RspDuoMode_Single_Tuner;
-    private_data->sdr_device->tuner = sdrplay_api_Tuner_A;
-  }
-
   bool antenna_request_handled = false;
   bool biast_request_handled = false;
   bool hiz_port_selected = false;
 
   // --- NOTCH FILTER LOGIC ---
-  // Apply notch filter settings based on hardware version
+  // Notches the hardware lacks are dropped with a warning so the log and the
+  // summary only report what was actually enabled.
   unsigned char hwVer = private_data->sdr_device->hwVer;
-  bool notches_applied = false;
+  bool fm_notch_supported = false;
+  bool dab_notch_supported = false;
+  bool am_notch_supported = false;
 
   if (hwVer == SDRPLAY_RSP1A_ID || hwVer == SDRPLAY_RSP1B_ID) {
+    fm_notch_supported = dab_notch_supported = true;
     if (s_sdrplay_config.notch_fm)
       devParams->rsp1aParams.rfNotchEnable = 1;
     if (s_sdrplay_config.notch_dab)
       devParams->rsp1aParams.rfDabNotchEnable = 1;
-    notches_applied = true;
   } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
+    fm_notch_supported = dab_notch_supported = true;
     if (s_sdrplay_config.notch_fm)
       devParams->rspDxParams.rfNotchEnable = 1;
     if (s_sdrplay_config.notch_dab)
       devParams->rspDxParams.rfDabNotchEnable = 1;
-    notches_applied = true;
   } else if (hwVer == SDRPLAY_RSPduo_ID) {
+    fm_notch_supported = dab_notch_supported = true;
+    // The AM notch sits on Tuner A's Hi-Z path
+    am_notch_supported = (private_data->sdr_device->tuner == sdrplay_api_Tuner_A);
     if (s_sdrplay_config.notch_fm)
       chParams->rspDuoTunerParams.rfNotchEnable = 1;
     if (s_sdrplay_config.notch_dab)
       chParams->rspDuoTunerParams.rfDabNotchEnable = 1;
-
-    // AM Notch is specific to RSPduo Tuner A (High-Z port capability)
-    if (s_sdrplay_config.notch_am) {
-      if (private_data->sdr_device->tuner == sdrplay_api_Tuner_A) {
-        chParams->rspDuoTunerParams.tuner1AmNotchEnable = 1;
-      } else {
-        log_warn("SDRplay: AM Notch ignored (Only available on Tuner A).");
-      }
-    }
-    notches_applied = true;
+    if (s_sdrplay_config.notch_am && am_notch_supported)
+      chParams->rspDuoTunerParams.tuner1AmNotchEnable = 1;
   } else if (hwVer == SDRPLAY_RSP2_ID) {
-    // RSP2: Only has one "RF Notch" (Broadband)
-    if (s_sdrplay_config.notch_fm) {
+    fm_notch_supported = true; // The RSP2 has a single broadband RF notch
+    if (s_sdrplay_config.notch_fm)
       chParams->rsp2TunerParams.rfNotchEnable = 1;
-      notches_applied = true;
-    }
-    if (s_sdrplay_config.notch_dab)
-      log_warn("SDRplay: DAB notch not supported on RSP2.");
   }
 
-  if (notches_applied) {
-    if (s_sdrplay_config.notch_fm)
-      log_info("SDRplay: FM Notch Enabled.");
-    if (s_sdrplay_config.notch_dab)
-      log_info("SDRplay: DAB Notch Enabled.");
-    if (s_sdrplay_config.notch_am)
-      log_info("SDRplay: AM Notch Enabled.");
+  if (s_sdrplay_config.notch_fm && !fm_notch_supported) {
+    log_warn("SDRplay: FM notch not supported on this device.");
+    s_sdrplay_config.notch_fm = false;
   }
+  if (s_sdrplay_config.notch_dab && !dab_notch_supported) {
+    log_warn("SDRplay: DAB notch not supported on this device.");
+    s_sdrplay_config.notch_dab = false;
+  }
+  if (s_sdrplay_config.notch_am && !am_notch_supported) {
+    log_warn("SDRplay: AM notch is only available on RSPduo Tuner A.");
+    s_sdrplay_config.notch_am = false;
+  }
+  if (s_sdrplay_config.notch_fm)
+    log_info("SDRplay: FM Notch Enabled.");
+  if (s_sdrplay_config.notch_dab)
+    log_info("SDRplay: DAB Notch Enabled.");
+  if (s_sdrplay_config.notch_am)
+    log_info("SDRplay: AM Notch Enabled.");
 
   if (s_sdrplay_config.antenna_port_name || config->sdr_general.bias_t_enable) {
     switch (private_data->sdr_device->hwVer) {
@@ -831,7 +836,7 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
         } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "B") == 0) {
           chParams->rsp2TunerParams.antennaSel = sdrplay_api_Rsp2_ANTENNA_B;
         } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
-          chParams->rsp2TunerParams.amPortSel = sdrplay_api_Rsp2_AMPORT_2;
+          chParams->rsp2TunerParams.amPortSel = sdrplay_api_Rsp2_AMPORT_1;
           hiz_port_selected = true;
         } else {
           log_error("Invalid antenna port '%s' for RSP2. Use A, B, or HIZ.",
@@ -851,7 +856,7 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
           // Port A is default, no change needed.
         } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
           chParams->rspDuoTunerParams.tuner1AmPortSel =
-              sdrplay_api_RspDuo_AMPORT_2;
+              sdrplay_api_RspDuo_AMPORT_1;
           hiz_port_selected = true;
         } else {
           log_error("Invalid antenna port '%s' for RSPduo. Use A or HIZ.",
