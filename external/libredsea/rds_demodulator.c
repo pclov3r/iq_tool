@@ -49,6 +49,8 @@
 // 171 kHz / (1187.5 bit/s * 2 biphase symbols per bit * 3 samples per symbol)
 #define DECIMATION_FACTOR 24U
 #define SAMPLES_PER_SYMBOL 3U
+#define DECIMATED_SAMPLE_RATE (WORKING_SAMPLE_RATE / DECIMATION_FACTOR) // 7125 Hz
+#define SYMBOL_RATE (DECIMATED_SAMPLE_RATE / SAMPLES_PER_SYMBOL)        // 2375 biphase symbols/s
 
 #define RESAMPLER_FILTER_DELAY 13U
 #define RESAMPLER_CUTOFF 0.45f
@@ -59,12 +61,15 @@
 #define LOWPASS_CUTOFF_HZ 2400.0f
 #define LOWPASS_STOPBAND_DB 60.0f
 
-#define AGC_BANDWIDTH_HZ 500.0f
+#define AGC_BANDWIDTH_HZ 21.0f // Runs on the decimated signal
 
 #define SYMBOL_SYNC_FILTER_DELAY 3U
 #define SYMBOL_SYNC_EXCESS_BANDWIDTH 0.8f
 #define SYMBOL_SYNC_FILTER_BANKS 32U
-#define SYMBOL_SYNC_LOOP_BANDWIDTH_HZ 2200.0f
+// liquid updates the timing loop once per symbol. The bit clock is a fixed division of the
+// subcarrier, so it is stable: a narrow loop is enough and coasts through fades instead of
+// slipping bits.
+#define SYMBOL_SYNC_LOOP_BANDWIDTH_HZ 2.8f
 
 #define PLL_BANDWIDTH_HZ 0.03f
 #define PLL_GAIN 12.0f
@@ -103,8 +108,8 @@ bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
 
     nco_crcf_set_frequency(demodulator->oscillator, subcarrier_angular_frequency());
     nco_crcf_pll_set_bandwidth(demodulator->oscillator, PLL_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
-    agc_crcf_set_bandwidth(demodulator->agc, AGC_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
-    symsync_crcf_set_lf_bw(demodulator->symbol_sync, SYMBOL_SYNC_LOOP_BANDWIDTH_HZ / WORKING_SAMPLE_RATE);
+    agc_crcf_set_bandwidth(demodulator->agc, AGC_BANDWIDTH_HZ / DECIMATED_SAMPLE_RATE);
+    symsync_crcf_set_lf_bw(demodulator->symbol_sync, SYMBOL_SYNC_LOOP_BANDWIDTH_HZ / SYMBOL_RATE);
     symsync_crcf_set_output_rate(demodulator->symbol_sync, 1);
     return true;
 }
