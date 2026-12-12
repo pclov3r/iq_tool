@@ -45,6 +45,9 @@
 #define MAX_SYNC_PULSE_DISTANCE_BLOCKS 6U
 #define MAX_TOLERABLE_BLOCK_ERROR_PERCENT 85U
 #define MAX_BLOCK_ERRORS_IN_WINDOW (MAX_TOLERABLE_BLOCK_ERROR_PERCENT / 2U) // 42 of 50 blocks
+// Where most blocks fail, one of them passing its checkword by chance (1 in 1024) becomes likely
+// enough to put garbage on screen, so error-free blocks are only trusted below this error count.
+#define MAX_LOW_BLOCK_ERRORS_IN_WINDOW 10U // of 50 blocks
 
 // Error correction (see find_error_pattern)
 #define MAX_FEC_BURST_LENGTH 5U
@@ -247,6 +250,12 @@ static void record_block_error(RdsBlockSync *sync, bool had_errors) {
         sync->blocks_in_window++;
 }
 
+static bool is_block_error_rate_low(const RdsBlockSync *sync) {
+    // Blocks not seen since sync was acquired count as errors
+    unsigned int unseen_blocks = RDS_BLOCK_ERROR_WINDOW - sync->blocks_in_window;
+    return sync->block_error_count + unseen_blocks <= MAX_LOW_BLOCK_ERRORS_IN_WINDOW;
+}
+
 static void parse_group_header(RdsGroup *group) {
     group->has_pi = group->blocks[RDS_BLOCK_1].is_received;
     group->pi = group->blocks[RDS_BLOCK_1].data;
@@ -294,6 +303,7 @@ static bool process_block(RdsBlockSync *sync, RdsGroup *completed_group) {
     if (is_received) {
         slot->data = (uint16_t)(block >> CHECKWORD_LENGTH);
         slot->is_received = true;
+        slot->is_corrected = had_errors;
     }
 
     RdsOffset following = next_offset(sync->expected_offset);
@@ -308,6 +318,7 @@ static bool process_block(RdsBlockSync *sync, RdsGroup *completed_group) {
 
     *completed_group = sync->current_group;
     parse_group_header(completed_group);
+    completed_group->has_low_error_rate = is_block_error_rate_low(sync);
     memset(&sync->current_group, 0, sizeof(sync->current_group));
     return true;
 }

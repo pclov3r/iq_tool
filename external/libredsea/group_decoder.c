@@ -222,11 +222,23 @@ static void block_characters(uint16_t block, char characters[2]) {
     characters[1] = (char)(block & 0xFF);
 }
 
+// A text segment from corrected blocks, or received while many blocks fail, could be wrong, so it
+// is only confirmed once the same segment arrives again with the same characters. Trusted ones are
+// confirmed right away, which keeps fast-changing text such as dynamic PS working on good signals.
+static bool is_segment_confirmed(RdsPendingSegment *pending, uint16_t characters, bool is_trusted) {
+    bool is_confirmed = is_trusted || (pending->is_set && pending->characters == characters);
+    pending->characters = characters;
+    pending->is_set = true;
+    return is_confirmed;
+}
+
 // Writes one segment of a text field. A changed first segment means new text, so the rest of
-// the field is cleared to avoid leftover characters from the previous text.
+// the field is cleared to avoid leftover characters from the previous text. Segments that arrived
+// before the first one ever did are kept.
 static void update_text_segment(char *text, size_t text_size, unsigned int segment, const char *characters,
                                 size_t segment_length) {
-    if (segment == 0 && memcmp(text, characters, segment_length) != 0)
+    bool has_first_segment = text[0] != '\0';
+    if (segment == 0 && has_first_segment && memcmp(text, characters, segment_length) != 0)
         memset(text, 0, text_size);
     memcpy(text + segment * segment_length, characters, segment_length);
 }
@@ -363,22 +375,27 @@ static void decode_group_0_basic_tuning(RdsGroupDecoder *decoder, const RdsGroup
         decode_alternative_frequency_pair(group->blocks[RDS_BLOCK_3].data, state->alt_freqs, &state->alt_freq_count,
                                           &decoder->alt_freq_expected);
 
-    if (group->blocks[RDS_BLOCK_4].is_received) {
+    const RdsBlock *block4 = &group->blocks[RDS_BLOCK_4];
+    bool is_trusted = group->has_low_error_rate && !group->blocks[RDS_BLOCK_2].is_corrected && !block4->is_corrected;
+    if (block4->is_received &&
+        is_segment_confirmed(&decoder->ps_pending_segments[segment], block4->data, is_trusted)) {
         char characters[2];
-        block_characters(group->blocks[RDS_BLOCK_4].data, characters);
+        block_characters(block4->data, characters);
         update_text_segment(state->ps_name, sizeof(state->ps_name), segment, characters, 2);
     }
 }
 
 // 1A: slow labelling codes. Only variant 0 (Extended Country Code) is decoded; 1B is radio paging.
 static void decode_group_1a_slow_labelling(RdsGroupDecoder *decoder, const RdsGroup *group) {
-    if (group->is_version_b || !group->has_pi || !group->blocks[RDS_BLOCK_3].is_received)
+    // The country comes from the confirmed PI, not this group's own copy of it
+    RdsState *state = &decoder->state;
+    if (group->is_version_b || !state->valid || !group->blocks[RDS_BLOCK_3].is_received)
         return;
     uint16_t block3 = group->blocks[RDS_BLOCK_3].data;
     unsigned int variant = (block3 >> 12) & 0x07;
     uint8_t ecc = (uint8_t)(block3 & 0xFF);
     if (variant == 0 && ecc != 0)
-        set_country_code(&decoder->state, group->pi, ecc);
+        set_country_code(state, state->pi_code, ecc);
 }
 
 // 2A/2B: RadioText (64 characters in version A, 32 in version B)
@@ -767,13 +784,24 @@ void rds_group_decoder_init(RdsGroupDecoder *decoder, bool is_rbds) {
     decoder->pty_name_ab_flag = -1;
 }
 
+void rds_group_decoder_set_pi(RdsGroupDecoder *decoder, uint16_t pi) {
+    RdsState *state = &decoder->state;
+    state->pi_code = pi;
+    state->valid = true;
+    if (state->is_rbds)
+        set_rbds_callsign(state, pi);
+}
+
 void rds_group_decoder_process(RdsGroupDecoder *decoder, const RdsGroup *group) {
     RdsState *state = &decoder->state;
-    if (group->has_pi) {
-        state->pi_code = group->pi;
-        state->valid = true;
-        if (state->is_rbds)
-            set_rbds_callsign(state, group->pi);
+    // The PI repeats in every group, so it can afford to be strict: it is set once two error-free
+    // receptions in a row agree. A garbage block passes its checkword about once in 1024 tries, and
+    // after a bit slip corrected blocks can come out wrong the same way group after group.
+    if (group->has_pi && !group->blocks[RDS_BLOCK_1].is_corrected) {
+        if (decoder->has_previous_pi && decoder->previous_pi == group->pi)
+            rds_group_decoder_set_pi(decoder, group->pi);
+        decoder->previous_pi = group->pi;
+        decoder->has_previous_pi = true;
     }
     if (!group->blocks[RDS_BLOCK_2].is_received)
         return;

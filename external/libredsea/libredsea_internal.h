@@ -102,6 +102,7 @@ typedef enum { RDS_BLOCK_1, RDS_BLOCK_2, RDS_BLOCK_3, RDS_BLOCK_4 } RdsBlockNumb
 typedef struct {
     uint16_t data;
     bool is_received;
+    bool is_corrected; // Received only after error correction
 } RdsBlock;
 
 typedef struct {
@@ -112,6 +113,9 @@ typedef struct {
     uint16_t pi;
     uint8_t type; // 0-15
     bool is_version_b;
+    // Few recent blocks failed, so an error-free block in this group is very unlikely to be a
+    // garbage block that passed its checkword by chance
+    bool has_low_error_rate;
 } RdsGroup;
 
 typedef struct {
@@ -152,8 +156,19 @@ typedef struct {
     int alt_freq_expected;
 } RdsEonAssembly;
 
+// A text segment that could be wrong, waiting for a matching second reception
+typedef struct {
+    uint16_t characters;
+    bool is_set;
+} RdsPendingSegment;
+
 typedef struct {
     RdsState state;
+
+    // The PI and PS waiting for a confirming reception
+    uint16_t previous_pi;
+    bool has_previous_pi;
+    RdsPendingSegment ps_pending_segments[4];
 
     uint16_t oda_application_for_group[32]; // Indexed by (group type << 1) | version B
     int radiotext_ab_flag;                  // -1 until the first 2A/2B group
@@ -170,5 +185,7 @@ typedef struct {
 
 void rds_group_decoder_init(RdsGroupDecoder *decoder, bool is_rbds);
 void rds_group_decoder_process(RdsGroupDecoder *decoder, const RdsGroup *group);
+// Sets the station's PI code (and, for RBDS, its call sign)
+void rds_group_decoder_set_pi(RdsGroupDecoder *decoder, uint16_t pi);
 
 #endif // LIBREDSEA_INTERNAL_H

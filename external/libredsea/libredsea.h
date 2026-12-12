@@ -95,7 +95,7 @@ typedef struct {
 
 typedef struct {
     // Station identification
-    bool valid; // At least one PI code has been received
+    bool valid; // pi_code holds a confirmed PI code
     bool is_rbds;
     uint16_t pi_code;
     char callsign[64]; // RBDS only
