@@ -34,10 +34,14 @@ static bool output_rawfile_validate_options(AppContext *app) {
 
   const char *path = config->output_module.resolved_path;
 
-  if (!utility_verify_output_path(config, path)) {
-    return false;
-  }
+  // The file is only opened in initialize(): opening it here would truncate an
+  // existing file even if a later option check rejects the command line.
+  return utility_verify_output_path(config, path);
+}
 
+static bool output_rawfile_initialize(ModuleContext *context) {
+  AppContext *app = context->app;
+  const char *path = context->config->output_module.resolved_path;
   RawfileOutputContext *data = (RawfileOutputContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(RawfileOutputContext), true);
   if (!data)
@@ -45,21 +49,10 @@ static bool output_rawfile_validate_options(AppContext *app) {
   app->module.output_private_data = data;
 
   data->handle = platform_file_open_write(path);
-
   if (!data->handle) {
     log_error("Error opening output file %s: %s", path, strerror(errno));
     return false;
   }
-
-  return true;
-}
-
-static bool output_rawfile_initialize(ModuleContext *context) {
-  AppContext *app = context->app;
-  RawfileOutputContext *data =
-      (RawfileOutputContext *)app->module.output_private_data;
-  if (!data || !data->handle)
-    return false;
   return true;
 }
 

@@ -558,25 +558,24 @@ static bool validate_and_process_args(AppContext *app, int non_opt_argc,
     }
   }
 
-  if (selected_module_api->validate_options &&
-      !selected_module_api->validate_options(app))
-    return false;
-  if (selected_module_api->validate_generic_options &&
-      !selected_module_api->validate_generic_options(config))
-    return false;
-
   const Module *out_mod_val =
       module_get(config->output_module.name, MODULE_TYPE_OUTPUT);
-  if (out_mod_val) {
-    OutputModuleInterface *out_api = (OutputModuleInterface *)out_mod_val->api;
-    if (out_api && out_api->validate_options) {
-      if (!out_api->validate_options(app))
-        return false;
-    }
+  OutputModuleInterface *out_api =
+      out_mod_val ? (OutputModuleInterface *)out_mod_val->api : NULL;
+
+  bool valid = (!selected_module_api->validate_options ||
+                selected_module_api->validate_options(app)) &&
+               (!selected_module_api->validate_generic_options ||
+                selected_module_api->validate_generic_options(config)) &&
+               (!out_api || !out_api->validate_options ||
+                out_api->validate_options(app)) &&
+               validate_option_combinations(config);
+
+  // Input validation can open files to read their headers (e.g. WAV), and the
+  // input's cleanup() is otherwise never reached when parsing fails.
+  if (!valid && selected_module_api->cleanup) {
+    ModuleContext input_context = {.config = config, .app = app};
+    selected_module_api->cleanup(&input_context);
   }
-
-  if (!validate_option_combinations(config))
-    return false;
-
-  return true;
+  return valid;
 }

@@ -29,10 +29,14 @@ bool output_wav_common_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
   // This logic is identical for both WAV and RF64.
   int pcm_subtype = format_to_pcm_subtype(config->output_sample_format.format);
+  SF_INFO probe_info = {.samplerate = 48000,
+                        .channels = 2,
+                        .format = SF_FORMAT_WAV | pcm_subtype};
   if (pcm_subtype == 0 ||
-      format_from_pcm_subtype(pcm_subtype, 2) != config->output_sample_format.format) {
-    log_error("Invalid sample format '%s' for WAV/RF64 container. Only 'cs8', "
-              "'cu8', 'cs16', 'cs24', 'cs32', and 'cf32' are supported.",
+      format_from_pcm_subtype(pcm_subtype, 2) != config->output_sample_format.format ||
+      !sf_format_check(&probe_info)) {
+    log_error("Invalid sample format '%s' for WAV/RF64 container. Only 'cu8', "
+              "'cs16', 'cs24', 'cs32', and 'cf32' are supported.",
               config->output_sample_format.format_str);
     return false;
   }
@@ -41,20 +45,9 @@ bool output_wav_common_validate_options(AppContext *app) {
     return false;
   const char *path = config->output_module.resolved_path;
 
-  if (!utility_verify_output_path(config, path))
-    return false;
-
-  // Fail early if we don't have permission to write to this file
-  // We can't write the final libsndfile header until Phase 2, but we CAN probe
-  // permissions now!
-  FILE *probe_file = platform_file_open_write(path);
-  if (!probe_file) {
-    log_error("Error opening output file %s: %s", path, strerror(errno));
-    return false;
-  }
-  fclose(probe_file);
-
-  return true;
+  // The file is only opened in initialize(): opening it here would truncate an
+  // existing file even if a later option check rejects the command line.
+  return utility_verify_output_path(config, path);
 }
 
 bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
