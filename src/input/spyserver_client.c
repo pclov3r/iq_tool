@@ -234,8 +234,6 @@ static bool input_spyserver_client_validate_options(AppContext *app);
 static bool
 input_spyserver_client_validate_generic_options(const AppConfig *config);
 
-// --- The InputModuleInterface V-Table ---
-
 // --- Helper Functions for Protocol and Logic ---
 
 typedef struct {

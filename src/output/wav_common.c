@@ -126,8 +126,7 @@ bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
              center_freq_hz / 1e6);
   }
 
-  // Construct the strictly formatted filename exclusively for the XML
-  // attributes to satisfy SDR Console's regex parser
+  // Filename in SDR Console's own naming format, which its parser expects
   char sdr_console_xml_filename[256];
   snprintf(sdr_console_xml_filename, sizeof(sdr_console_xml_filename),
            "%s %02d%02d%02d.000 %.3fMHz.wav", date_only,
@@ -135,9 +134,9 @@ bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
            tm_info ? tm_info->tm_sec : 0,
            center_freq_hz / 1000000.0);
 
-  // Construct the true Title string that SDR Console uses natively for its UI
-  char true_title[256];
-  snprintf(true_title, sizeof(true_title),
+  // Title in the format SDR Console shows for its own recordings
+  char title[256];
+  snprintf(title, sizeof(title),
            "%.3f MHz, BW %.0f kHz, %04d-%02d-%02d %02d:%02d",
            center_freq_hz / 1000000.0,
            app->dsp.process_chain_sample_rate_hz / 1000.0,
@@ -206,11 +205,9 @@ bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
     }
   }
 
-  // Fallback: Also write standard WAV RIFF INFO tags!
-  // SDR Console (and other audio players) often read Title and Artist from here
-  // instead of the custom XML. Use true_title so it perfectly matches the
-  // native SDR Console UI format
-  sf_set_string(data->handle, SF_STR_TITLE, true_title);
+  // Also write standard RIFF INFO tags: SDR Console and audio players often
+  // read Title and Artist from these instead of the XML.
+  sf_set_string(data->handle, SF_STR_TITLE, title);
   sf_set_string(data->handle, SF_STR_SOFTWARE, "iq_tool");
   sf_set_string(data->handle, SF_STR_COMMENT, radio_model);
   sf_set_string(data->handle, SF_STR_ARTIST, radio_model);

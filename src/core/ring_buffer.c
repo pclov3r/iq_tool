@@ -52,11 +52,9 @@ struct RingBuffer {
   unsigned char *buffer;
   size_t capacity;
 
-  // C11 Lock-Free Implementation:
-  // alignas(CACHE_LINE_PADDING) pushes 'write_pos' and 'read_pos' into
-  // completely different cache lines (and prevents spatial prefetcher
-  // collisions). This permanently eliminates False Sharing between Producer and
-  // Consumer cores.
+  // write_pos and read_pos sit on separate cache lines, padded wide enough
+  // that the spatial prefetcher doesn't pair them, so the producer and
+  // consumer cores don't false-share.
   alignas(CACHE_LINE_PADDING) atomic_size_t write_pos;
   alignas(CACHE_LINE_PADDING) atomic_size_t read_pos;
 

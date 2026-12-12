@@ -252,8 +252,7 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
     nfm_decoder->squelch_open = true;
   }
 
-  // 4. Periodic console logging (unchanged, rates aligned to
-  // CONSOLE_UPDATE_INTERVAL)
+  // 4. Periodic console logging, once per CONSOLE_UPDATE_INTERVAL_SEC
   if (nfm_decoder->stat_counter >= nfm_decoder->stat_rate_threshold) {
     double avg_power =
         nfm_decoder->accum_mag_sq_sum / (double)nfm_decoder->stat_counter;

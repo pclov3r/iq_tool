@@ -79,8 +79,6 @@ typedef enum {
   RDS_STANDARD_RDS   // World Standard
 } RdsStandard;
 
-// --- Logging Config ---
-
 // --- Gain Staging ---
 // Scaling factor applied to the MPX signal after demodulation.
 // Standard FM deviation (75kHz) maps to 1.0 in freqdem.

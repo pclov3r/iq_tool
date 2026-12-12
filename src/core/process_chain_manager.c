@@ -232,8 +232,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   // -------------------------------------------------------------------------
   double input_rate = config->input_sample_rate_hz;
 
-  // FAIL FAST: If the input rate is unknown or invalid, we cannot safely
-  // configure the process_chain.
+  // The chain can't be sized without a valid input rate
   if (!utility_is_finite_f64(input_rate) || input_rate <= 0.0) {
     log_fatal("Input sample rate is invalid (%.15g Hz). Cannot "
               "calculate buffer depth.",

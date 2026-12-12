@@ -148,7 +148,6 @@ int64_t packet_serializer_read_packet(
     if (bytes_read == 0)
       return 0; // End of Stream (Normal)
 
-    // SANITY CHECK: Fail Fast.
     if (bytes_read < sizeof(header) || header.magic != IQPK_MAGIC) {
       log_error("Stream Sync Error: Magic number mismatch or truncated header "
                 "(read %zu/%zu, expected 0x%08X, got 0x%08X).",

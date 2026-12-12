@@ -139,9 +139,8 @@ bool sample_convert_block_to_cf32(const void *restrict input_buffer,
   assert(input_buffer != NULL && "Input buffer cannot be null.");
   assert(output_buffer != NULL && "Output buffer cannot be null.");
 
-  // The switch statement is placed OUTSIDE the main loop. This is critical.
-  // It allows the compiler to select the correct, simple inner loop at the
-  // start, enabling effective auto-vectorization.
+  // The switch is outside the loop so each case gets a simple inner loop the
+  // compiler can auto-vectorize.
   switch (input_format) {
   case S8:
     BLOCK_TO_CF32_SIGNED_REAL(int8_t, 1.0f / 128.0f);

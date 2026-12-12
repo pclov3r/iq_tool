@@ -96,8 +96,6 @@
 #define IQ_WORKING_BUFFER_LENGTH (IQ_FFT_BINS * (1 + IQ_FFT_INTEGRATION / IQ_FFT_OVERLAP))
 // clang-format on
 
-// --- File Scope Static Data ---
-
 // --- Internal State Structure ---
 typedef struct iq_state_s {
   // Shared State (Lock-Free Atomic)
