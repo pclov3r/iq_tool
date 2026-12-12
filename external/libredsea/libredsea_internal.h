@@ -84,7 +84,7 @@ void rds_demodulator_free(RdsDemodulator *demodulator);
 void rds_demodulator_process(RdsDemodulator *demodulator, const float *mpx_samples, size_t sample_count,
                              RdsBitHandler bit_handler, void *user_data);
 
-// --- Block sync (block_sync.c): data bits -> error-corrected groups ---
+// --- Block sync (block_sync.c): data bits -> error-corrected groups, and the PI by folding ---
 
 typedef enum {
     RDS_OFFSET_A,
@@ -98,6 +98,7 @@ typedef enum {
 typedef enum { RDS_BLOCK_1, RDS_BLOCK_2, RDS_BLOCK_3, RDS_BLOCK_4 } RdsBlockNumber;
 
 #define RDS_BLOCK_LENGTH 26U // 16 data bits + 10-bit checkword
+#define RDS_GROUP_LENGTH (4U * RDS_BLOCK_LENGTH) // 104 bits
 
 typedef struct {
     uint16_t data;
@@ -143,11 +144,20 @@ typedef struct {
 
     RdsGroup current_group;
     uint32_t fec_lookup[RDS_FEC_SYNDROME_COUNT]; // Error syndrome -> burst error pattern
+
+    // PI recovery by folding: the soft bits summed modulo one group length
+    float folded_bits[RDS_GROUP_LENGTH];
+    unsigned int folding_position;
+    uint16_t folded_pi_candidate;
+    unsigned int folded_pi_candidate_position;
+    unsigned int folded_pi_confirmations;
 } RdsBlockSync;
 
 void rds_block_sync_init(RdsBlockSync *sync);
 // Returns true when the bit completes a group, which is then written to *completed_group.
 bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, float reliability, RdsGroup *completed_group);
+// True once folding has found the same PI enough times in a row; works below the decoding threshold
+bool rds_block_sync_get_folded_pi(const RdsBlockSync *sync, uint16_t *pi);
 
 // --- Group decoder (group_decoder.c): groups -> RdsState ---
 

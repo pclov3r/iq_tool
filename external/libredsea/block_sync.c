@@ -37,6 +37,7 @@
 
 #include "libredsea_internal.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BLOCK_BITMASK ((1U << RDS_BLOCK_LENGTH) - 1U)
@@ -53,6 +54,13 @@
 #define MAX_FEC_BURST_LENGTH 5U
 #define CHASE_BIT_COUNT 6U       // Least reliable bits tried in every combination
 #define MAX_CORRECTION_COST 1.5f // In average bit reliabilities of the block
+
+// PI recovery below the decoding threshold. The PI is block 1 of every group, so summing the soft
+// bits modulo one group length makes its 26 positions grow steadily while changing data averages
+// out. A window of the sums that reads as a valid offset A word is a PI candidate.
+#define FOLDING_DECAY 0.95f           // Per group: the sums cover roughly the last 20 groups
+#define FOLDED_PI_MINIMUM_MARGIN 1.0f // Weakest PI sum vs. the median of all sums
+#define FOLDED_PI_CONFIRMATIONS 3U    // Identical finds in a row before the PI is trusted
 
 _Static_assert(RDS_OFFSET_A == 0 && RDS_OFFSET_B == 1 && RDS_OFFSET_C == 2 && RDS_OFFSET_CPRIME == 3 &&
                    RDS_OFFSET_D == 4 && RDS_OFFSET_INVALID == OFFSET_COUNT,
@@ -323,6 +331,68 @@ static bool process_block(RdsBlockSync *sync, RdsGroup *completed_group) {
     return true;
 }
 
+static int compare_floats(const void *first, const void *second) {
+    float a = *(const float *)first;
+    float b = *(const float *)second;
+    return (a > b) - (a < b);
+}
+
+// Looks for the PI in the folded sums once per group. Each find must have every bit clearly above
+// the noise and repeat at the same position several groups in a row before it is trusted.
+static void search_folded_pi(RdsBlockSync *sync) {
+    float magnitudes[RDS_GROUP_LENGTH];
+    for (unsigned int position = 0; position < RDS_GROUP_LENGTH; position++)
+        magnitudes[position] = fabsf(sync->folded_bits[position]);
+    qsort(magnitudes, RDS_GROUP_LENGTH, sizeof(magnitudes[0]), compare_floats);
+
+    float best_margin = FOLDED_PI_MINIMUM_MARGIN * magnitudes[RDS_GROUP_LENGTH / 2U];
+    bool is_found = false;
+    uint32_t found_block = 0;
+    unsigned int found_position = 0;
+    for (unsigned int position = 0; position < RDS_GROUP_LENGTH; position++) {
+        uint32_t block = 0;
+        float weakest = INFINITY;
+        for (unsigned int bit = 0; bit < RDS_BLOCK_LENGTH; bit++) {
+            float sum = sync->folded_bits[(position + bit) % RDS_GROUP_LENGTH];
+            block = (block << 1U) | (sum > 0.0f ? 1U : 0U);
+            weakest = fminf(weakest, fabsf(sum));
+        }
+        if (weakest > best_margin && calculate_syndrome(block) == offset_syndromes[RDS_OFFSET_A]) {
+            is_found = true;
+            found_block = block;
+            found_position = position;
+            best_margin = weakest;
+        }
+    }
+
+    if (!is_found) {
+        sync->folded_pi_confirmations = 0;
+        return;
+    }
+    uint16_t pi = (uint16_t)(found_block >> CHECKWORD_LENGTH);
+    bool is_repeat = sync->folded_pi_confirmations > 0 && pi == sync->folded_pi_candidate &&
+                     found_position == sync->folded_pi_candidate_position;
+    sync->folded_pi_confirmations = is_repeat ? sync->folded_pi_confirmations + 1U : 1U;
+    sync->folded_pi_candidate = pi;
+    sync->folded_pi_candidate_position = found_position;
+}
+
+static void fold_bit(RdsBlockSync *sync, bool bit, float reliability) {
+    float *sum = &sync->folded_bits[sync->folding_position];
+    *sum = *sum * FOLDING_DECAY + (bit ? reliability : -reliability);
+    if (++sync->folding_position == RDS_GROUP_LENGTH) {
+        sync->folding_position = 0;
+        search_folded_pi(sync);
+    }
+}
+
+bool rds_block_sync_get_folded_pi(const RdsBlockSync *sync, uint16_t *pi) {
+    if (sync->folded_pi_confirmations < FOLDED_PI_CONFIRMATIONS)
+        return false;
+    *pi = sync->folded_pi_candidate;
+    return true;
+}
+
 void rds_block_sync_init(RdsBlockSync *sync) {
     memset(sync, 0, sizeof(*sync));
     sync->bits_until_next_block = 1;
@@ -335,6 +405,7 @@ bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, float reliability, Rd
     sync->input_register = (sync->input_register << 1U) | (bit ? 1U : 0U);
     sync->bit_reliability[sync->reliability_position] = reliability;
     sync->reliability_position = (sync->reliability_position + 1U) % RDS_BLOCK_LENGTH;
+    fold_bit(sync, bit, reliability);
     sync->bit_count++;
     if (--sync->bits_until_next_block > 0)
         return false;

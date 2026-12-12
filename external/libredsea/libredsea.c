@@ -73,6 +73,11 @@ static void handle_demodulated_bit(void *user_data, bool bit, float reliability)
     RdsGroup group;
     if (rds_block_sync_push_bit(&decoder->block_sync, bit, reliability, &group))
         rds_group_decoder_process(&decoder->group_decoder, &group);
+
+    // Until a PI is decoded from blocks, use one found by folding, which works deeper in the noise
+    uint16_t folded_pi;
+    if (!decoder->group_decoder.state.valid && rds_block_sync_get_folded_pi(&decoder->block_sync, &folded_pi))
+        rds_group_decoder_set_pi(&decoder->group_decoder, folded_pi);
 }
 
 void rds_process_mpx(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count) {
