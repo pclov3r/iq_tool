@@ -3617,6 +3617,16 @@ static const SameEvent event_table[] = {
     {"WSW", "Winter Storm Warning"},
     {NULL, NULL}};
 
+// SAME location codes are exactly six digits (PSSCCC). A corrupted digit must
+// not turn into a valid code, e.g. "0?6037" reading as 0 (entire US).
+static bool is_same_location_code(const char *code) {
+  for (int i = 0; i < 6; i++) {
+    if (!isdigit((unsigned char)code[i]))
+      return false;
+  }
+  return code[6] == '\0';
+}
+
 static void parse_same_header(const char *header_string) {
   if (!header_string || strncmp(header_string, "ZCZC-", 5) != 0)
     return;
@@ -3699,7 +3709,7 @@ static void parse_same_header(const char *header_string) {
   for (int fips_index = 0; fips_index < fips_count; fips_index++) {
     const char *fips_code = fips_code_list[fips_index];
     char formatted_entry[128];
-    if (strlen(fips_code) == 6 && isdigit((unsigned char)fips_code[0])) {
+    if (is_same_location_code(fips_code)) {
       int subdivision_code = fips_code[0] - '0';
       int state_county_code = atoi(fips_code + 1);
 
@@ -4020,10 +4030,17 @@ static void run_bit_wise_voting(NoaawxContext *decoder) {
     final_msg[max_burst_length] = '\0';
   }
 
-  // Trim any trailing noise after the terminal minus sign '-'
-  char *last_dash = strrchr(final_msg, '-');
-  if (last_dash && (size_t)(last_dash - final_msg) >= 16) {
-    *(last_dash + 1) = '\0';
+  // The header ends with the fixed-length "+TTTT-JJJHHMM-LLLLLLLL-". Cut there
+  // rather than at the last '-', which may itself be corrupted and would take
+  // the station ID with it. Fall back to the last '-' if '+' was lost.
+  enum { SAME_HEADER_TAIL_LENGTH = 23 };
+  char *duration_marker = strchr(final_msg, '+');
+  if (duration_marker && strlen(duration_marker) > SAME_HEADER_TAIL_LENGTH) {
+    duration_marker[SAME_HEADER_TAIL_LENGTH] = '\0';
+  } else if (!duration_marker) {
+    char *last_dash = strrchr(final_msg, '-');
+    if (last_dash && (size_t)(last_dash - final_msg) >= 16)
+      *(last_dash + 1) = '\0';
   }
 
   log_info("Error corrected SAME Header: %s", final_msg);
