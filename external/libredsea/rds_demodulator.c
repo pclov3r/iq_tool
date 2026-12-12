@@ -201,13 +201,14 @@ static void track_subcarrier(RdsDemodulator *demodulator, float phase_error) {
 
 // Each data bit is two PSK symbols of opposite phase. Their difference is the biphase symbol;
 // which symbol pairs form a bit is decided by comparing energy on even vs. odd clock positions.
-static bool biphase_decode(RdsDemodulator *demodulator, float complex psk_symbol, bool *biphase_bit) {
+// *biphase_value is the soft decision: its sign is the bit, its magnitude the confidence.
+static bool biphase_decode(RdsDemodulator *demodulator, float complex psk_symbol, float *biphase_value) {
     float complex biphase_symbol = (psk_symbol - demodulator->previous_psk_symbol) * 0.5f;
     bool has_bit = (demodulator->clock % 2U == demodulator->clock_polarity);
-    *biphase_bit = crealf(biphase_symbol) >= 0.0f;
+    *biphase_value = crealf(biphase_symbol);
 
     demodulator->previous_psk_symbol = psk_symbol;
-    demodulator->clock_history[demodulator->clock] = fabsf(crealf(biphase_symbol));
+    demodulator->clock_history[demodulator->clock] = fabsf(*biphase_value);
     demodulator->clock++;
 
     if (demodulator->clock == CLOCK_HISTORY_LENGTH) {
@@ -254,11 +255,16 @@ static void process_working_rate_sample(RdsDemodulator *demodulator, float sampl
                 phase_error = -M_PI;
             track_subcarrier(demodulator, phase_error);
 
-            bool biphase_bit;
-            if (biphase_decode(demodulator, symbols[i], &biphase_bit)) {
+            float biphase_value;
+            if (biphase_decode(demodulator, symbols[i], &biphase_value)) {
+                bool biphase_bit = biphase_value >= 0.0f;
+                float magnitude = fabsf(biphase_value);
                 bool data_bit = (biphase_bit != demodulator->previous_biphase_bit);
+                // A differentially decoded bit is only as certain as the weaker of its two symbols
+                float reliability = fminf(magnitude, demodulator->previous_biphase_magnitude);
                 demodulator->previous_biphase_bit = biphase_bit;
-                bit_handler(user_data, data_bit);
+                demodulator->previous_biphase_magnitude = magnitude;
+                bit_handler(user_data, data_bit, reliability);
             }
         }
     }

@@ -46,7 +46,9 @@
 
 // --- Demodulator (rds_demodulator.c): MPX samples -> data bits ---
 
-typedef void (*RdsBitHandler)(void *user_data, bool bit);
+// reliability: how far the bit was from the decision threshold (0 = a coin toss, higher = more
+// certain), in the demodulator's AGC-normalized units
+typedef void (*RdsBitHandler)(void *user_data, bool bit, float reliability);
 
 typedef struct {
     resamp_rrrf resampler; // NULL when the MPX rate already equals the 171 kHz working rate
@@ -74,6 +76,7 @@ typedef struct {
 
     // Differential decoding
     bool previous_biphase_bit;
+    float previous_biphase_magnitude;
 } RdsDemodulator;
 
 bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate);
@@ -93,6 +96,8 @@ typedef enum {
 } RdsOffset;
 
 typedef enum { RDS_BLOCK_1, RDS_BLOCK_2, RDS_BLOCK_3, RDS_BLOCK_4 } RdsBlockNumber;
+
+#define RDS_BLOCK_LENGTH 26U // 16 data bits + 10-bit checkword
 
 typedef struct {
     uint16_t data;
@@ -119,6 +124,8 @@ typedef struct {
 
 typedef struct {
     uint32_t input_register;
+    float bit_reliability[RDS_BLOCK_LENGTH]; // Ring buffer of the reliabilities of the last block
+    unsigned int reliability_position;
     uint32_t bit_count;
     uint32_t bits_until_next_block;
     RdsOffset expected_offset;
@@ -136,7 +143,7 @@ typedef struct {
 
 void rds_block_sync_init(RdsBlockSync *sync);
 // Returns true when the bit completes a group, which is then written to *completed_group.
-bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, RdsGroup *completed_group);
+bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, float reliability, RdsGroup *completed_group);
 
 // --- Group decoder (group_decoder.c): groups -> RdsState ---
 

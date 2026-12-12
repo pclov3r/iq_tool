@@ -1,6 +1,6 @@
 /**
  * @file block_sync.c
- * @brief IEC 62106 block synchronization and burst error correction: data bits -> groups.
+ * @brief IEC 62106 block synchronization and soft-decision error correction: data bits -> groups.
  */
 
 /*
@@ -36,16 +36,20 @@
  */
 
 #include "libredsea_internal.h"
+#include <math.h>
 #include <string.h>
 
-#define BLOCK_LENGTH 26U
-#define BLOCK_BITMASK ((1U << BLOCK_LENGTH) - 1U)
+#define BLOCK_BITMASK ((1U << RDS_BLOCK_LENGTH) - 1U)
 #define CHECKWORD_LENGTH 10U
 #define OFFSET_COUNT 5
-#define MAX_FEC_BURST_LENGTH 5U
 #define MAX_SYNC_PULSE_DISTANCE_BLOCKS 6U
 #define MAX_TOLERABLE_BLOCK_ERROR_PERCENT 85U
 #define MAX_BLOCK_ERRORS_IN_WINDOW (MAX_TOLERABLE_BLOCK_ERROR_PERCENT / 2U) // 42 of 50 blocks
+
+// Error correction (see find_error_pattern)
+#define MAX_FEC_BURST_LENGTH 5U
+#define CHASE_BIT_COUNT 6U       // Least reliable bits tried in every combination
+#define MAX_CORRECTION_COST 1.5f // In average bit reliabilities of the block
 
 _Static_assert(RDS_OFFSET_A == 0 && RDS_OFFSET_B == 1 && RDS_OFFSET_C == 2 && RDS_OFFSET_CPRIME == 3 &&
                    RDS_OFFSET_D == 4 && RDS_OFFSET_INVALID == OFFSET_COUNT,
@@ -110,7 +114,7 @@ static void build_fec_lookup(uint32_t fec_lookup[RDS_FEC_SYNDROME_COUNT]) {
     memset(fec_lookup, 0, RDS_FEC_SYNDROME_COUNT * sizeof(uint32_t));
     for (unsigned int length = 1; length <= MAX_FEC_BURST_LENGTH; length++) {
         unsigned int inner_bits = (length > 2U) ? (length - 2U) : 0U;
-        for (unsigned int shift = 0; shift <= BLOCK_LENGTH - length; shift++) {
+        for (unsigned int shift = 0; shift <= RDS_BLOCK_LENGTH - length; shift++) {
             for (unsigned int inner = 0; inner < (1U << inner_bits); inner++) {
                 uint32_t pattern = 1U;
                 if (length > 1U)
@@ -125,6 +129,66 @@ static void build_fec_lookup(uint32_t fec_lookup[RDS_FEC_SYNDROME_COUNT]) {
     }
 }
 
+// The cost of an error pattern is the summed reliability of the bits it flips
+static float error_pattern_cost(uint32_t error_pattern, const float reliability[RDS_BLOCK_LENGTH]) {
+    float cost = 0.0f;
+    for (unsigned int bit = 0; bit < RDS_BLOCK_LENGTH; bit++) {
+        if ((error_pattern >> bit) & 1U)
+            cost += reliability[bit];
+    }
+    return cost;
+}
+
+static void find_least_reliable_bits(const float reliability[RDS_BLOCK_LENGTH],
+                                     unsigned int positions[CHASE_BIT_COUNT]) {
+    bool is_taken[RDS_BLOCK_LENGTH] = {false};
+    for (unsigned int i = 0; i < CHASE_BIT_COUNT; i++) {
+        int least_reliable = -1;
+        for (unsigned int bit = 0; bit < RDS_BLOCK_LENGTH; bit++) {
+            if (!is_taken[bit] && (least_reliable < 0 || reliability[bit] < reliability[least_reliable]))
+                least_reliable = (int)bit;
+        }
+        is_taken[least_reliable] = true;
+        positions[i] = (unsigned int)least_reliable;
+    }
+}
+
+// Soft-decision correction of the block just received. The candidates are the burst error that
+// matches the error syndrome and every combination of the least reliable bits that does (Chase
+// decoding). The cheapest is used, but only if its cost is low: flipping bits the demodulator was
+// sure of is how a miscorrection puts wrong data on screen. Returns 0 if uncorrectable.
+static uint32_t find_error_pattern(const RdsBlockSync *sync, uint32_t error_syndrome) {
+    float reliability[RDS_BLOCK_LENGTH]; // Index 0 is the block's last bit, like the block's bit 0
+    float total_reliability = 0.0f;
+    for (unsigned int bit = 0; bit < RDS_BLOCK_LENGTH; bit++) {
+        // The ring's next write position holds the oldest bit, which is the block's bit 25
+        unsigned int offset_from_oldest = RDS_BLOCK_LENGTH - 1U - bit;
+        reliability[bit] = sync->bit_reliability[(sync->reliability_position + offset_from_oldest) % RDS_BLOCK_LENGTH];
+        total_reliability += reliability[bit];
+    }
+
+    uint32_t best_pattern = sync->fec_lookup[error_syndrome];
+    float best_cost = (best_pattern != 0U) ? error_pattern_cost(best_pattern, reliability) : INFINITY;
+
+    unsigned int least_reliable[CHASE_BIT_COUNT];
+    find_least_reliable_bits(reliability, least_reliable);
+    for (uint32_t combination = 1; combination < (1U << CHASE_BIT_COUNT); combination++) {
+        uint32_t pattern = 0;
+        for (unsigned int i = 0; i < CHASE_BIT_COUNT; i++) {
+            if ((combination >> i) & 1U)
+                pattern |= 1U << least_reliable[i];
+        }
+        float cost = error_pattern_cost(pattern, reliability);
+        if (cost < best_cost && calculate_syndrome(pattern) == error_syndrome) {
+            best_pattern = pattern;
+            best_cost = cost;
+        }
+    }
+
+    float max_cost = MAX_CORRECTION_COST * total_reliability / RDS_BLOCK_LENGTH;
+    return (best_cost <= max_cost) ? best_pattern : 0U;
+}
+
 static void clear_sync_pulses(RdsBlockSync *sync) {
     for (int i = 0; i < 4; i++) {
         sync->sync_pulses[i].offset = RDS_OFFSET_INVALID;
@@ -137,8 +201,8 @@ static bool sync_pulse_could_follow(const RdsSyncPulse *later, const RdsSyncPuls
     if (later->offset == RDS_OFFSET_INVALID || earlier->offset == RDS_OFFSET_INVALID)
         return false;
     uint32_t distance = later->bit_position - earlier->bit_position;
-    uint32_t distance_blocks = distance / BLOCK_LENGTH;
-    return distance > 0 && distance % BLOCK_LENGTH == 0 && distance_blocks <= MAX_SYNC_PULSE_DISTANCE_BLOCKS &&
+    uint32_t distance_blocks = distance / RDS_BLOCK_LENGTH;
+    return distance > 0 && distance % RDS_BLOCK_LENGTH == 0 && distance_blocks <= MAX_SYNC_PULSE_DISTANCE_BLOCKS &&
            (block_number_for_offset(earlier->offset) + distance_blocks) % 4U == block_number_for_offset(later->offset);
 }
 
@@ -212,9 +276,9 @@ static bool process_block(RdsBlockSync *sync, RdsGroup *completed_group) {
 
     bool had_errors = (offset != sync->expected_offset);
     if (had_errors) {
-        uint32_t error_vector = sync->fec_lookup[syndrome ^ offset_syndromes[sync->expected_offset]];
-        if (error_vector != 0U) {
-            block ^= error_vector;
+        uint32_t error_pattern = find_error_pattern(sync, syndrome ^ offset_syndromes[sync->expected_offset]);
+        if (error_pattern != 0U) {
+            block ^= error_pattern;
             offset = sync->expected_offset;
         }
     }
@@ -256,14 +320,16 @@ void rds_block_sync_init(RdsBlockSync *sync) {
     build_fec_lookup(sync->fec_lookup);
 }
 
-bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, RdsGroup *completed_group) {
+bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, float reliability, RdsGroup *completed_group) {
     sync->input_register = (sync->input_register << 1U) | (bit ? 1U : 0U);
+    sync->bit_reliability[sync->reliability_position] = reliability;
+    sync->reliability_position = (sync->reliability_position + 1U) % RDS_BLOCK_LENGTH;
     sync->bit_count++;
     if (--sync->bits_until_next_block > 0)
         return false;
 
     // Search bit by bit until synchronized, then examine one whole block at a time.
     bool group_completed = process_block(sync, completed_group);
-    sync->bits_until_next_block = sync->is_in_sync ? BLOCK_LENGTH : 1U;
+    sync->bits_until_next_block = sync->is_in_sync ? RDS_BLOCK_LENGTH : 1U;
     return group_completed;
 }

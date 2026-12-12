@@ -68,10 +68,10 @@ void rds_decoder_destroy(RdsDecoder *decoder) {
     free(decoder);
 }
 
-static void handle_demodulated_bit(void *user_data, bool bit) {
+static void handle_demodulated_bit(void *user_data, bool bit, float reliability) {
     RdsDecoder *decoder = user_data;
     RdsGroup group;
-    if (rds_block_sync_push_bit(&decoder->block_sync, bit, &group))
+    if (rds_block_sync_push_bit(&decoder->block_sync, bit, reliability, &group))
         rds_group_decoder_process(&decoder->group_decoder, &group);
 }
 
