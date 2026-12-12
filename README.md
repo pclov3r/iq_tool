@@ -188,15 +188,149 @@ SDR General Options
     --sdr-sample-rate=<flt>                   Set sample rate in Hz. (Device-specific default)
     --sdr-bias-t                              (Optional) Enable Bias-T power.
 
-DC Block Options
-    --dc-block                                (Optional) Enable DC offset removal (high-pass filter).
+WAV RF64 Output (wav-rf64)
 
-I/Q Correction Options
-    --iq-correction                           (Optional) Enable automatic I/Q imbalance correction.
+ (No module-specific options)
+
+WAV Output (wav)
+
+ (No module-specific options)
+
+Standard Output (stdout)
+
+ (No module-specific options)
+
+RAW File Output (rawfile)
+
+ (No module-specific options)
+
+Direct Pipe Output (directpipe)
+
+ (Pure data pipe bypassing stdio
+ Route with '10>' or '10> >(...)')
+
+ (No module-specific options)
+
+WAV Input (wav)
+    --wav-center-target-freq=<flt>            Shift signal to a new target center frequency (e.g., 97.3e6)
+    --wav-read-split-files                    Enable sequential reading of split WAV files.
+    --wav-repeat                              Loop the WAV input file or sequence.
+
+Standard Input (stdin)
+    --stdin-input-sample-rate=<flt>           (Required) The sample rate of the stdin stream in Hz.
+    --stdin-input-sample-format=<str>         (Required) The sample format of the stdin stream.
+
+Raw File Input (rawfile)
+    --rawfile-input-sample-rate=<flt>         (Required) The sample rate of the RAW input file.
+    --rawfile-input-sample-format=<str>       (Required) The sample format of the RAW input file.
+    --rawfile-repeat                          Loop the RAW input file.
 
 Frequency Shift Options
     --freq-shift=<flt>                        Apply a direct frequency shift in Hz (e.g., -100e3)
     --shift-after-resample                    Apply frequency shift AFTER resampling (default is before)
+
+DC Block Options
+    --dc-block                                (Optional) Enable DC offset removal (high-pass filter).
+
+AGC Options
+    --baseband-agc                            Enable automatic gain control on the baseband signal before demodulation.
+    --baseband-agc-target=<flt>               AGC target magnitude (0.0 - 1.0). (Default: 0.12)
+    --output-agc                              Enable automatic gain control on the output signal before saving.
+    --output-agc-target=<flt>                 AGC target magnitude (0.0 - 1.0). (Default: 0.12)
+
+BladeRF Input (bladerf)
+    --bladerf-device-index=<int>              Select specific BladeRF device by index (0-indexed). (Default: 0)
+    --bladerf-load-fpga=<str>                 Load an FPGA bitstream from the specified file.
+    --bladerf-bandwidth=<flt>                 Set analog bandwidth in Hz. (Not applicable in 8-bit high-speed mode)
+    --bladerf-gain=<int>                      Set overall manual gain in dB. Disables AGC.
+    --bladerf-channel=<int>                   For BladeRF 2.0: Select RX channel 0 (RXA) or 1 (RXB). (Default: 0)
+    --bladerf-bit-depth=<int>                 Set capture bit depth {8|12}. 8-bit mode is for BladeRF 2.0 only. (Default: 12, auto-switches to 8 for rates > 61.44 MHz on BladeRF 2.0)
+
+HackRF Input (hackrf)
+    --hackrf-lna-gain=<int>                   Set LNA (IF) gain in dB. (Optional, Default: 16)
+    --hackrf-vga-gain=<int>                   Set VGA (Baseband) gain in dB. (Optional, Default: 0)
+    --hackrf-amp-enable                       Enable the front-end RF amplifier (+14 dB).
+
+SDRplay Input (sdrplay)
+    --sdrplay-bandwidth=<flt>                 Set analog bandwidth in Hz. (Optional, Default: 1.536e6)
+    --sdrplay-device-index=<int>              Select specific SDRplay device by index (0-indexed). (Default: 0)
+    --sdrplay-lna-state=<int>                 Set LNA state (0=min gain). Disables AGC.
+    --sdrplay-if-gain=<int>                   Set IF gain in dB (fine gain, e.g., -20, -35, -59). (Default: -50 if a manual LNA state is specified.) Disables AGC.
+    --sdrplay-lna-state-target=<flt>          Target a percentage (0-100) of the maximum LNA state. Automatically rounds down to the nearest LNA state.
+    --sdrplay-lna-round-up                    Force LNA state target to round UP instead of down.
+    --sdrplay-antenna=<str>                   Select antenna port (device-specific).
+    --sdrplay-notch-fm                        Enable FM Broadcast Notch Filter.
+    --sdrplay-notch-dab                       Enable DAB Broadcast Notch Filter.
+    --sdrplay-notch-am                        Enable MW/AM Notch Filter (RSPduo Tuner A only).
+
+HydraSDR Input (hydrasdr)
+    --hydrasdr-gain-mode=<str>                Gain mode: 'linearity', 'sensitivity', or 'manual'. (Default: AGC)
+    --hydrasdr-gain-value=<int>               Gain value for linearity/sensitivity modes (0-21). (Default: 10)
+    --hydrasdr-lna-gain=<int>                 Manual LNA gain (0-14). Implies manual mode. (Default: 5)
+    --hydrasdr-mixer-gain=<int>               Manual Mixer gain (0-15). Implies manual mode. (Default: 5)
+    --hydrasdr-vga-gain=<int>                 Manual VGA gain (0-15). Implies manual mode. (Default: 5)
+    --hydrasdr-sample-format=<str>            Sample format: 'cf32' or 'cs16'. (Default: cs16)
+    --hydrasdr-serial=<str>                   Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
+    --hydrasdr-packing                        Enable bit-packing mode (12-bit samples).
+
+Airspy HF+ Input (airspyhf)
+    --airspyhf-agc=<str>                      AGC mode: 'off', 'low', or 'high'. (Default: high)
+    --airspyhf-attn=<flt>                     Manual attenuation in dB (0 to 48, 6 dB steps). Implies --airspyhf-agc off.
+    --airspyhf-preamp                         Enable LNA/PreAmp.
+    --airspyhf-serial=<str>                   Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
+    --airspyhf-no-lib-dsp                     Disable library DSP processing (IQ correction, DC removal, etc).
+
+Airspy Input (airspy)
+    --airspy-gain-mode=<str>                  Gain mode: 'linearity', 'sensitivity', or 'manual'. (Default: AGC)
+    --airspy-gain-value=<int>                 Gain value for linearity/sensitivity modes (0-21). (Default: 10)
+    --airspy-lna-gain=<int>                   Manual LNA gain (0-14). Implies manual mode. (Default: 5)
+    --airspy-mixer-gain=<int>                 Manual Mixer gain (0-15). Implies manual mode. (Default: 5)
+    --airspy-vga-gain=<int>                   Manual VGA gain (0-15). Implies manual mode. (Default: 5)
+    --airspy-sample-format=<str>              Sample format: 'cf32' or 'cs16'. (Default: cs16)
+    --airspy-serial=<str>                     Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
+    --airspy-packing                          Enable bit-packing mode (12-bit samples).
+
+RTL-SDR Input (rtlsdr)
+    --rtlsdr-device-index=<int>               Select specific RTL-SDR device by index (0-indexed). (Default: 0)
+    --rtlsdr-gain=<flt>                       Set manual tuner gain in dB (e.g., 0, 28.0, 49.6). Disables AGC.
+    --rtlsdr-ppm=<int>                        Set frequency correction in parts-per-million. Overrides a PPM value in the serial. (Optional, Default: 0)
+    --rtlsdr-direct-sampling=<int>            Enable direct sampling mode for HF reception (1=I-branch, 2=Q-branch)
+
+SpyServer Client Input (spyserver-client)
+    --spyserver-client-host=<str>             Hostname or IP of the spyserver instance (Required).
+    --spyserver-client-port=<int>             Port number of the spyserver instance (Required).
+    --spyserver-client-gain=<int>             Set manual gain. Disables AGC. (Ignored on servers without gain control)
+    --spyserver-client-sample-format=<str>    Select sample format {cu8|cs16|cs24|cf32}. Default is cu8.
+
+WFM Output (wfm)
+    --wfm-de-emphasis-time=<flt>              Set FM de-emphasis time constant in microseconds (default: 75.0).
+    --wfm-gain=<flt>                          Set audio output gain (linear).
+    --wfm-force-stereo                        Force stereo decoding regardless of signal quality.
+    --wfm-force-mono                          Force mono output.
+    --wfm-raw-mpx-stdout                      Pipe raw MPX data (S16 Mono) to stdout while playing audio.
+    --wfm-no-rds                              Disable RDS decoding (Enabled by default).
+    --wfm-rds                                 Use World RDS standard (Default is US RBDS).
+
+NOAAWX Output (noaawx)
+    --noaawx-gain=<flt>                       Audio gain (default: 1.0)
+    --noaawx-no-nfm                           Bypass FM Demodulator and process input as direct audio.
+    --noaawx-no-alert-tone                    Disable the alert tone on SAME alert received.
+    --noaawx-standby                          Mute audio until a SAME alert is received, then mute again after EOM.
+
+NFM Output (nfm)
+    --nfm-gain=<flt>                          Audio gain (default: 1.0)
+    --nfm-squelch=<flt>                       Squelch SNR threshold in dB (default: 10.0)
+    --nfm-narrow                              Enable Narrow mode (2.5kHz dev). Default is Standard (5kHz dev).
+    --nfm-no-squelch                          Disable squelch (force open audio)
+    --nfm-no-discriminator-filter             Disable the discriminator filter.
+
+AM Output (am)
+    --am-gain=<flt>                           Set audio output gain (linear).
+    --am-cutoff=<flt>                         Set audio lowpass filter cutoff in Hz (default: 5000).
+    --am-envelope                             Disable Synchronous AM (PLL) and use Magnitude Envelope Detection.
+
+I/Q Correction Options
+    --iq-correction                           (Optional) Enable automatic I/Q imbalance correction.
 
 Filtering Options (Chain up to 5 by combining options or adding suffixes -2, -3, etc. e.g., --lowpass --stopband --lowpass-2 --pass-range --pass-range-2)
     --lowpass=<flt>                           Isolate signal at DC. Keeps freqs from -<hz> to +<hz>.
@@ -213,148 +347,14 @@ Filter Implementation Options
     --filter-type=<str>                       Set filter implementation {fir|fft}. (Default: auto).
     --filter-fft-size=<int>                   Set FFT size for 'fft' filter type. Must be a power of 2.
 
-AGC Options
-    --baseband-agc                            Enable automatic gain control on the baseband signal before demodulation.
-    --baseband-agc-target=<flt>               AGC target magnitude (0.0 - 1.0). (Default: 0.12)
-    --output-agc                              Enable automatic gain control on the output signal before saving.
-    --output-agc-target=<flt>                 AGC target magnitude (0.0 - 1.0). (Default: 0.12)
-
-WAV Input (wav)
-    --wav-center-target-freq=<flt>            Shift signal to a new target center frequency (e.g., 97.3e6)
-    --wav-read-split-files                    Enable sequential reading of split WAV files.
-    --wav-repeat                              Loop the WAV input file or sequence.
-
-Raw File Input (rawfile)
-    --rawfile-input-sample-rate=<flt>         (Required) The sample rate of the RAW input file.
-    --rawfile-input-sample-format=<str>       (Required) The sample format of the RAW input file.
-    --rawfile-repeat                          Loop the RAW input file.
-
-Standard Input (stdin)
-    --stdin-input-sample-rate=<flt>           (Required) The sample rate of the stdin stream in Hz.
-    --stdin-input-sample-format=<str>         (Required) The sample format of the stdin stream.
-
-RTL-SDR Input (rtlsdr)
-    --rtlsdr-device-index=<int>               Select specific RTL-SDR device by index (0-indexed). (Default: 0)
-    --rtlsdr-gain=<flt>                       Set manual tuner gain in dB (e.g., 28.0, 49.6). Disables AGC.
-    --rtlsdr-ppm=<int>                        Set frequency correction in parts-per-million. (Optional, Default: 0)
-    --rtlsdr-direct-sampling=<int>            Enable direct sampling mode for HF reception (1=I-branch, 2=Q-branch)
-
-SDRplay Input (sdrplay)
-    --sdrplay-bandwidth=<flt>                 Set analog bandwidth in Hz. (Optional, Default: 1.536e6)
-    --sdrplay-device-index=<int>              Select specific SDRplay device by index (0-indexed). (Default: 0)
-    --sdrplay-lna-state=<int>                 Set LNA state (0=min gain). Disables AGC.
-    --sdrplay-if-gain=<int>                   Set IF gain in dB (fine gain, e.g., -20, -35, -59). (Default: -50 if a manual LNA state is specified.) Disables AGC.
-    --sdrplay-lna-state-target=<flt>          Target a percentage (0-100) of the maximum LNA state. Automatically rounds down to the nearest LNA state.
-    --sdrplay-lna-round-up                    Force LNA state target to round UP instead of down.
-    --sdrplay-antenna=<str>                   Select antenna port (device-specific).
-    --sdrplay-notch-fm                        Enable FM Broadcast Notch Filter.
-    --sdrplay-notch-dab                       Enable DAB Broadcast Notch Filter.
-    --sdrplay-notch-am                        Enable MW/AM Notch Filter (RSPduo Tuner A only).
-
-HackRF Input (hackrf)
-    --hackrf-lna-gain=<int>                   Set LNA (IF) gain in dB. (Optional, Default: 16)
-    --hackrf-vga-gain=<int>                   Set VGA (Baseband) gain in dB. (Optional, Default: 0)
-    --hackrf-amp-enable                       Enable the front-end RF amplifier (+14 dB).
-
-Airspy Input (airspy)
-    --airspy-gain-mode=<str>                  Gain mode: 'linearity', 'sensitivity', or 'manual'. (Default: AGC)
-    --airspy-gain-value=<int>                 Gain value for linearity/sensitivity modes (0-21). (Default: 10)
-    --airspy-lna-gain=<int>                   Manual LNA gain (0-14). Only with manual mode. (Default: 5)
-    --airspy-mixer-gain=<int>                 Manual Mixer gain (0-15). Only with manual mode. (Default: 5)
-    --airspy-vga-gain=<int>                   Manual VGA gain (0-15). Only with manual mode. (Default: 5)
-    --airspy-sample-format=<str>              Sample format: 'cf32' or 'cs16'. (Default: cs16)
-    --airspy-serial=<int>                     Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
-    --airspy-packing                          Enable bit-packing mode (12-bit samples).
-
-Airspy HF+ Input (airspyhf)
-    --airspyhf-agc=<str>                      AGC mode: 'off', 'low', or 'high'. (Default: high)
-    --airspyhf-attn=<flt>                     Attenuation in dB (0.0 to 48.0). (Default: 0.0)
-    --airspyhf-preamp                         Enable LNA/PreAmp.
-    --airspyhf-serial=<int>                   Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
-    --airspyhf-no-lib-dsp                     Disable library DSP processing (IQ correction, DC removal, etc).
-
-HydraSDR Input (hydrasdr)
-    --hydrasdr-gain-mode=<str>                Gain mode: 'linearity', 'sensitivity', or 'manual'. (Default: AGC)
-    --hydrasdr-gain-value=<int>               Gain value for linearity/sensitivity modes (0-21). (Default: 10)
-    --hydrasdr-lna-gain=<int>                 Manual LNA gain (0-14). Only with manual mode. (Default: 5)
-    --hydrasdr-mixer-gain=<int>               Manual Mixer gain (0-15). Only with manual mode. (Default: 5)
-    --hydrasdr-vga-gain=<int>                 Manual VGA gain (0-15). Only with manual mode. (Default: 5)
-    --hydrasdr-sample-format=<str>            Sample format: 'cf32' or 'cs16'. (Default: cs16)
-    --hydrasdr-serial=<int>                   Select device by serial number (hex, e.g., 0x123456789ABCDEF0).
-    --hydrasdr-packing                        Enable bit-packing mode (12-bit samples).
-
-BladeRF Input (bladerf)
-    --bladerf-device-index=<int>              Select specific BladeRF device by index (0-indexed). (Default: 0)
-    --bladerf-load-fpga=<str>                 Load an FPGA bitstream from the specified file.
-    --bladerf-bandwidth=<flt>                 Set analog bandwidth in Hz. (Not applicable in 8-bit high-speed mode)
-    --bladerf-gain=<int>                      Set overall manual gain in dB. Disables AGC.
-    --bladerf-channel=<int>                   For BladeRF 2.0: Select RX channel 0 (RXA) or 1 (RXB). (Default: 0)
-    --bladerf-bit-depth=<int>                 Set capture bit depth {8|12}. 8-bit mode is for BladeRF 2.0 only. (Default: 12, auto-switches to 8 for rates > 61.44 MHz on BladeRF 2.0)
-
-SpyServer Client Input (spyserver-client)
-    --spyserver-client-host=<str>             Hostname or IP of the spyserver instance (Required).
-    --spyserver-client-port=<int>             Port number of the spyserver instance (Required).
-    --spyserver-client-gain=<int>             Set manual gain. Disables AGC. (Ignored on servers without gain control)
-    --spyserver-client-sample-format=<str>    Select sample format {cu8|cs16|cs24|cf32}. Default is cu8.
-
-RAW File Output (rawfile)
-
-    (No module-specific options)
-
-WAV Output (wav)
-
-    (No module-specific options)
-
-WAV RF64 Output (wav-rf64)
-
-    (No module-specific options)
-
-Standard Output (stdout)
-
-    (No module-specific options)
-
-Direct Pipe Output (directpipe)
-
-    (Pure data pipe bypassing stdio
-     Route with '10>' or '10> >(...)')
-
-    (No module-specific options)
+Hybrid WFM + HD Radio Output (wfmhd)
+    --wfmhd-program=<int>                     Initial HD program/subchannel (0-7, default: 0 = HD1). Press 0-7 live to switch.
+    --wfmhd-aas-dir=<str>                     Directory to dump HD Radio AAS files (logos, maps, etc).
 
 NRSC5 Output (nrsc5)
     --nrsc5-band=<str>                        Set radio band {fm|am}. (Default: auto-detected)
     --nrsc5-program=<int>                     Select initial HD program/subchannel (0-7). (Required) Press keys 0-7 during playback to switch.
     --nrsc5-aas-dir=<str>                     Directory to dump AAS files (logos, maps, etc).
-
-WFM Output (wfm)
-    --wfm-de-emphasis-time=<flt>              Set FM de-emphasis time constant in microseconds (default: 75.0).
-    --wfm-gain=<flt>                          Set audio output gain (linear).
-    --wfm-force-stereo                        Force stereo decoding regardless of signal quality.
-    --wfm-force-mono                          Force mono output.
-    --wfm-raw-mpx-stdout                      Pipe raw MPX data (S16 Mono) to stdout while playing audio.
-    --wfm-no-rds                              Disable RDS decoding (Enabled by default).
-    --wfm-rds                                 Use World RDS standard (Default is US RBDS).
-
-NFM Output (nfm)
-    --nfm-gain=<flt>                          Audio gain (default: 1.0)
-    --nfm-squelch=<flt>                       Squelch SNR threshold in dB (default: 10.0)
-    --nfm-narrow                              Enable Narrow mode (2.5kHz dev). Default is Standard (5kHz dev).
-    --nfm-no-squelch                          Disable squelch (force open audio)
-    --nfm-no-discriminator-filter             Disable the discriminator filter.
-
-NOAAWX Output (noaawx)
-    --noaawx-gain=<flt>                       Audio gain (default: 1.0)
-    --noaawx-no-nfm                           Bypass FM Demodulator and process input as direct audio.
-    --noaawx-no-alert-tone                    Disable the alert tone on SAME alert received.
-    --noaawx-standby                          Mute audio until a SAME alert is received, then mute again after EOM.
-
-AM Output (am)
-    --am-gain=<flt>                           Set audio output gain (linear).
-    --am-cutoff=<flt>                         Set audio lowpass filter cutoff in Hz (default: 5000).
-    --am-envelope                             Disable Synchronous AM (PLL) and use Magnitude Envelope Detection.
-
-Available Presets
-    nrsc5-usb                                 Isolates the Upper Sideband (USB) of an HD Radio signal.
-    nrsc5-lsb                                 Isolates the Lower Sideband (LSB) of an HD Radio signal.
 
 Help & Version
     -v, --version                             show program's version number and exit
