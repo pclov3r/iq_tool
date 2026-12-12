@@ -166,4 +166,15 @@ bool utility_prompt_for_overwrite(const char *path_for_messages);
 bool utility_verify_output_path(const struct AppConfig *config,
                                 const char *out_path_utf8);
 
+struct argparse;
+struct argparse_option;
+
+/**
+ * @brief argparse callback recording that an option appeared on the command
+ * line, so 0 or the default value can be requested explicitly. The option's
+ * `data` must point to a bool.
+ */
+int utility_mark_option_provided(struct argparse *self,
+                                 const struct argparse_option *option);
+
 #endif // UTILITIES_H_

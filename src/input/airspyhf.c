@@ -17,6 +17,7 @@
 #include "utilities.h"
 #include "wait_event.h"
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,7 +58,7 @@ static void input_airspyhf_set_default_config(AppConfig *config) {
 static const struct argparse_option input_airspyhf_cli_options[] = {
         OPT_GROUP("Airspy HF+ Input (airspyhf)"),
         OPT_STRING(0, "airspyhf-agc", &s_airspyhf_config.agc_mode, "AGC mode: 'off', 'low', or 'high'. (Default: high)", NULL, 0, 0),
-        OPT_FLOAT(0, "airspyhf-attn", &s_airspyhf_config.attenuation, "Attenuation in dB (0.0 to 48.0). (Default: 0.0)", NULL, 0, 0),
+        OPT_FLOAT(0, "airspyhf-attn", &s_airspyhf_config.attenuation, "Manual attenuation in dB (0 to 48, 6 dB steps). Implies --airspyhf-agc off.", utility_mark_option_provided, (intptr_t)&s_airspyhf_config.attenuation_provided, 0),
         OPT_BOOLEAN(0, "airspyhf-preamp", &s_airspyhf_config.preamp_enabled, "Enable LNA/PreAmp.", NULL, 0, 0),
         OPT_STRING(0, "airspyhf-serial", &s_airspyhf_config.serial_str, "Select device by serial number (hex, e.g., 0x123456789ABCDEF0).", NULL, 0, 0),
         OPT_BOOLEAN( 0, "airspyhf-no-lib-dsp", &s_airspyhf_config.lib_dsp_disabled, "Disable library DSP processing (IQ correction, DC removal, etc).", NULL, 0, 0),
@@ -102,13 +103,17 @@ static bool input_airspyhf_validate_options(AppContext *app) {
   }
 
   // Attenuation Validation
-  if (s_airspyhf_config.attenuation != 0.0f) {
-    s_airspyhf_config.attenuation_provided = true;
-    if (s_airspyhf_config.attenuation < 0.0f ||
-        s_airspyhf_config.attenuation > 48.0f) {
+  if (s_airspyhf_config.attenuation_provided) {
+    if (!(s_airspyhf_config.attenuation >= 0.0f &&
+          s_airspyhf_config.attenuation <= 48.0f)) {
       log_error("Invalid --airspyhf-attn %.1f. Must be between 0.0 and 48.0.",
                 s_airspyhf_config.attenuation);
       return false;
+    }
+    // Manual attenuation only applies with the AGC off
+    if (!s_airspyhf_config.agc_mode_provided) {
+      s_airspyhf_config.agc_mode = "off";
+      s_airspyhf_config.agc_mode_provided = true;
     }
   }
 
@@ -349,9 +354,13 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
         log_error("airspyhf_set_hf_agc() failed: %d", result);
         goto cleanup;
       }
-      // Set manual attenuation
-      result = airspyhf_set_hf_att(
-          private_data->dev, (uint8_t)(s_airspyhf_config.attenuation / 6.0f));
+      // Attenuation is set in 6 dB steps
+      uint8_t attenuation_step =
+          (uint8_t)lroundf(s_airspyhf_config.attenuation / 6.0f);
+      if (fabsf(attenuation_step * 6.0f - s_airspyhf_config.attenuation) > 0.01f)
+        log_info("Attenuation %.1f dB rounded to %u dB (6 dB steps).",
+                 s_airspyhf_config.attenuation, attenuation_step * 6U);
+      result = airspyhf_set_hf_att(private_data->dev, attenuation_step);
       if (result != AIRSPYHF_SUCCESS) {
         log_error("airspyhf_set_hf_att() failed: %d", result);
         goto cleanup;

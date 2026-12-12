@@ -201,12 +201,11 @@ extern atomic_bool g_console_mutex_initialized;
 static struct {
   int device_index;
   int lna_state;
-  int sdrplay_lna_state_arg;
   bool lna_state_provided;
   int if_gain_db;
   bool if_gain_db_provided;
-  int sdrplay_if_gain_db_arg;
   float lna_state_target;
+  bool lna_state_target_provided;
   bool lna_round_up;
   char *antenna_port_name;
   double bandwidth_hz;
@@ -233,9 +232,9 @@ static void input_sdrplay_set_default_config(AppConfig *config) {
   config->input_sample_rate_hz = SDRPLAY_DEFAULT_SAMPLE_RATE_HZ;
   s_sdrplay_config.bandwidth_hz = SDRPLAY_DEFAULT_BANDWIDTH_HZ;
   s_sdrplay_config.sdrplay_bandwidth_hz_arg = 0.0f;
-  s_sdrplay_config.sdrplay_lna_state_arg = -1;
-  s_sdrplay_config.sdrplay_if_gain_db_arg = 1;
-  s_sdrplay_config.lna_state_target = -1.0f;
+  s_sdrplay_config.lna_state = 0;
+  s_sdrplay_config.if_gain_db = SDRPLAY_DEFAULT_IF_GAIN_DB;
+  s_sdrplay_config.lna_state_target = -1.0f; // < 0: no target requested
   s_sdrplay_config.lna_round_up = false;
   s_sdrplay_config.notch_fm = false;
   s_sdrplay_config.notch_dab = false;
@@ -247,9 +246,9 @@ static const struct argparse_option input_sdrplay_cli_options[] = {
         OPT_GROUP("SDRplay Input (sdrplay)"),
         OPT_FLOAT( 0, "sdrplay-bandwidth", &s_sdrplay_config.sdrplay_bandwidth_hz_arg, "Set analog bandwidth in Hz. (Optional, Default: 1.536e6)", NULL, 0, 0),
         OPT_INTEGER( 0, "sdrplay-device-index", &s_sdrplay_config.device_index, "Select specific SDRplay device by index (0-indexed). (Default: 0)", NULL, 0, 0),
-        OPT_INTEGER(0, "sdrplay-lna-state", &s_sdrplay_config.sdrplay_lna_state_arg, "Set LNA state (0=min gain). Disables AGC.", NULL, 0, 0),
-        OPT_INTEGER(0, "sdrplay-if-gain", &s_sdrplay_config.sdrplay_if_gain_db_arg, "Set IF gain in dB (fine gain, e.g., -20, -35, -59). (Default: " "-50 if a manual LNA state is specified.) Disables AGC.", NULL, 0, 0),
-        OPT_FLOAT(0, "sdrplay-lna-state-target", &s_sdrplay_config.lna_state_target, "Target a percentage (0-100) of the maximum LNA state. " "Automatically rounds down to the nearest LNA state.", NULL, 0, 0),
+        OPT_INTEGER(0, "sdrplay-lna-state", &s_sdrplay_config.lna_state, "Set LNA state (0=min gain). Disables AGC.", utility_mark_option_provided, (intptr_t)&s_sdrplay_config.lna_state_provided, 0),
+        OPT_INTEGER(0, "sdrplay-if-gain", &s_sdrplay_config.if_gain_db, "Set IF gain in dB (fine gain, e.g., -20, -35, -59). (Default: " "-50 if a manual LNA state is specified.) Disables AGC.", utility_mark_option_provided, (intptr_t)&s_sdrplay_config.if_gain_db_provided, 0),
+        OPT_FLOAT(0, "sdrplay-lna-state-target", &s_sdrplay_config.lna_state_target, "Target a percentage (0-100) of the maximum LNA state. " "Automatically rounds down to the nearest LNA state.", utility_mark_option_provided, (intptr_t)&s_sdrplay_config.lna_state_target_provided, 0),
         OPT_BOOLEAN(0, "sdrplay-lna-round-up", &s_sdrplay_config.lna_round_up, "Force LNA state target to round UP instead of down.", NULL, 0, 0),
         OPT_STRING(0, "sdrplay-antenna", &s_sdrplay_config.antenna_port_name, "Select antenna port (device-specific).", NULL, 0, 0),
     // Notch Filter Options
@@ -282,41 +281,31 @@ static bool input_sdrplay_validate_generic_options(const AppConfig *config) {
 
 static bool input_sdrplay_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
-  if (s_sdrplay_config.lna_state_target >= 0.0f &&
-      s_sdrplay_config.sdrplay_lna_state_arg != -1) {
+  if (s_sdrplay_config.lna_state_target_provided &&
+      s_sdrplay_config.lna_state_provided) {
     log_error("Cannot specify both --sdrplay-lna-state and "
               "--sdrplay-lna-state-target.");
     return false;
   }
-  if (s_sdrplay_config.lna_state_target >= 0.0f) {
-    if (s_sdrplay_config.lna_state_target > 100.0f) {
+  if (s_sdrplay_config.lna_state_target_provided) {
+    if (!(s_sdrplay_config.lna_state_target >= 0.0f &&
+          s_sdrplay_config.lna_state_target <= 100.0f)) {
       log_error("Invalid value for --sdrplay-lna-state-target. Must be between "
                 "0 and 100.");
       return false;
     }
+    // Manual LNA; the state is resolved from the target in initialize()
     s_sdrplay_config.lna_state_provided = true;
-  } else if (s_sdrplay_config.sdrplay_lna_state_arg != -1) {
-    if (s_sdrplay_config.sdrplay_lna_state_arg < 0) {
-      log_error("Invalid value for --sdrplay-lna-state. Must be >= 0.");
-      return false;
-    }
-    s_sdrplay_config.lna_state = s_sdrplay_config.sdrplay_lna_state_arg;
-    s_sdrplay_config.lna_state_provided = true;
-  } else {
-    s_sdrplay_config.lna_state = 0; // Ensure default is 0 if not provided
+  } else if (s_sdrplay_config.lna_state_provided &&
+             s_sdrplay_config.lna_state < 0) {
+    log_error("Invalid value for --sdrplay-lna-state. Must be >= 0.");
+    return false;
   }
 
-  if (s_sdrplay_config.sdrplay_if_gain_db_arg != 1) {
-    if (s_sdrplay_config.sdrplay_if_gain_db_arg > 0 ||
-        s_sdrplay_config.sdrplay_if_gain_db_arg < -59) {
-      log_error(
-          "Invalid value for --sdrplay-if-gain. Must be between -59 and 0.");
-      return false;
-    }
-    s_sdrplay_config.if_gain_db = s_sdrplay_config.sdrplay_if_gain_db_arg;
-    s_sdrplay_config.if_gain_db_provided = true;
-  } else {
-    s_sdrplay_config.if_gain_db = SDRPLAY_DEFAULT_IF_GAIN_DB;
+  if (s_sdrplay_config.if_gain_db_provided &&
+      (s_sdrplay_config.if_gain_db > 0 || s_sdrplay_config.if_gain_db < -59)) {
+    log_error("Invalid value for --sdrplay-if-gain. Must be between -59 and 0.");
+    return false;
   }
 
   if (s_sdrplay_config.sdrplay_bandwidth_hz_arg != 0.0f) {

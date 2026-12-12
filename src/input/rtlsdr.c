@@ -16,6 +16,7 @@
 #include "signal_handler.h"
 #include "utilities.h"
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -58,8 +59,8 @@ static void input_rtlsdr_set_default_config(AppConfig *config) {
 static const struct argparse_option input_rtlsdr_cli_options[] = {
         OPT_GROUP("RTL-SDR Input (rtlsdr)"),
         OPT_INTEGER( 0, "rtlsdr-device-index", &s_rtlsdr_config.device_index, "Select specific RTL-SDR device by index (0-indexed). (Default: 0)", NULL, 0, 0),
-        OPT_FLOAT(0, "rtlsdr-gain", &s_rtlsdr_config.rtlsdr_gain_db_arg, "Set manual tuner gain in dB (e.g., 28.0, 49.6). Disables AGC.", NULL, 0, 0),
-        OPT_INTEGER( 0, "rtlsdr-ppm", &s_rtlsdr_config.ppm, "Set frequency correction in parts-per-million. (Optional, Default: 0)", NULL, 0, 0),
+        OPT_FLOAT(0, "rtlsdr-gain", &s_rtlsdr_config.rtlsdr_gain_db_arg, "Set manual tuner gain in dB (e.g., 0, 28.0, 49.6). Disables AGC.", utility_mark_option_provided, (intptr_t)&s_rtlsdr_config.gain_provided, 0),
+        OPT_INTEGER( 0, "rtlsdr-ppm", &s_rtlsdr_config.ppm, "Set frequency correction in parts-per-million. Overrides a PPM value in the serial. (Optional, Default: 0)", utility_mark_option_provided, (intptr_t)&s_rtlsdr_config.ppm_provided, 0),
         OPT_INTEGER( 0, "rtlsdr-direct-sampling", &s_rtlsdr_config.direct_sampling_mode, "Enable direct sampling mode for HF reception (1=I-branch, 2=Q-branch)", NULL, 0, 0),
 };
 // clang-format on
@@ -135,13 +136,10 @@ static bool input_rtlsdr_validate_generic_options(const AppConfig *config) {
 
 static bool input_rtlsdr_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
-  if (s_rtlsdr_config.rtlsdr_gain_db_arg != 0.0f) {
-    s_rtlsdr_config.gain = (int)(s_rtlsdr_config.rtlsdr_gain_db_arg * 10.0f);
-    s_rtlsdr_config.gain_provided = true;
-  }
-
-  if (s_rtlsdr_config.ppm != 0) {
-    s_rtlsdr_config.ppm_provided = true;
+  if (s_rtlsdr_config.gain_provided) {
+    // librtlsdr gains are in tenths of a dB
+    s_rtlsdr_config.gain =
+        (int)lroundf(s_rtlsdr_config.rtlsdr_gain_db_arg * 10.0f);
   }
 
   if (s_rtlsdr_config.direct_sampling_mode != 0) {

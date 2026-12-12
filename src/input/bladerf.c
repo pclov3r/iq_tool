@@ -206,7 +206,7 @@ static const struct argparse_option input_bladerf_cli_options[] = {
         OPT_INTEGER( 0, "bladerf-device-index", &s_bladerf_config.device_index, "Select specific BladeRF device by index (0-indexed). (Default: 0)", NULL, 0, 0),
         OPT_STRING(0, "bladerf-load-fpga", &s_bladerf_config.fpga_file_path, "Load an FPGA bitstream from the specified file.", NULL, 0, 0),
         OPT_FLOAT( 0, "bladerf-bandwidth", &s_bladerf_config.bladerf_bandwidth_hz_arg, "Set analog bandwidth in Hz. (Not applicable in 8-bit high-speed mode)", NULL, 0, 0),
-        OPT_INTEGER(0, "bladerf-gain", &s_bladerf_config.bladerf_gain_arg, "Set overall manual gain in dB. Disables AGC.", NULL, 0, 0),
+        OPT_INTEGER(0, "bladerf-gain", &s_bladerf_config.bladerf_gain_arg, "Set overall manual gain in dB. Disables AGC.", utility_mark_option_provided, (intptr_t)&s_bladerf_config.gain_provided, 0),
         OPT_INTEGER( 0, "bladerf-channel", &s_bladerf_config.channel, "For BladeRF 2.0: Select RX channel 0 (RXA) or 1 (RXB). (Default: 0)", NULL, 0, 0),
         OPT_INTEGER(0, "bladerf-bit-depth", &s_bladerf_config.bit_depth_arg, "Set capture bit depth {8|12}. 8-bit mode is for BladeRF 2.0 " "only. (Default: 12, auto-switches to 8 for rates > 61.44 MHz " "on BladeRF 2.0)", NULL, 0, 0),
 };
@@ -247,9 +247,8 @@ static bool input_bladerf_validate_generic_options(const AppConfig *config) {
 
 static bool input_bladerf_validate_options(AppContext *app) {
   AppConfig *config = app ? (AppConfig *)app->config : NULL;
-  if (s_bladerf_config.bladerf_gain_arg != 0) {
-    s_bladerf_config.gain = (int)s_bladerf_config.bladerf_gain_arg;
-    s_bladerf_config.gain_provided = true;
+  if (s_bladerf_config.gain_provided) {
+    s_bladerf_config.gain = s_bladerf_config.bladerf_gain_arg;
   }
 
   if (s_bladerf_config.bladerf_bandwidth_hz_arg != 0.0f) {

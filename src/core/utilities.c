@@ -5,6 +5,7 @@
 
 #include "utilities.h"
 #include "app_context.h"
+#include "argparse.h"
 #include "log.h"
 #include "mem_arena.h"
 #include "platform.h"
@@ -157,4 +158,11 @@ bool utility_verify_output_path(const AppConfig *config,
   }
 
   return true;
+}
+
+int utility_mark_option_provided(struct argparse *self,
+                                 const struct argparse_option *option) {
+  (void)self;
+  *(bool *)option->data = true;
+  return 0;
 }

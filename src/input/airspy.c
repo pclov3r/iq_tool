@@ -60,16 +60,12 @@ static struct {
   bool gain_mode_provided;
   int gain_value;
   bool gain_value_provided;
-  int airspy_gain_value_arg;
   int lna_gain;
   bool lna_gain_provided;
-  int airspy_lna_gain_arg;
   int mixer_gain;
   bool mixer_gain_provided;
-  int airspy_mixer_gain_arg;
   int vga_gain;
   bool vga_gain_provided;
-  int airspy_vga_gain_arg;
   char *sample_format;
   bool sample_format_provided;
   char *serial_str;
@@ -88,23 +84,19 @@ typedef struct {
 static void input_airspy_set_default_config(AppConfig *config) {
   config->input_sample_rate_hz = AIRSPY_DEFAULT_SAMPLE_RATE;
   s_airspy_config.gain_value = AIRSPY_DEFAULT_GAIN_VALUE;
-  s_airspy_config.airspy_gain_value_arg = AIRSPY_DEFAULT_GAIN_VALUE;
   s_airspy_config.lna_gain = AIRSPY_DEFAULT_LNA_GAIN;
-  s_airspy_config.airspy_lna_gain_arg = AIRSPY_DEFAULT_LNA_GAIN;
   s_airspy_config.mixer_gain = AIRSPY_DEFAULT_MIXER_GAIN;
-  s_airspy_config.airspy_mixer_gain_arg = AIRSPY_DEFAULT_MIXER_GAIN;
   s_airspy_config.vga_gain = AIRSPY_DEFAULT_VGA_GAIN;
-  s_airspy_config.airspy_vga_gain_arg = AIRSPY_DEFAULT_VGA_GAIN;
 }
 
 // clang-format off
 static const struct argparse_option input_airspy_cli_options[] = {
         OPT_GROUP("Airspy Input (airspy)"),
         OPT_STRING( 0, "airspy-gain-mode", &s_airspy_config.gain_mode, "Gain mode: 'linearity', 'sensitivity', or 'manual'. (Default: AGC)", NULL, 0, 0),
-        OPT_INTEGER( 0, "airspy-gain-value", &s_airspy_config.airspy_gain_value_arg, "Gain value for linearity/sensitivity modes (0-21). (Default: 10)", NULL, 0, 0),
-        OPT_INTEGER(0, "airspy-lna-gain", &s_airspy_config.airspy_lna_gain_arg, "Manual LNA gain (0-14). Only with manual mode. (Default: 5)", NULL, 0, 0),
-        OPT_INTEGER(0, "airspy-mixer-gain", &s_airspy_config.airspy_mixer_gain_arg, "Manual Mixer gain (0-15). Only with manual mode. (Default: 5)", NULL, 0, 0),
-        OPT_INTEGER(0, "airspy-vga-gain", &s_airspy_config.airspy_vga_gain_arg, "Manual VGA gain (0-15). Only with manual mode. (Default: 5)", NULL, 0, 0),
+        OPT_INTEGER( 0, "airspy-gain-value", &s_airspy_config.gain_value, "Gain value for linearity/sensitivity modes (0-21). (Default: 10)", utility_mark_option_provided, (intptr_t)&s_airspy_config.gain_value_provided, 0),
+        OPT_INTEGER(0, "airspy-lna-gain", &s_airspy_config.lna_gain, "Manual LNA gain (0-14). Implies manual mode. (Default: 5)", utility_mark_option_provided, (intptr_t)&s_airspy_config.lna_gain_provided, 0),
+        OPT_INTEGER(0, "airspy-mixer-gain", &s_airspy_config.mixer_gain, "Manual Mixer gain (0-15). Implies manual mode. (Default: 5)", utility_mark_option_provided, (intptr_t)&s_airspy_config.mixer_gain_provided, 0),
+        OPT_INTEGER(0, "airspy-vga-gain", &s_airspy_config.vga_gain, "Manual VGA gain (0-15). Implies manual mode. (Default: 5)", utility_mark_option_provided, (intptr_t)&s_airspy_config.vga_gain_provided, 0),
         OPT_STRING(0, "airspy-sample-format", &s_airspy_config.sample_format, "Sample format: 'cf32' or 'cs16'. (Default: cs16)", NULL, 0, 0),
         OPT_STRING(0, "airspy-serial", &s_airspy_config.serial_str, "Select device by serial number (hex, e.g., 0x123456789ABCDEF0).", NULL, 0, 0),
         OPT_BOOLEAN(0, "airspy-packing", &s_airspy_config.packing_enabled, "Enable bit-packing mode (12-bit samples).", NULL, 0, 0),
@@ -147,52 +139,45 @@ static bool input_airspy_validate_options(AppContext *app) {
     }
   }
 
-  // Gain Value Validation
-  if (s_airspy_config.airspy_gain_value_arg != AIRSPY_DEFAULT_GAIN_VALUE) {
-    if (s_airspy_config.airspy_gain_value_arg < 0 ||
-        s_airspy_config.airspy_gain_value_arg > 21) {
-      log_error("Invalid --airspy-gain-value %d. Must be between 0 and 21.",
-                s_airspy_config.airspy_gain_value_arg);
-      return false;
-    }
-    s_airspy_config.gain_value = s_airspy_config.airspy_gain_value_arg;
-    s_airspy_config.gain_value_provided = true;
+  // Gain value validation (only for options given on the command line)
+  if (s_airspy_config.gain_value_provided &&
+      (s_airspy_config.gain_value < 0 || s_airspy_config.gain_value > 21)) {
+    log_error("Invalid --airspy-gain-value %d. Must be between 0 and 21.",
+              s_airspy_config.gain_value);
+    return false;
+  }
+  if (s_airspy_config.lna_gain_provided &&
+      (s_airspy_config.lna_gain < 0 || s_airspy_config.lna_gain > 14)) {
+    log_error("Invalid --airspy-lna-gain %d. Must be between 0 and 14.",
+              s_airspy_config.lna_gain);
+    return false;
+  }
+  if (s_airspy_config.mixer_gain_provided &&
+      (s_airspy_config.mixer_gain < 0 || s_airspy_config.mixer_gain > 15)) {
+    log_error("Invalid --airspy-mixer-gain %d. Must be between 0 and 15.",
+              s_airspy_config.mixer_gain);
+    return false;
+  }
+  if (s_airspy_config.vga_gain_provided &&
+      (s_airspy_config.vga_gain < 0 || s_airspy_config.vga_gain > 15)) {
+    log_error("Invalid --airspy-vga-gain %d. Must be between 0 and 15.",
+              s_airspy_config.vga_gain);
+    return false;
   }
 
-  // LNA Gain Validation
-  if (s_airspy_config.airspy_lna_gain_arg != AIRSPY_DEFAULT_LNA_GAIN) {
-    if (s_airspy_config.airspy_lna_gain_arg < 0 ||
-        s_airspy_config.airspy_lna_gain_arg > 14) {
-      log_error("Invalid --airspy-lna-gain %d. Must be between 0 and 14.",
-                s_airspy_config.airspy_lna_gain_arg);
-      return false;
-    }
-    s_airspy_config.lna_gain = s_airspy_config.airspy_lna_gain_arg;
-    s_airspy_config.lna_gain_provided = true;
+  // Stage gains only take effect in manual mode, so giving one selects it
+  if ((s_airspy_config.lna_gain_provided ||
+       s_airspy_config.mixer_gain_provided ||
+       s_airspy_config.vga_gain_provided) &&
+      !s_airspy_config.gain_mode_provided) {
+    s_airspy_config.gain_mode = "manual";
+    s_airspy_config.gain_mode_provided = true;
   }
-
-  // Mixer Gain Validation
-  if (s_airspy_config.airspy_mixer_gain_arg != AIRSPY_DEFAULT_MIXER_GAIN) {
-    if (s_airspy_config.airspy_mixer_gain_arg < 0 ||
-        s_airspy_config.airspy_mixer_gain_arg > 15) {
-      log_error("Invalid --airspy-mixer-gain %d. Must be between 0 and 15.",
-                s_airspy_config.airspy_mixer_gain_arg);
-      return false;
-    }
-    s_airspy_config.mixer_gain = s_airspy_config.airspy_mixer_gain_arg;
-    s_airspy_config.mixer_gain_provided = true;
-  }
-
-  // VGA Gain Validation
-  if (s_airspy_config.airspy_vga_gain_arg != AIRSPY_DEFAULT_VGA_GAIN) {
-    if (s_airspy_config.airspy_vga_gain_arg < 0 ||
-        s_airspy_config.airspy_vga_gain_arg > 15) {
-      log_error("Invalid --airspy-vga-gain %d. Must be between 0 and 15.",
-                s_airspy_config.airspy_vga_gain_arg);
-      return false;
-    }
-    s_airspy_config.vga_gain = s_airspy_config.airspy_vga_gain_arg;
-    s_airspy_config.vga_gain_provided = true;
+  if (s_airspy_config.gain_value_provided &&
+      !s_airspy_config.gain_mode_provided) {
+    log_error("--airspy-gain-value requires --airspy-gain-mode linearity or "
+              "sensitivity.");
+    return false;
   }
 
   // Sample Format Validation
