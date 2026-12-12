@@ -226,6 +226,7 @@ typedef struct {
   bool device_selected; // Tracks if SelectDevice was successful
   int16_t *interleave_buffer;
   atomic_int state;
+  const char *bias_t_status; // Summary text; NULL when Bias-T wasn't requested
 } SdrplayContext;
 
 static void input_sdrplay_set_default_config(AppConfig *config) {
@@ -602,8 +603,9 @@ static void input_sdrplay_get_summary_info(const ModuleContext *context,
     utility_add_summary_item(info, "AM Notch", "Enabled");
 
   utility_add_summary_item(info, "Bias-T", "%s",
-                           config->sdr_general.bias_t_enable ? "Enabled"
-                                                             : "Disabled");
+                           private_data->bias_t_status
+                               ? private_data->bias_t_status
+                               : "Disabled");
 }
 
 static bool input_sdrplay_initialize(ModuleContext *context) {
@@ -889,6 +891,36 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
   }
   if (config->sdr_general.bias_t_enable && !biast_request_handled) {
     log_warn("Bias-T is not supported on the detected device.");
+    private_data->bias_t_status = "Not supported";
+  } else if (config->sdr_general.bias_t_enable) {
+    // The Bias-T only powers one connector: antenna port B on the RSP2 and
+    // RSPdx, the Tuner 2 port on the RSPduo. It stays enabled as requested;
+    // the warning explains why an active antenna elsewhere gets no power.
+    private_data->bias_t_status = "Enabled";
+    const char *receive_port = NULL;
+    if (hwVer == SDRPLAY_RSP2_ID) {
+      if (hiz_port_selected)
+        receive_port = "the Hi-Z port";
+      else if (chParams->rsp2TunerParams.antennaSel !=
+               sdrplay_api_Rsp2_ANTENNA_B)
+        receive_port = "port A";
+    } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
+      if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_A)
+        receive_port = "port A";
+      else if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_C)
+        receive_port = "port C";
+    }
+    if (receive_port) {
+      log_warn("SDRplay: Bias-T only powers antenna port B, but this run "
+               "receives on %s. Use --sdrplay-antenna B for an active antenna.",
+               receive_port);
+      private_data->bias_t_status = "Enabled (port B, not the port in use)";
+    } else if (hwVer == SDRPLAY_RSPduo_ID &&
+               private_data->sdr_device->tuner != sdrplay_api_Tuner_B) {
+      log_warn("SDRplay: RSPduo Bias-T only powers the Tuner 2 port, but this "
+               "tool receives on Tuner 1.");
+      private_data->bias_t_status = "Enabled (Tuner 2, not the tuner in use)";
+    }
   }
 
   if (s_sdrplay_config.lna_state_provided ||
@@ -969,6 +1001,43 @@ cleanup:
 
 static void input_sdrplay_stop_sample_queue_push(ModuleContext *context);
 
+// initialize() sets biasTEnable before sdrplay_api_Init(), which the API spec
+// says is all that's needed. On real hardware the port stayed unpowered until
+// the value was sent again with sdrplay_api_Update() after Init, so it is
+// re-sent here; the spec allows Update() with an unchanged value.
+static void input_sdrplay_reapply_bias_t(SdrplayContext *private_data) {
+  sdrplay_api_ReasonForUpdateT reason = sdrplay_api_Update_None;
+  sdrplay_api_ReasonForUpdateExtension1T reason_ext1 =
+      sdrplay_api_Update_Ext1_None;
+  switch (private_data->sdr_device->hwVer) {
+  case SDRPLAY_RSP1A_ID:
+  case SDRPLAY_RSP1B_ID:
+    reason = sdrplay_api_Update_Rsp1a_BiasTControl;
+    break;
+  case SDRPLAY_RSP2_ID:
+    reason = sdrplay_api_Update_Rsp2_BiasTControl;
+    break;
+  case SDRPLAY_RSPduo_ID:
+    reason = sdrplay_api_Update_RspDuo_BiasTControl;
+    break;
+  case SDRPLAY_RSPdx_ID:
+  case SDRPLAY_RSPdxR2_ID:
+    reason_ext1 = sdrplay_api_Update_RspDx_BiasTControl;
+    break;
+  default:
+    return; // Not supported; initialize() already warned
+  }
+
+  log_info("Enabling Bias-T");
+  sdrplay_api_ErrT api_error =
+      sdrplay_api_Update(private_data->sdr_device->dev,
+                         private_data->sdr_device->tuner, reason, reason_ext1);
+  // Reception still works without it, so the stream keeps running
+  if (api_error != sdrplay_api_Success)
+    log_error("Failed to enable Bias-T: %s",
+              sdrplay_api_GetErrorString(api_error));
+}
+
 static void *input_sdrplay_push_samples_to_queue(ModuleContext *context,
                                                  QueueSamples queue_samples,
                                                  void *process_chain_context) {
@@ -988,52 +1057,9 @@ static void *input_sdrplay_push_samples_to_queue(ModuleContext *context,
 
   sdrplay_api_ErrT api_error =
       sdrplay_api_Init(private_data->sdr_device->dev, &cbFns, app);
-  if (api_error != sdrplay_api_Success)
-    driver_finish_streaming(&private_data->state);
-
-  // After a successful Init, explicitly apply the Bias-T setting if requested.
-  if (api_error == sdrplay_api_Success &&
-      app->config->sdr_general.bias_t_enable) {
-    log_info("Enabling Bias-T");
-    sdrplay_api_ReasonForUpdateT reasonForUpdate = sdrplay_api_Update_None;
-    sdrplay_api_ReasonForUpdateExtension1T reasonForUpdateExt1 =
-        sdrplay_api_Update_Ext1_None;
-    bool biast_request_handled = false; // Re-check if the device supports it
-
-    switch (private_data->sdr_device->hwVer) {
-    case SDRPLAY_RSP1A_ID:
-    case SDRPLAY_RSP1B_ID:
-      reasonForUpdate = sdrplay_api_Update_Rsp1a_BiasTControl;
-      biast_request_handled = true;
-      break;
-    case SDRPLAY_RSP2_ID:
-      reasonForUpdate = sdrplay_api_Update_Rsp2_BiasTControl;
-      biast_request_handled = true;
-      break;
-    case SDRPLAY_RSPduo_ID:
-      reasonForUpdate = sdrplay_api_Update_RspDuo_BiasTControl;
-      biast_request_handled = true;
-      break;
-    case SDRPLAY_RSPdx_ID:
-    case SDRPLAY_RSPdxR2_ID:
-      reasonForUpdateExt1 = sdrplay_api_Update_RspDx_BiasTControl;
-      biast_request_handled = true;
-      break;
-    }
-
-    if (biast_request_handled) {
-      api_error = sdrplay_api_Update(private_data->sdr_device->dev,
-                                     private_data->sdr_device->tuner,
-                                     reasonForUpdate, reasonForUpdateExt1);
-      if (api_error != sdrplay_api_Success) {
-        log_error("Failed to enable Bias-T: %s",
-                  sdrplay_api_GetErrorString(api_error));
-      }
-    }
-  }
-
   if (api_error != sdrplay_api_Success &&
       api_error != sdrplay_api_StopPending) {
+    driver_finish_streaming(&private_data->state);
     sdrplay_api_ErrorInfoT *errorInfo =
         sdrplay_api_GetLastError(private_data->sdr_device);
     char error_buffer[1536];
@@ -1046,42 +1072,39 @@ static void *input_sdrplay_push_samples_to_queue(ModuleContext *context,
                " - API Message: %s", errorInfo->message);
     }
     request_forceful_shutdown(error_buffer, app);
-  } else {
-    // Wait for the shutdown signal (Event-driven)
-    if (app->process_chain.shutdown_event) {
-      wait_event_wait(app->process_chain.shutdown_event);
-    }
+    return NULL;
   }
 
-  if (!is_shutdown_requested()) {
-    input_sdrplay_stop_sample_queue_push(context);
+  if (app->config->sdr_general.bias_t_enable)
+    input_sdrplay_reapply_bias_t(private_data);
+
+  // Wait for the shutdown signal (Event-driven)
+  if (app->process_chain.shutdown_event) {
+    wait_event_wait(app->process_chain.shutdown_event);
   }
 
-  driver_finish_streaming(&private_data->state);
+  // Stop here rather than in a callback: sdrplay_api_Uninit() shuts down the
+  // API threads that run our callbacks, and device errors request shutdown
+  // from those callbacks. The API's sample app stops the same way.
+  driver_stop_streaming(&private_data->state);
+  log_debug("Stopping SDRplay stream...");
+  api_error = sdrplay_api_Uninit(private_data->sdr_device->dev);
+  if (api_error != sdrplay_api_Success &&
+      api_error != sdrplay_api_StopPending &&
+      api_error != sdrplay_api_NotInitialised) {
+    log_error("Failed to uninitialize SDRplay device: %s",
+              sdrplay_api_GetErrorString(api_error));
+  }
   return NULL;
 }
 
+// May run on an API callback thread, so it only flags the stream; the
+// streaming thread calls sdrplay_api_Uninit() once shutdown_event wakes it.
 static void input_sdrplay_stop_sample_queue_push(ModuleContext *context) {
   AppContext *app = context ? context->app : NULL;
-  if (!app) {
-    return;
-  }
-  SdrplayContext *private_data =
-      (SdrplayContext *)app->module.input_private_data;
-  if (private_data && driver_stop_streaming(&private_data->state)) {
-    if (private_data->sdr_device) {
-      log_debug("Stopping SDRplay stream...");
-      sdrplay_api_ErrT api_error =
-          sdrplay_api_Uninit(private_data->sdr_device->dev);
-      // Ignore NotInitialised error, as it may happen during a race condition
-      // on shutdown
-      if (api_error != sdrplay_api_Success &&
-          api_error != sdrplay_api_StopPending &&
-          api_error != sdrplay_api_NotInitialised) {
-        log_error("Failed to uninitialize SDRplay device: %s",
-                  sdrplay_api_GetErrorString(api_error));
-      }
-    }
+  if (app && app->module.input_private_data) {
+    driver_stop_streaming(
+        &((SdrplayContext *)app->module.input_private_data)->state);
   }
 }
 
