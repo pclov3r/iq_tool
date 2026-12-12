@@ -531,12 +531,12 @@ static bool _parse_auxi_xml_expat(const unsigned char *chunk_data,
 }
 
 static struct {
-  float center_target_hz_arg;
+  double center_target_hz_arg;
   bool wav_read_split; // Locally scoped boolean, bypassing any global
                        // app_context edits
   bool wav_repeat;     // Locally scoped boolean
 } s_wav_config = {
-    .center_target_hz_arg = 0.0f, .wav_read_split = false, .wav_repeat = false};
+    .center_target_hz_arg = 0.0, .wav_read_split = false, .wav_repeat = false};
 
 static bool _probe_split_sequence(WavInputContext *wav_input,
                                   const AppConfig *config, AppContext *app,
@@ -590,6 +590,7 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
   if (!matched_pattern) {
     log_warn("No split-WAV pattern matched or files found. Running in "
              "single-file mode.");
+    wav_input->split_enabled = false;
     return true;
   }
 
@@ -625,6 +626,7 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
   if (file_count <= 1) {
     log_warn("Only 1 WAV file found in split sequence. Running in single-file "
              "mode.");
+    wav_input->split_enabled = false;
     return true;
   }
 
@@ -691,7 +693,7 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
 // clang-format off
 static const struct argparse_option wav_cli_options[] = {
         OPT_GROUP("WAV Input (wav)"),
-        OPT_FLOAT(0, "wav-center-target-freq", &s_wav_config.center_target_hz_arg, "Shift signal to a new target center frequency (e.g., 97.3e6)", NULL, 0, 0),
+        OPT_DOUBLE(0, "wav-center-target-freq", &s_wav_config.center_target_hz_arg, "Shift signal to a new target center frequency (e.g., 97.3e6)", NULL, 0, 0),
         OPT_BOOLEAN(0, "wav-read-split-files", &s_wav_config.wav_read_split, "Enable sequential reading of split WAV files.", NULL, 0, 0),
         OPT_BOOLEAN(0, "wav-repeat", &s_wav_config.wav_repeat, "Loop the WAV input file or sequence.", NULL, 0, 0),
 };
@@ -798,8 +800,8 @@ static bool input_wav_validate_options(AppContext *app) {
 
   if (private_data->sdr_metadata.center_freq_hz_present) {
     double resolved_center_freq_hz = private_data->sdr_metadata.center_freq_hz;
-    if (s_wav_config.center_target_hz_arg != 0.0f) {
-      resolved_center_freq_hz = (double)s_wav_config.center_target_hz_arg;
+    if (s_wav_config.center_target_hz_arg != 0.0) {
+      resolved_center_freq_hz = s_wav_config.center_target_hz_arg;
     }
     config->rf_freq_hz = resolved_center_freq_hz;
   }
@@ -846,8 +848,12 @@ static bool input_wav_initialize(ModuleContext *context) {
   if (!private_data->split_enabled) {
     app->module.input_info.frames = private_data->sfinfo.frames;
   }
+  if (private_data->repeat_enabled && app->module.input_info.frames <= 0) {
+    log_error("--wav-repeat: the input contains no samples to repeat.");
+    return false;
+  }
 
-  if (s_wav_config.center_target_hz_arg != 0.0f) {
+  if (s_wav_config.center_target_hz_arg != 0.0) {
     if (private_data->sfinfo.channels == 1) {
       log_error("--wav-center-target-freq can only be used with I/Q (complex) "
                 "WAV files.");
@@ -873,7 +879,7 @@ static bool input_wav_initialize(ModuleContext *context) {
       return false;
     }
 
-    double target_frequency_hz = (double)s_wav_config.center_target_hz_arg;
+    double target_frequency_hz = s_wav_config.center_target_hz_arg;
     app->dsp.nco_shift_hz =
         private_data->sdr_metadata.center_freq_hz - target_frequency_hz;
     ((AppConfig *)config)->rf_freq_hz = target_frequency_hz;
@@ -1107,19 +1113,11 @@ static void input_wav_get_summary_info(const ModuleContext *context,
         utility_format_size(input_file_size, size_buffer, sizeof(size_buffer)));
   }
 
-  const char *format_str;
-  switch (app->module.input_format) {
-  case CS16:
-    format_str = "16-bit Signed Complex PCM (cs16)";
-    break;
-  case CU8:
-    format_str = "8-bit Unsigned Complex PCM (cu8)";
-    break;
-  default:
-    format_str = "Unknown PCM";
-    break;
-  }
-  utility_add_summary_item(info, "Input Format", "%s", format_str);
+  const SampleFormatInfo *format_info =
+      get_format_info_by_enum(app->module.input_format);
+  utility_add_summary_item(info, "Input Format", "%s",
+                           format_info ? format_info->description_str
+                                       : "Unknown");
   utility_add_summary_item(info, "Input Sample Rate", "%.15g Hz",
                            config->input_sample_rate_hz);
 
