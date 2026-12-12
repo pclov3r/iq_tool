@@ -58,7 +58,7 @@
 // PI recovery below the decoding threshold. The PI is block 1 of every group, so summing the soft
 // bits modulo one group length makes its 26 positions grow steadily while changing data averages
 // out. A window of the sums that reads as a valid offset A word is a PI candidate.
-#define FOLDING_DECAY 0.95f           // Per group: the sums cover roughly the last 20 groups
+#define FOLDING_DECAY 0.98f           // Per group: the sums cover roughly the last 50 groups
 #define FOLDED_PI_MINIMUM_MARGIN 1.0f // Weakest PI sum vs. the median of all sums
 #define FOLDED_PI_CONFIRMATIONS 3U    // Identical finds in a row before the PI is trusted
 
