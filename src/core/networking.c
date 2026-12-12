@@ -260,6 +260,22 @@ void networking_disconnect(NetworkingContext *context) {
                         memory_order_release);
 }
 
+void networking_shutdown(NetworkingContext *context) {
+  if (!context)
+    return;
+#ifdef _WIN32
+  SOCKET socket_handle =
+      (SOCKET)atomic_load_explicit(&context->socket_fd, memory_order_acquire);
+  if (socket_handle != INVALID_SOCKET)
+    shutdown(socket_handle, SD_BOTH);
+#else
+  int socket_handle =
+      atomic_load_explicit(&context->socket_fd, memory_order_acquire);
+  if (socket_handle >= 0)
+    shutdown(socket_handle, SHUT_RDWR);
+#endif
+}
+
 bool networking_send_all(NetworkingContext *context, const void *data,
                          size_t length) {
   if (!context || (!data && length > 0))

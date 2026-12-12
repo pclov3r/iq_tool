@@ -74,7 +74,8 @@ const char *utility_get_basename_for_parsing(const AppConfig *config,
  * @param ... Variable arguments corresponding to the format string.
  */
 void utility_add_summary_item(SummaryInfo *info, const char *label,
-                              const char *value_fmt, ...);
+                              const char *value_fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 /**
  * @brief Helper function to trim leading/trailing whitespace from a string

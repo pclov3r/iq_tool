@@ -524,13 +524,19 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
   uint32_t maximum_sample_rate = client->device_info.MaximumSampleRate;
   uint32_t minimum_decimation = client->device_info.MinimumIQDecimation;
   uint32_t decimation_stage_count = client->device_info.DecimationStageCount;
+  if (maximum_sample_rate == 0 || decimation_stage_count >= 32 ||
+      minimum_decimation > decimation_stage_count) {
+    log_error("SpyServer reported invalid stream limits (max rate %u Hz, "
+              "decimation %u..%u).",
+              maximum_sample_rate, minimum_decimation, decimation_stage_count);
+    goto error_cleanup;
+  }
   double supported_rates[32];
   int num_supported_rates = 0;
   for (uint32_t decimation_stage = minimum_decimation;
-       decimation_stage <= decimation_stage_count && num_supported_rates < 32;
-       decimation_stage++) {
+       decimation_stage <= decimation_stage_count; decimation_stage++) {
     supported_rates[num_supported_rates++] =
-        (double)maximum_sample_rate / (double)(1 << decimation_stage);
+        (double)maximum_sample_rate / (double)(1U << decimation_stage);
   }
 
   double user_rate = config->input_sample_rate_hz > 0
@@ -570,7 +576,11 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
   if (!send_setting(client, SPYSERVER_SETTING_IQ_FORMAT, format_to_request_int))
     goto error_cleanup;
 
-  uint32_t effective_gain_index = 0;
+  // Without --gain the server keeps its current gain, which the digital gain
+  // below has to match.
+  uint32_t effective_gain_index =
+      (sync_info.Gain <= client->device_info.MaximumGainIndex) ? sync_info.Gain
+                                                               : 0;
 
   if (s_spyserver_client_config.gain_provided) {
     // Strictly check the protocol: Does the device support a gain index range?
@@ -888,6 +898,8 @@ input_spyserver_client_stop_sample_queue_push(ModuleContext *context) {
     if (client->stream_buffer) {
       ring_buffer_shutdown(client->stream_buffer);
     }
+    // Wake the receive thread if it is blocked waiting for the server
+    networking_shutdown(client->net_context);
   }
 }
 
@@ -920,7 +932,7 @@ input_spyserver_client_get_summary_info(const ModuleContext *context,
   snprintf(server_addr, sizeof(server_addr), "%s:%d",
            s_spyserver_client_config.hostname, s_spyserver_client_config.port);
   utility_add_summary_item(info, "Input Source", "SpyServer Client");
-  utility_add_summary_item(info, "Server Address", server_addr);
+  utility_add_summary_item(info, "Server Address", "%s", server_addr);
 
   if (client && client->device_info_ok) {
     const char *dev_type_str = "Unknown";
@@ -938,7 +950,7 @@ input_spyserver_client_get_summary_info(const ModuleContext *context,
     char dev_info_str[128];
     snprintf(dev_info_str, sizeof(dev_info_str), "%s (S/N: %08X)", dev_type_str,
              client->device_info.DeviceSerial);
-    utility_add_summary_item(info, "Remote Device", dev_info_str);
+    utility_add_summary_item(info, "Remote Device", "%s", dev_info_str);
     utility_add_summary_item(
         info, "Input Format",
         get_format_info_by_enum(app->module.input_format)

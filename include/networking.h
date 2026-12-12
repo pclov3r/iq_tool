@@ -49,6 +49,13 @@ NetworkingContext *networking_connect(const char *hostname, int port,
 void networking_disconnect(NetworkingContext *context);
 
 /**
+ * @brief Shuts the socket down without closing it, waking any thread blocked
+ * in a send or receive. Safe to call from any thread; networking_disconnect()
+ * still has to close the socket afterwards.
+ */
+void networking_shutdown(NetworkingContext *context);
+
+/**
  * @brief Returns the current lifecycle state of the network connection.
  * @param context The context handle to inspect.
  * @return The current NetworkingState.
