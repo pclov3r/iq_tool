@@ -8,21 +8,18 @@
 #include <string.h>
 
 #include "log.h"
-#include "mem_arena.h"
 #include "thread_manager.h"
 
 static void *managed_thread_trampoline(void *arg) {
-  TrampolineArg *targ = (TrampolineArg *)arg;
-  TrampolineArg thread_info = *targ;
+  ThreadStart start = *(const ThreadStart *)arg;
 
-  if (thread_info.name[0] != '\0') {
-    platform_set_thread_name(thread_info.name);
+  if (start.name[0] != '\0') {
+    platform_set_thread_name(start.name);
   }
-  platform_set_thread_priority(thread_info.priority, thread_info.name[0] != '\0'
-                                                         ? thread_info.name
-                                                         : NULL);
+  platform_set_thread_priority(start.priority,
+                               start.name[0] != '\0' ? start.name : NULL);
 
-  return thread_info.func(thread_info.arg);
+  return start.func(start.arg);
 }
 
 static inline bool thread_manager_state_is_live(int state) {
@@ -30,7 +27,7 @@ static inline bool thread_manager_state_is_live(int state) {
          state == THREAD_MANAGER_STATE_JOINING;
 }
 
-void thread_manager_init(ThreadManager *manager, struct MemoryArena *arena) {
+void thread_manager_init(ThreadManager *manager) {
   if (!manager) {
     return;
   }
@@ -41,25 +38,10 @@ void thread_manager_init(ThreadManager *manager, struct MemoryArena *arena) {
     return;
   }
   manager->num_threads_started = 0;
-  manager->arena = arena;
   atomic_store_explicit(&manager->state, THREAD_MANAGER_STATE_ACTIVE,
                         memory_order_release);
 }
 
-void thread_manager_set_arena(ThreadManager *manager,
-                              struct MemoryArena *arena) {
-  if (!manager ||
-      !thread_manager_state_is_live(
-          atomic_load_explicit(&manager->state, memory_order_acquire))) {
-    return;
-  }
-  pthread_mutex_lock(&manager->lock);
-  if (thread_manager_state_is_live(
-          atomic_load_explicit(&manager->state, memory_order_acquire))) {
-    manager->arena = arena;
-  }
-  pthread_mutex_unlock(&manager->lock);
-}
 
 bool thread_manager_spawn(ThreadManager *manager, const char *name,
                           ThreadPriority priority, void *(*func)(void *),
@@ -95,37 +77,21 @@ bool thread_manager_spawn(ThreadManager *manager, const char *name,
     return false;
   }
 
-  TrampolineArg *targ = NULL;
-  if (manager->arena) {
-    targ = (TrampolineArg *)mem_arena_alloc(manager->arena,
-                                            sizeof(TrampolineArg), true);
-  }
-  if (!targ) {
-    targ = &manager->trampoline_args[manager->num_threads_started];
-  }
-  memset(targ, 0, sizeof(*targ));
+  int slot = manager->num_threads_started;
+  ThreadStart *start = &manager->starts[slot];
+  memset(start, 0, sizeof(*start));
   if (name && name[0] != '\0') {
-    strncpy(targ->name, name, sizeof(targ->name) - 1);
-    targ->name[sizeof(targ->name) - 1] = '\0';
+    strncpy(start->name, name, sizeof(start->name) - 1);
   }
-  targ->priority = priority;
-  targ->func = func;
-  targ->arg = arg;
+  start->priority = priority;
+  start->func = func;
+  start->arg = arg;
 
-  ManagedThread *info = &manager->threads[manager->num_threads_started];
-  memset(info, 0, sizeof(*info));
-  if (name && name[0] != '\0') {
-    strncpy(info->name, name, sizeof(info->name) - 1);
-    info->name[sizeof(info->name) - 1] = '\0';
-  }
-  info->priority = priority;
-  info->func = func;
-  info->arg = arg;
-
-  int rc = pthread_create(&info->handle, NULL, managed_thread_trampoline, targ);
+  int rc = pthread_create(&manager->handles[slot], NULL,
+                          managed_thread_trampoline, start);
   if (rc != 0) {
-    if (info->name[0] != '\0') {
-      log_fatal("Failed to create '%s' thread: %s", info->name, strerror(rc));
+    if (start->name[0] != '\0') {
+      log_fatal("Failed to create '%s' thread: %s", start->name, strerror(rc));
     } else {
       log_fatal("Failed to create thread: %s", strerror(rc));
     }
@@ -133,8 +99,8 @@ bool thread_manager_spawn(ThreadManager *manager, const char *name,
     return false;
   }
 
-  if (info->name[0] != '\0') {
-    log_debug("Spawned thread '%s' with priority %d.", info->name,
+  if (start->name[0] != '\0') {
+    log_debug("Spawned thread '%s' with priority %d.", start->name,
               (int)priority);
   } else {
     log_debug("Spawned thread with priority %d.", (int)priority);
@@ -170,7 +136,7 @@ void thread_manager_join_all(ThreadManager *manager) {
 
   pthread_t handles[MAX_MANAGED_THREADS];
   for (int i = 0; i < count; i++) {
-    handles[i] = manager->threads[i].handle;
+    handles[i] = manager->handles[i];
   }
   manager->num_threads_started = 0;
   pthread_mutex_unlock(&manager->lock);
@@ -212,7 +178,7 @@ void thread_manager_destroy(ThreadManager *manager) {
   int count = manager->num_threads_started;
   pthread_t handles[MAX_MANAGED_THREADS];
   for (int i = 0; i < count; i++) {
-    handles[i] = manager->threads[i].handle;
+    handles[i] = manager->handles[i];
   }
   manager->num_threads_started = 0;
   pthread_mutex_unlock(&manager->lock);
