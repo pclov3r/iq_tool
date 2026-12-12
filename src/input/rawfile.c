@@ -5,21 +5,16 @@
 
 #include "app_context.h"
 #include "argparse.h"
-#include "config/constants.h"
 
 #include "log.h"
 #include "mem_arena.h"
 #include "module_registry.h"
 #include "platform.h"
-#include "queue.h"
-#include "ring_buffer.h"
 #include "sample_format_table.h"
 #include "signal_handler.h"
 #include "utilities.h"
 #include <errno.h>
-#include <pthread.h>
-#include "sndfile_win32_wrappers.h"
-#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -38,8 +33,7 @@ static struct {
 
 // This is the private data structure for the Raw File input module.
 typedef struct {
-  SNDFILE *infile;
-  SF_INFO sfinfo;
+  FILE *infile;
   bool repeat_enabled; // Loop state
 } RawfileInputContext;
 
@@ -63,11 +57,17 @@ static void input_rawfile_get_summary_info(const ModuleContext *context,
 static bool input_rawfile_validate_options(AppContext *app);
 static bool input_rawfile_pre_stream_iq_correction(ModuleContext *context);
 
+static SampleFormat rawfile_format(void) {
+  const SampleFormatInfo *info =
+      get_format_info_by_name(s_rawfile_config.format_str);
+  return info ? info->format_enum : FORMAT_UNKNOWN;
+}
+
 static bool input_rawfile_validate_options(AppContext *app) {
-  AppConfig *config = app ? (AppConfig *)app->config : NULL;
+  AppConfig *config = (AppConfig *)app->config;
   if (s_rawfile_config.raw_file_sample_rate_hz_arg <= 0.0f) {
-    log_error("Missing required option --rawfile-input-rate <hz> for raw file "
-              "input.");
+    log_error("Missing required option --rawfile-input-sample-rate <hz> for "
+              "raw file input.");
     return false;
   }
   config->input_sample_rate_hz =
@@ -78,87 +78,60 @@ static bool input_rawfile_validate_options(AppContext *app) {
               "for raw file input.");
     return false;
   }
-
-  if (!config || !config->input_module.resolved_path ||
-      config->input_module.resolved_path[0] == '\0') {
-    log_error("RAW file input requires an input file path.");
-    return false;
-  }
-
-  RawfileInputContext *private_data = (RawfileInputContext *)mem_arena_alloc(
-      &app->process_chain.setup_arena, sizeof(RawfileInputContext), true);
-  if (!private_data)
-    return false;
-  app->module.input_private_data = private_data;
-
-  SampleFormat format_enum =
-      get_format_info_by_name(s_rawfile_config.format_str)
-          ? get_format_info_by_name(s_rawfile_config.format_str)->format_enum
-          : FORMAT_UNKNOWN;
-  if (format_enum == FORMAT_UNKNOWN) {
+  SampleFormat format = rawfile_format();
+  if (format == FORMAT_UNKNOWN || get_bytes_per_iq_sample(format) == 0) {
     log_error("Invalid RAW input format '%s'. See --help for valid formats.",
               s_rawfile_config.format_str);
     return false;
   }
 
-  SF_INFO sfinfo;
-  memset(&sfinfo, 0, sizeof(SF_INFO));
-  sfinfo.samplerate = (int)config->input_sample_rate_hz;
-  sfinfo.channels = 2;
-  int pcm_subtype = format_to_pcm_subtype(format_enum);
-  if (!pcm_subtype) {
-    log_fatal("Internal error: unhandled format enum in "
-              "input_rawfile_validate_options.");
+  const char *path = config->input_module.resolved_path;
+  if (!path || path[0] == '\0') {
+    log_error("RAW file input requires an input file path.");
     return false;
   }
-  sfinfo.format = SF_FORMAT_RAW | pcm_subtype;
-
-  private_data->infile =
-      sf_open(config->input_module.resolved_path, SFM_READ, &sfinfo);
-
-  if (!private_data->infile) {
-    log_error("Error opening RAW input file '%s': %s", config->input_module.path_arg,
-              sf_strerror(NULL));
+  int64_t file_size = platform_file_size(path);
+  if (file_size < 0) {
+    log_error("Error opening RAW input file '%s': %s",
+              config->input_module.path_arg, strerror(errno));
     return false;
   }
-
-  // Save info for Phase 2
-  private_data->sfinfo = sfinfo;
-
+  if (s_rawfile_config.repeat_enabled &&
+      file_size < (int64_t)get_bytes_per_iq_sample(format)) {
+    log_error("--rawfile-repeat: '%s' contains no samples to repeat.",
+              config->input_module.path_arg);
+    return false;
+  }
   return true;
 }
 
 static bool input_rawfile_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
+  const char *path = config->input_module.resolved_path;
 
-  RawfileInputContext *private_data =
-      (RawfileInputContext *)app->module.input_private_data;
-  if (!private_data || !private_data->infile)
+  RawfileInputContext *private_data = (RawfileInputContext *)mem_arena_alloc(
+      &app->process_chain.setup_arena, sizeof(RawfileInputContext), true);
+  if (!private_data)
     return false;
-
+  app->module.input_private_data = private_data;
   private_data->repeat_enabled = s_rawfile_config.repeat_enabled;
 
-  app->module.input_format =
-      get_format_info_by_name(s_rawfile_config.format_str)
-          ? get_format_info_by_name(s_rawfile_config.format_str)->format_enum
-          : FORMAT_UNKNOWN;
-
+  app->module.input_format = rawfile_format();
   app->module.input_bytes_per_iq_sample =
       get_bytes_per_iq_sample(app->module.input_format);
-  if (app->module.input_bytes_per_iq_sample == 0) {
-    log_fatal(
-        "Internal error: could not determine sample size for format '%s'.",
-        s_rawfile_config.format_str);
+
+  int64_t file_size = platform_file_size(path);
+  private_data->infile = platform_file_open_read(path);
+  if (file_size < 0 || !private_data->infile) {
+    log_error("Error opening RAW input file '%s': %s",
+              config->input_module.path_arg, strerror(errno));
     return false;
   }
+  app->module.input_info.frames =
+      file_size / (int64_t)app->module.input_bytes_per_iq_sample;
 
-  sf_command(private_data->infile, SFC_GET_CURRENT_SF_INFO,
-             &private_data->sfinfo, sizeof(private_data->sfinfo));
-  app->module.input_info.frames = private_data->sfinfo.frames;
-
-  log_info("Opening RAW input file: %s", config->input_module.resolved_path);
-
+  log_info("Opening RAW input file: %s", path);
   return true;
 }
 
@@ -171,32 +144,23 @@ static size_t input_rawfile_read_chunk(ModuleContext *context, void *buffer,
     return 0;
 
   size_t bytes_read_total = 0;
-  size_t bytes_left = bytes_to_read;
+  while (bytes_read_total < bytes_to_read && !is_shutdown_requested()) {
+    size_t read_this_pass =
+        fread((char *)buffer + bytes_read_total, 1,
+              bytes_to_read - bytes_read_total, p->infile);
+    bytes_read_total += read_this_pass;
+    if (read_this_pass > 0)
+      continue;
 
-  while (bytes_left > 0) {
-    // Read directly into the offset buffer
-    sf_count_t read_this_pass =
-        sf_read_raw(p->infile, (char *)buffer + bytes_read_total, bytes_left);
-
-    if (read_this_pass < 0) {
-      log_error("libsndfile read error: %s", sf_strerror(p->infile));
+    if (ferror(p->infile)) {
+      log_error("RAW input read error: %s", strerror(errno));
       request_forceful_shutdown("Rawfile Reader: File read error.", app);
       return 0;
     }
-
-    if (read_this_pass > 0) {
-      bytes_read_total += (size_t)read_this_pass;
-      bytes_left -= (size_t)read_this_pass;
-    } else {
-      // EOF reached
-      if (p->repeat_enabled) {
-        // Instantly and safely rewind the read pointer back to sample 0
-        sf_seek(p->infile, 0, SEEK_SET);
-        log_info("Looping RAW input back to start.");
-      } else {
-        break; // True EOF
-      }
-    }
+    if (!p->repeat_enabled)
+      break; // True EOF
+    rewind(p->infile);
+    log_info("Looping RAW input back to start.");
   }
 
   return bytes_read_total;
@@ -220,7 +184,7 @@ static void input_rawfile_cleanup(ModuleContext *context) {
     RawfileInputContext *private_data =
         (RawfileInputContext *)app->module.input_private_data;
     if (private_data->infile) {
-      sf_close(private_data->infile);
+      fclose(private_data->infile);
       private_data->infile = NULL;
     }
     app->module.input_private_data = NULL;
@@ -251,8 +215,7 @@ static void input_rawfile_get_summary_info(const ModuleContext *context,
 }
 
 static size_t raw_iq_cal_read_cb(void *user_data, void *buffer, size_t bytes) {
-  SNDFILE *infile = (SNDFILE *)user_data;
-  return (size_t)sf_read_raw(infile, buffer, bytes);
+  return fread(buffer, 1, bytes, (FILE *)user_data);
 }
 
 static bool input_rawfile_pre_stream_iq_correction(ModuleContext *context) {
@@ -270,10 +233,7 @@ static bool input_rawfile_pre_stream_iq_correction(ModuleContext *context) {
   bool result = iq_correction_run_initial_calibration(
       context, raw_iq_cal_read_cb, private_data->infile);
 
-  if (sf_seek(private_data->infile, 0, SEEK_SET) < 0) {
-    log_fatal("Failed to rewind file after calibration.");
-    return false;
-  }
+  rewind(private_data->infile);
   return result;
 }
 
