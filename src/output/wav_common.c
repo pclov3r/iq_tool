@@ -111,7 +111,12 @@ bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {
 #define GIT_HASH "unknown"
 #endif
 
-  double center_freq_hz = config->rf_freq_hz;
+  // Record the frequency being received: with --sdr-freq-offset the hardware
+  // was tuned to rf_freq_hz, which includes the offset.
+  double center_freq_hz =
+      (config->rf_freq_hz > 0.0)
+          ? config->rf_freq_hz - config->sdr_general.frequency_offset_hz
+          : 0.0;
   // SDR Console can't use a 0 Hz center frequency and assumes 10 MHz when
   // none is known, so do the same (e.g. raw or stdin input).
   if (center_freq_hz <= 0.0) {
