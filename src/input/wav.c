@@ -1004,19 +1004,6 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
   return bytes_read_total;
 }
 
-static void *input_wav_push_samples_to_queue(ModuleContext *context,
-                                             QueueSamples queue_samples,
-                                             void *process_chain_context) {
-  (void)context;
-  (void)queue_samples;
-  (void)process_chain_context;
-  return NULL; // Not used for synchronous file readers
-}
-
-static void input_wav_stop_sample_queue_push(ModuleContext *context) {
-  (void)context;
-}
-
 static void input_wav_cleanup(ModuleContext *context) {
   AppContext *app = context->app;
   if (app->module.input_private_data) {
@@ -1157,9 +1144,7 @@ static void input_wav_get_summary_info(const ModuleContext *context,
 
 static InputModuleInterface s_input_wav_api = {
     .initialize = input_wav_initialize,
-    .push_samples_to_queue = input_wav_push_samples_to_queue,
     .read_chunk = input_wav_read_chunk,
-    .stop_sample_queue_push = input_wav_stop_sample_queue_push,
     .cleanup = input_wav_cleanup,
     .get_summary_info = input_wav_get_summary_info,
     .validate_options = input_wav_validate_options,

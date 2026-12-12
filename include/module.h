@@ -117,13 +117,6 @@ typedef struct InputModuleInterface {
                            struct SummaryInfo *info);
 
   /**
-   * @brief Passes keypress events to the module.
-   * @param context The application context.
-   * @param key The integer key code.
-   */
-  void (*on_keypress)(struct ModuleContext *context, int key);
-
-  /**
    * @brief Validates and post-processes command-line options specific to this
    * module.
    * @param config A pointer to the application configuration, which can be
@@ -235,8 +228,6 @@ typedef struct DspModuleInterface {
   // or modify the chunk metadata (like sample_rate or frames_read).
   struct SampleChunk *(*process)(void *state, struct SampleChunk *chunk);
 
-  // Resets internal state (e.g., clears history buffers, resets AGC gain)
-  void (*reset)(void *state);
 
   // Validates module-specific options
   bool (*validate_options)(struct AppContext *app);

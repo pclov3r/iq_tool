@@ -168,7 +168,6 @@ int64_t packet_serializer_read_packet(
 
     state->samples_remaining_in_packet = header.num_samples;
     state->current_packet_format = (SampleFormat)header.format_id;
-    state->current_sample_rate = header.sample_rate;
   }
 
   // 2. Read Payload
@@ -215,8 +214,6 @@ int64_t packet_serializer_read_packet(
 
   state->samples_remaining_in_packet -= samples_to_read;
   target_chunk->packet_sample_format = state->current_packet_format;
-  target_chunk->sample_rate = state->current_sample_rate;
-  target_chunk->input_bytes_per_iq_sample = bpp;
 
   return (int64_t)samples_to_read;
 }

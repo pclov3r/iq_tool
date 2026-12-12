@@ -14,7 +14,6 @@
 
 typedef struct ResamplerState {
   msresamp_crcf resamp;
-  double target_rate;
   size_t max_output_samples;
 } ResamplerState;
 
@@ -43,7 +42,6 @@ static void *dsp_resampler_init(ModuleContext *ctx, double input_rate,
     return NULL;
   }
   state->resamp = q;
-  state->target_rate = target_output_rate;
   state->max_output_samples = ctx->app->process_chain.alloc_size_samples;
   return state;
 }
@@ -102,7 +100,6 @@ static SampleChunk *dsp_resampler_process(void *state, SampleChunk *chunk) {
 
   chunk->frames_to_write = out_frames;
   chunk->current_buffer = out_buffer;
-  chunk->sample_rate = resampler->target_rate;
 
   return chunk;
 }
@@ -112,13 +109,6 @@ static void dsp_resampler_cleanup(void *state) {
   if (resampler && resampler->resamp) {
     msresamp_crcf_destroy(resampler->resamp);
     resampler->resamp = NULL;
-  }
-}
-
-static void dsp_resampler_reset_api(void *state) {
-  ResamplerState *resampler = (ResamplerState *)state;
-  if (resampler && resampler->resamp) {
-    msresamp_crcf_reset(resampler->resamp);
   }
 }
 
@@ -157,7 +147,6 @@ static const DspModuleInterface dsp_resampler_api = {
     .get_max_output_size = dsp_resampler_get_max_output_size,
     .initialize = dsp_resampler_init,
     .process = dsp_resampler_process,
-    .reset = dsp_resampler_reset_api,
     .cleanup = dsp_resampler_cleanup,
 };
 

@@ -178,7 +178,6 @@ typedef struct {
   double accum_pilot_err_sq_sum;
   size_t accum_pilot_count;
   size_t stat_rate_threshold;
-  bool first_run;
 } WfmContext;
 
 // --- CLI Config ---
@@ -518,7 +517,8 @@ static bool output_wfm_initialize(ModuleContext *context) {
     wfm_demod->rds_decoder = NULL;
   }
 
-  wfm_demod->first_run = true;
+  wfm_demod->stat_rate_threshold =
+      (size_t)(wfm_demod->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
   return true;
 }
 
@@ -1002,12 +1002,6 @@ static size_t output_wfm_write_chunk(ModuleContext *context, const void *buffer,
   AppContext *app = context->app;
   WfmContext *wfm_demod = (WfmContext *)app->module.output_private_data;
 
-  // Statics moved to Context struct
-  if (wfm_demod->first_run) {
-    wfm_demod->stat_rate_threshold =
-        (size_t)(wfm_demod->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
-    wfm_demod->first_run = false;
-  }
 
   if (input_bytes == 0)
     return 0;
@@ -1088,7 +1082,7 @@ static void output_wfm_get_summary_info(const ModuleContext *context,
 }
 
 // clang-format off
-const struct argparse_option output_wfm_cli_options[] = {
+static const struct argparse_option output_wfm_cli_options[] = {
     OPT_GROUP("WFM Output (wfm)"),
     OPT_FLOAT(
         0, "wfm-de-emphasis-time", &s_wfm_config.deemph_us,

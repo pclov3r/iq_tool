@@ -159,10 +159,6 @@ static inline float utility_calculate_envelope_snr_db(double avg_power,
   return (float)snr_db;
 }
 
-/**
- * @brief Prompts the user for permission to overwrite a file.
- */
-bool utility_prompt_for_overwrite(const char *path_for_messages);
 bool utility_verify_output_path(const struct AppConfig *config,
                                 const char *out_path_utf8);
 

@@ -1149,7 +1149,6 @@ static const DspModuleInterface dsp_filter_api = {
     .get_max_output_size = dsp_filter_get_max_output_size,
     .initialize = dsp_filter_init,
     .process = dsp_filter_process,
-    .reset = dsp_filter_reset_api,
     .cleanup = dsp_filter_cleanup,
     .validate_options = dsp_filter_validate_options,
     .get_summary_info = filter_get_summary_info,

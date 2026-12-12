@@ -88,13 +88,6 @@ static void dc_block_cleanup(void *state) {
   }
 }
 
-static void dc_block_reset_api(void *state) {
-  if (state) {
-    log_debug("DC block filter reset due to stream discontinuity.");
-    iirfilt_crcf_reset((iirfilt_crcf)state);
-  }
-}
-
 static bool s_enable_dc_block = false;
 
 // clang-format off
@@ -126,7 +119,6 @@ static const DspModuleInterface dsp_dc_block_api = {
     .is_active = dc_block_is_active,
     .initialize = dc_block_initialize,
     .process = dc_block_process,
-    .reset = dc_block_reset_api,
     .validate_options = dsp_dc_block_validate_options,
     .cleanup = dc_block_cleanup,
 };

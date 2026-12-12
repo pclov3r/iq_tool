@@ -204,16 +204,6 @@ static void dsp_nco_cleanup(void *state) {
   nco_destroy_ncos((NcoState *)state);
 }
 
-static void dsp_nco_reset_api(void *state) {
-  NcoState *nco_state = (NcoState *)state;
-  if (!nco_state)
-    return;
-  if (nco_state->pre_resample_nco)
-    nco_reset(nco_state->pre_resample_nco);
-  if (nco_state->post_resample_nco)
-    nco_reset(nco_state->post_resample_nco);
-}
-
 static double s_frequency_shift_hz = 0.0;
 static bool s_shift_after_resample = false;
 
@@ -270,7 +260,6 @@ static const DspModuleInterface dsp_nco_api = {
     .is_active = dsp_nco_is_active,
     .initialize = dsp_nco_init,
     .process = dsp_nco_process,
-    .reset = dsp_nco_reset_api,
     .cleanup = dsp_nco_cleanup,
     .validate_options = dsp_nco_validate_options,
 };

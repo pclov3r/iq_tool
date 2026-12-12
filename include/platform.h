@@ -208,18 +208,6 @@ bool platform_is_fd_valid(int fd);
 void platform_write_stderr(const char *buffer, size_t len);
 
 /**
- * @brief Opens a file from a UTF-8 path.
- *
- * On Windows, converts UTF-8 path and mode to wide characters and uses _wfopen.
- * On POSIX, calls fopen directly.
- *
- * @param path UTF-8 path to the file.
- * @param mode Open mode string (e.g. "r", "wb").
- * @return Opened FILE pointer, or NULL on failure.
- */
-FILE *platform_fopen(const char *path, const char *mode);
-
-/**
  * @brief Opens a file for reading text or binary data.
  *
  * Automatically handles UTF-8 path conversion across Windows and POSIX.
@@ -299,11 +287,6 @@ typedef enum {
 } PlatformFileStatus;
 
 /**
- * @brief Returns a human-readable description for a PlatformFileStatus code.
- */
-const char *platform_file_status_str(PlatformFileStatus status);
-
-/**
  * @brief Verifies that an open FILE handle represents a regular file.
  *
  * Checks that the underlying descriptor is valid and not a directory.
@@ -351,14 +334,9 @@ void platform_set_thread_priority(ThreadPriority priority,
  */
 void platform_set_thread_name(const char *name);
 
-void *platform_dll_load(const char *dll_path);
 #ifdef _WIN32
-void *platform_dll_load_w(const wchar_t *dll_path);
-#endif
-void *platform_dll_get_symbol(void *handle, const char *symbol_name);
 void platform_dll_unload(void *handle);
 
-#ifdef _WIN32
 typedef struct {
   const char *name;
   void **fn;

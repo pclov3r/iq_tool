@@ -53,7 +53,6 @@ typedef struct {
   freqdem fm_demod;           // Liquid FM Demodulator
   iirfilt_rrrf deemph_filter; // De-emphasis (The "Voice Filter")
   iirfilt_rrrf audio_lpf;     // Brickwall Audio LPF (4th Order)
-  msresamp_rrrf resampler;    // Resampler (Input Rate -> 48kHz)
 
   // AFSK SAME Decoder
   nco_crcf afsk_nco;             // 1822.91Hz shift to baseband
@@ -94,7 +93,6 @@ typedef struct {
   double accum_mag_sum;
   double accum_mag_sq_sum;
   size_t stat_rate_threshold;
-  bool first_run;
 
   // SAME Alert State (Moved from file-scope statics)
   char same_alert_saved_header[256];
@@ -238,7 +236,8 @@ static bool output_noaawx_initialize(ModuleContext *context) {
     return false;
   }
 
-  decoder->first_run = true;
+  decoder->stat_rate_threshold =
+      (size_t)(decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
   return true;
 }
 
@@ -4081,12 +4080,6 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
   AppContext *app = context->app;
   NoaawxContext *decoder = (NoaawxContext *)app->module.output_private_data;
 
-  // Statics moved to Context struct
-  if (decoder->first_run) {
-    decoder->stat_rate_threshold =
-        (size_t)(decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
-    decoder->first_run = false;
-  }
   if (input_bytes == 0 || decoder->max_chunk_samples == 0)
     return 0;
 

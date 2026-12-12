@@ -30,12 +30,6 @@ static struct {
   char *format_str;
 } s_stdin_config;
 
-// --- Private Module State ---
-typedef struct {
-  unsigned char *rx_buffer;
-  size_t rx_buffer_size;
-} StdinContext;
-
 // clang-format off
 static const struct argparse_option input_stdin_cli_options[] = {
         OPT_GROUP("Standard Input (stdin)"),
@@ -78,22 +72,6 @@ static bool input_stdin_initialize(ModuleContext *context) {
     return false;
   }
 
-  // 1. Allocate the context and the read buffer from the Memory Arena
-  StdinContext *stdin_context = (StdinContext *)mem_arena_alloc(
-      &app->process_chain.setup_arena, sizeof(StdinContext), true);
-  if (!stdin_context)
-    return false;
-
-  // Use a 32KB buffer aligned to MEM_ARENA_ALIGNMENT
-  stdin_context->rx_buffer_size = 32768;
-  stdin_context->rx_buffer = (unsigned char *)mem_arena_alloc(
-      &app->process_chain.setup_arena, stdin_context->rx_buffer_size, false);
-  if (!stdin_context->rx_buffer)
-    return false;
-
-  app->module.input_private_data = stdin_context;
-
-  // 2. Resolve format and metadata
   app->module.input_format =
       get_format_info_by_name(s_stdin_config.format_str)
           ? get_format_info_by_name(s_stdin_config.format_str)->format_enum
@@ -110,35 +88,6 @@ static bool input_stdin_initialize(ModuleContext *context) {
 
   log_info("Reading raw I/Q data from standard input (stdin)...");
   return true;
-}
-
-static void *input_stdin_push_samples_to_queue(ModuleContext *context,
-                                               QueueSamples queue_samples,
-                                               void *process_chain_context) {
-  AppContext *app = context->app;
-  StdinContext *p = (StdinContext *)app->module.input_private_data;
-
-  while (!is_shutdown_requested() && !input_has_error(app)) {
-    // Read into the pre-allocated arena buffer
-    size_t bytes_read = fread(p->rx_buffer, 1, p->rx_buffer_size, stdin);
-
-    if (bytes_read == 0) {
-      if (ferror(stdin)) {
-        request_forceful_shutdown("Error reading from stdin pipe.", app);
-      }
-      break;
-    }
-
-    size_t frames_read = bytes_read / app->module.input_bytes_per_iq_sample;
-
-    if (!queue_samples(process_chain_context, p->rx_buffer, frames_read,
-                       app->module.input_format)) {
-      // Drop logic handled by process_chain
-    }
-  }
-
-  log_info("End of stdin stream reached.");
-  return NULL;
 }
 
 static size_t input_stdin_read_chunk(ModuleContext *context, void *buffer,
@@ -179,12 +128,6 @@ static size_t input_stdin_read_chunk(ModuleContext *context, void *buffer,
   return total_read;
 }
 
-static void input_stdin_stop_sample_queue_push(ModuleContext *context) {
-  (void)context;
-}
-
-static void input_stdin_cleanup(ModuleContext *context) { (void)context; }
-
 static void input_stdin_get_summary_info(const ModuleContext *context,
                                          SummaryInfo *info) {
   const AppConfig *config = context->config;
@@ -197,10 +140,7 @@ static void input_stdin_get_summary_info(const ModuleContext *context,
 
 static InputModuleInterface s_input_stdin_api = {
     .initialize = input_stdin_initialize,
-    .push_samples_to_queue = input_stdin_push_samples_to_queue,
     .read_chunk = input_stdin_read_chunk,
-    .stop_sample_queue_push = input_stdin_stop_sample_queue_push,
-    .cleanup = input_stdin_cleanup,
     .get_summary_info = input_stdin_get_summary_info,
     .validate_options = input_stdin_validate_options,
     .validate_generic_options = NULL,

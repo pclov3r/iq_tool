@@ -86,8 +86,6 @@
 #endif
 
 // --- Constants ---
-#define IQ_BOOST_FACTOR 100000.0
-#define IQ_BINS_TO_OPTIMIZE (IQ_FFT_BINS / 25)
 #define IQ_EDGE_BINS_TO_SKIP (IQ_FFT_BINS / 22)
 #define IQ_CENTER_BINS_TO_SKIP 2
 #define IQ_MAX_LOOKBACK 4
@@ -96,11 +94,8 @@
 #define IQ_MAX_MU 50.0f
 #define IQ_MIN_DELTA_MU 0.1f
 #define IQ_MINIMUM_POWER 0.01f
-#define IQ_POWER_THRESHOLD 0.5f
 #define IQ_BUFFERS_TO_SKIP_ON_RESET 2
 #define IQ_MAX_POWER_DECAY 0.98f
-#define IQ_MAX_POWER_RATIO 0.8f
-#define IQ_BOOST_WINDOW_NORMALIZATION (IQ_MAX_POWER_RATIO / 95.0f)
 #define IQ_EPSILON 0.01f
 #define IQ_FFT_INTEGRATION 4
 #define IQ_FFT_OVERLAP 2
@@ -109,10 +104,6 @@
 // clang-format on
 
 // --- File Scope Static Data ---
-// The boost window is constant based on FFT size, so we calculate it once
-// globally.
-static float s_boost_window[IQ_FFT_BINS];
-static bool s_boost_initialized = false;
 
 // --- Internal State Structure ---
 typedef struct iq_state_s {
@@ -145,7 +136,6 @@ typedef struct iq_state_s {
   int integration_count;
   int history_count;
   int history_index;
-  int optimal_bin;
   int reset_flag;
   int *power_flags;
 
@@ -181,7 +171,6 @@ static inline void unpack_iq_state(uint64_t packed, float *phase,
 }
 
 static void init_window(float *restrict window, int length);
-static void init_boost_window(void);
 static void apply_window(complex float *restrict buffer,
                          const float *restrict window, int length);
 static float adjust_benchmark(complex float *iq, float phase, float amplitude,
@@ -210,7 +199,6 @@ static void *iq_correction_init(AppConfig *config, AppContext *app,
   }
 
   // Default configuration
-  state->optimal_bin = IQ_FFT_BINS / 2;
   state->fft_integration = IQ_FFT_INTEGRATION;
   state->fft_overlap = IQ_FFT_OVERLAP;
   state->correlation_integration = IQ_CORRELATION_INTEGRATION;
@@ -240,12 +228,6 @@ static void *iq_correction_init(AppConfig *config, AppContext *app,
 
   // Initialize the window function (4-term Blackman-Harris)
   init_window(state->window_function, IQ_FFT_BINS);
-
-  // Initialize the global boost window if not already done
-  if (!s_boost_initialized) {
-    init_boost_window();
-    s_boost_initialized = true;
-  }
 
   // Create Liquid-DSP Plan (In-Place Forward FFT)
   state->fft_plan = fft_create_plan(
@@ -499,14 +481,6 @@ static void init_window(float *restrict window, int length) {
   }
 }
 
-static void init_boost_window(void) {
-  for (int k = 0; k < IQ_FFT_BINS; k++) {
-    s_boost_window[k] =
-        (float)(1.0 / IQ_BOOST_FACTOR +
-                1.0 / exp(pow(k * 2.0 / IQ_BINS_TO_OPTIMIZE, 2.0)));
-  }
-}
-
 static void apply_window(complex float *restrict buffer,
                          const float *restrict window, int length) {
   for (int i = 0; i < length; i++) {
@@ -582,13 +556,7 @@ accumulate_fft_correlation(IqState *state, const complex float *restrict iq,
           float bin_power = crealf(fft_buffer[bin]) * crealf(fft_buffer[bin]) +
                             cimagf(fft_buffer[bin]) * cimagf(fft_buffer[bin]);
           state->boost_spectrum[bin] += bin_power;
-          if (state->optimal_bin == IQ_FFT_BINS / 2) {
-            state->integrated_image_power += bin_power;
-          } else {
-            state->integrated_image_power +=
-                bin_power *
-                s_boost_window[abs(IQ_FFT_BINS - bin - state->optimal_bin)];
-          }
+          state->integrated_image_power += bin_power;
         }
       }
     }
@@ -611,9 +579,6 @@ compute_correlation_utility(IqState *state,
       float weight = (distance > IQ_EDGE_BINS_TO_SKIP)
                          ? 1.0f
                          : (distance * inverse_edge_skip);
-      if (state->optimal_bin != IQ_FFT_BINS / 2) {
-        weight *= s_boost_window[abs(state->optimal_bin - bin)];
-      }
       weight *= state->boost_spectrum[mirror_bin] /
                 (state->boost_spectrum[bin] + IQ_EPSILON);
       weighted_sum += correlation_accumulator[bin] * weight;
@@ -669,19 +634,9 @@ static void estimate_imbalance(IqState *state, const complex float *restrict iq,
   state->integration_count = 0;
 
   // Power Threshold Check
-  if (state->optimal_bin == IQ_FFT_BINS / 2) {
-    if (state->integrated_total_power < state->maximum_image_power)
-      return;
-    state->maximum_image_power = (float)state->integrated_total_power;
-  } else {
-    if (state->integrated_image_power -
-            state->integrated_total_power * IQ_BOOST_WINDOW_NORMALIZATION <
-        state->maximum_image_power * IQ_POWER_THRESHOLD)
-      return;
-    state->maximum_image_power =
-        (float)(state->integrated_image_power -
-                state->integrated_total_power * IQ_BOOST_WINDOW_NORMALIZATION);
-  }
+  if (state->integrated_total_power < state->maximum_image_power)
+    return;
+  state->maximum_image_power = (float)state->integrated_total_power;
 
   // Calculate utility vectors
   complex float base_utility =
@@ -777,7 +732,6 @@ static void *iq_estimation_thread(void *arg) {
 
 static bool dsp_iq_correction_start_background_threads(
     void *state, struct ThreadManager *thread_manager) {
-  (void)state;
   return thread_manager_spawn(thread_manager, "I/Q Optimizer", PRIORITY_NORMAL,
                               iq_estimation_thread, state);
 }
@@ -890,7 +844,6 @@ static const DspModuleInterface dsp_iq_correction_api = {
     .start_background_threads = dsp_iq_correction_start_background_threads,
     .initialize = dsp_iq_correction_init,
     .process = dsp_iq_correction_process,
-    .reset = NULL,
     .cleanup = dsp_iq_correction_cleanup,
     .validate_options = dsp_iq_correction_validate_options,
 };

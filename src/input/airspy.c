@@ -48,11 +48,6 @@
 #define AIRSPY_DEFAULT_VGA_GAIN 5
 #define AIRSPY_DEMOD_AUDIO_BUFFER_SIZE (128 * 1024)
 
-// Max expected buffer size for unpacking.
-// Airspy USB transfers are typically 128KB - 256KB.
-// We'll allocate enough space for 256K complex samples (16-bit I/Q) to be safe.
-// 262144 samples * 4 bytes/sample = ~1MB.
-#define AIRSPY_UNPACK_BUFFER_SAMPLES 262144
 
 // --- Private Module Configuration ---
 static struct {

@@ -88,7 +88,6 @@ typedef struct {
                                         ///< current ring buffer packet.
   SampleFormat
       current_packet_format; ///< The sample format of the current packet.
-  double current_sample_rate;
 } SerializerState;
 
 /**

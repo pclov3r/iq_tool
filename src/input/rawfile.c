@@ -162,20 +162,7 @@ static size_t input_rawfile_read_chunk(ModuleContext *context, void *buffer,
     rewind(p->infile);
     log_info("Looping RAW input back to start.");
   }
-
   return bytes_read_total;
-}
-
-static void *input_rawfile_push_samples_to_queue(ModuleContext *context,
-                                                 QueueSamples queue_samples,
-                                                 void *process_chain_context) {
-  (void)context;
-  (void)queue_samples;
-  (void)process_chain_context;
-  return NULL; // Not used for synchronous file readers
-}
-static void input_rawfile_stop_sample_queue_push(ModuleContext *context) {
-  (void)context;
 }
 
 static void input_rawfile_cleanup(ModuleContext *context) {
@@ -240,9 +227,7 @@ static bool input_rawfile_pre_stream_iq_correction(ModuleContext *context) {
 // --- The InputModuleInterface V-Table ---
 static InputModuleInterface s_input_rawfile_api = {
     .initialize = input_rawfile_initialize,
-    .push_samples_to_queue = input_rawfile_push_samples_to_queue,
     .read_chunk = input_rawfile_read_chunk,
-    .stop_sample_queue_push = input_rawfile_stop_sample_queue_push,
     .cleanup = input_rawfile_cleanup,
     .get_summary_info = input_rawfile_get_summary_info,
     .validate_options = input_rawfile_validate_options,

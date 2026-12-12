@@ -24,7 +24,6 @@
 #include <sys/stat.h>
 #include <windows.h>
 #else
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
@@ -245,7 +244,8 @@ void platform_write_stderr(const char *buffer, size_t len) {
 #endif
 }
 
-FILE *platform_fopen(const char *path, const char *mode) {
+// Opens a UTF-8 path (_wfopen on Windows, fopen elsewhere).
+static FILE *platform_fopen(const char *path, const char *mode) {
   if (!path || !mode)
     return NULL;
 #ifdef _WIN32
@@ -378,19 +378,6 @@ const char *platform_get_basename(const char *path) {
   }
 #endif
   return last_sep ? (last_sep + 1) : path;
-}
-
-const char *platform_file_status_str(PlatformFileStatus status) {
-  switch (status) {
-  case PLATFORM_FILE_OK:
-    return "OK";
-  case PLATFORM_FILE_IS_DIRECTORY:
-    return "Path is a directory";
-  case PLATFORM_FILE_STATUS_ERROR:
-    return "Could not retrieve file status";
-  default:
-    return "Unknown file error";
-  }
 }
 
 PlatformFileStatus platform_file_verify(FILE *fp) {
@@ -548,7 +535,6 @@ void platform_set_thread_priority(ThreadPriority priority,
 #else
   // Note: macOS PRIO_DARWIN_THREAD only accepts 0 or PRIO_DARWIN_BG (not
   // negative nice values), so nice elevation is not supported on Darwin.
-  (void)nice_val;
 #endif
 
   if (nice_ok) {
@@ -846,12 +832,12 @@ char *platform_resolve_output_path(const char *path,
 }
 #endif
 
-// --- Dynamic Library Loading ---
+// --- Dynamic Library Loading (Windows only: SDK DLLs are bound at runtime) ---
 
-void *platform_dll_load(const char *dll_path) {
+#ifdef _WIN32
+static void *platform_dll_load(const char *dll_path) {
   if (!dll_path || dll_path[0] == '\0')
     return NULL;
-#ifdef _WIN32
   wchar_t dll_path_w[APP_MAX_PATH_BUFFER];
   if (MultiByteToWideChar(CP_UTF8, 0, dll_path, -1, dll_path_w,
                           APP_MAX_PATH_BUFFER) <= 0) {
@@ -863,46 +849,29 @@ void *platform_dll_load(const char *dll_path) {
     print_win_error("LoadLibraryW", GetLastError());
   }
   return (void *)handle;
-#else
-  void *handle = dlopen(dll_path, RTLD_NOW | RTLD_LOCAL);
-  if (!handle) {
-    log_error("dlopen failed: %s", dlerror());
-  }
-  return handle;
-#endif
 }
 
-#ifdef _WIN32
-void *platform_dll_load_w(const wchar_t *dll_path) {
+static void *platform_dll_load_w(const wchar_t *dll_path) {
   HMODULE handle = LoadLibraryW(dll_path);
   if (!handle) {
     print_win_error("LoadLibraryW", GetLastError());
   }
   return (void *)handle;
 }
-#endif
 
-void *platform_dll_get_symbol(void *handle, const char *symbol_name) {
+static void *platform_dll_get_symbol(void *handle, const char *symbol_name) {
   if (!handle)
     return NULL;
-#ifdef _WIN32
   /* Cast through size_t to silence ISO C -Wpedantic warnings about converting
    * function pointers to object pointers */
   return (void *)(size_t)GetProcAddress((HMODULE)handle, symbol_name);
-#else
-  return dlsym(handle, symbol_name);
-#endif
 }
 
 void platform_dll_unload(void *handle) {
-  if (!handle)
-    return;
-#ifdef _WIN32
-  FreeLibrary((HMODULE)handle);
-#else
-  dlclose(handle);
-#endif
+  if (handle)
+    FreeLibrary((HMODULE)handle);
 }
+#endif
 
 #ifdef _WIN32
 static bool platform_win_bind_symbols_internal(void *handle,

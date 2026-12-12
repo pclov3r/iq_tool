@@ -27,7 +27,6 @@
 // --- Default Configuration ---
 #define RTLSDR_DEFAULT_FILTER_ATTENUATION_DB 60.0f
 #define RTLSDR_DEFAULT_SAMPLE_RATE 2400000.0
-#define RTLSDR_PASSTHROUGH_BUFFER_SIZE 16384
 #define RTLSDR_DEMOD_AUDIO_BUFFER_SIZE (128 * 1024)
 
 // --- Private Module Configuration ---
@@ -48,7 +47,6 @@ typedef struct {
   char manufact[256];
   char product[256];
   char serial[256];
-  unsigned char *passthrough_buffer;
   atomic_int state;
 } RtlSdrContext;
 
@@ -213,14 +211,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
     return false;
   }
 
-  // Allocate persistent buffer for realtime passthrough (16KB)
-  private_data->passthrough_buffer = (unsigned char *)mem_arena_alloc(
-      &app->process_chain.setup_arena, RTLSDR_PASSTHROUGH_BUFFER_SIZE, false);
-
   driver_state_init(&private_data->state);
-  if (!private_data->passthrough_buffer) {
-    return false;
-  }
 
   private_data->dev = NULL; // Initialize resource state
   app->module.input_private_data = private_data;

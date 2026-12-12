@@ -211,7 +211,6 @@ void *process_chain_thread_chunker(void *arg) {
         item->frames_read = bytes_read / app->module.input_bytes_per_iq_sample;
         item->frames_to_write = (unsigned int)item->frames_read;
         item->packet_sample_format = app->module.input_format;
-        item->input_bytes_per_iq_sample = app->module.input_bytes_per_iq_sample;
         item->state = (bytes_read == 0) ? CHUNK_STATE_END_OF_STREAM
                                         : CHUNK_STATE_DATA; // EOF reached
 

@@ -338,7 +338,6 @@ typedef struct {
 
   // Continuous RF-clock-locked ASRC drift tracking (SDR vs TX crystal ppm)
   float hd_nominal_rate;
-  float hd_rate_trim_ppm;
   float drift_ppm_integrator;
   size_t drift_check_samples;
 
@@ -420,7 +419,6 @@ typedef struct {
   float hd_tx_gain_linear[WFMHD_MAX_PROGRAMS];
   unsigned int hd_common_delay_frames[WFMHD_MAX_PROGRAMS];
   unsigned int hd_latency_frames[WFMHD_MAX_PROGRAMS];
-  bool hd_service_info_valid[WFMHD_MAX_PROGRAMS];
   bool hd_mer_valid;
   float hd_mer_lower;
   float hd_mer_upper;
@@ -684,7 +682,6 @@ static const char *wfmhd_blend_state_name(WfmHdBlendState state) {
 }
 
 static void wfmhd_reset_hd_rate_trim(WfmHdContext *wfmhd) {
-  wfmhd->hd_rate_trim_ppm = 0.0f;
   wfmhd->drift_ppm_integrator = 0.0f;
   wfmhd->drift_check_samples = 0;
   if (wfmhd->hd_resampler_left)
@@ -746,7 +743,6 @@ static void wfmhd_reset_service_metadata(WfmHdContext *wfmhd) {
     wfmhd->hd_tx_gain_linear[program_index] = 1.0f;
     wfmhd->hd_common_delay_frames[program_index] = 0U;
     wfmhd->hd_latency_frames[program_index] = 0U;
-    wfmhd->hd_service_info_valid[program_index] = false;
   }
   wfmhd->ber_min = 1.0f;
   wfmhd->ber_max = 0.0f;
@@ -1095,7 +1091,6 @@ static void wfmhd_handle_nrsc5_audio_service(WfmHdContext *wfmhd,
         event_payload->audio_service.common_delay;
     wfmhd->hd_latency_frames[program_index] =
         event_payload->audio_service.latency;
-    wfmhd->hd_service_info_valid[program_index] = true;
   }
 }
 
@@ -2116,7 +2111,6 @@ static void wfmhd_track_clock_drift(WfmHdContext *wfmhd,
   float rate_trim_ppm = wfmhd_clamp_float(
       wfmhd->drift_ppm_integrator + (float)error_samples * 2.0f,
       -WFMHD_DRIFT_MAX_PPM, WFMHD_DRIFT_MAX_PPM);
-  wfmhd->hd_rate_trim_ppm = rate_trim_ppm;
 
   float adjusted_rate = wfmhd->hd_nominal_rate * (1.0f + rate_trim_ppm * 1e-6f);
   resamp_rrrf_set_rate(wfmhd->hd_resampler_left, adjusted_rate);

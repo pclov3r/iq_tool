@@ -106,7 +106,8 @@ void utility_format_duration(double total_seconds, char *buffer,
   snprintf(buffer, buffer_size, "%02lld:%02d:%02d", hours, minutes, seconds);
 }
 
-bool utility_prompt_for_overwrite(const char *path_for_messages) {
+// Asks on the terminal before an existing file is overwritten.
+static bool utility_prompt_for_overwrite(const char *path_for_messages) {
   FILE *tty = platform_open_tty();
   if (!tty) {
     log_error("Output file '%s' already exists and no interactive terminal is "

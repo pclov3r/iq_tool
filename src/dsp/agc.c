@@ -335,7 +335,6 @@ static const DspModuleInterface dsp_agc_api = {
     .is_active = dsp_agc_is_active,
     .initialize = dsp_agc_init,
     .process = dsp_agc_process,
-    .reset = dsp_agc_reset,
     .cleanup = NULL,
     .validate_options = dsp_agc_validate_options,
 };

@@ -73,7 +73,6 @@ typedef struct {
   double accum_mag_sum;
   double accum_mag_sq_sum;
   size_t stat_rate_threshold;
-  bool first_run;
 } NfmContext;
 
 // --- Config ---
@@ -179,7 +178,8 @@ static bool output_nfm_initialize(ModuleContext *context) {
       mem_arena_alloc(&app->process_chain.setup_arena,
                       out_samples * 2 * sizeof(int16_t), false);
 
-  nfm_decoder->first_run = true;
+  nfm_decoder->stat_rate_threshold =
+      (size_t)(nfm_decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
   return true;
 }
 
@@ -198,12 +198,6 @@ static size_t output_nfm_write_chunk(ModuleContext *context, const void *buffer,
   AppContext *app = context->app;
   NfmContext *nfm_decoder = (NfmContext *)app->module.output_private_data;
 
-  // Statics moved to Context struct
-  if (nfm_decoder->first_run) {
-    nfm_decoder->stat_rate_threshold =
-        (size_t)(nfm_decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
-    nfm_decoder->first_run = false;
-  }
   if (input_bytes == 0)
     return 0;
 

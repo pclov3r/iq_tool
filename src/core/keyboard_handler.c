@@ -113,9 +113,6 @@ static void *keyboard_listener_thread(void *arg) {
     if (key > 0 && key != EOF) {
       log_debug("Keyboard command received: '%c' (0x%02X)", key, key);
       // Broadcast keystroke to active modules
-      if (app->module.input_api && app->module.input_api->on_keypress) {
-        app->module.input_api->on_keypress(&context, key);
-      }
       if (app->module.output_api && app->module.output_api->on_keypress) {
         app->module.output_api->on_keypress(&context, key);
       }
@@ -141,11 +138,8 @@ static void *keyboard_listener_thread(void *arg) {
 void setup_keyboard_handler(AppContext *app) {
   if (!app)
     return;
-  bool wants_keyboard = false;
-  if (app->module.input_api && app->module.input_api->on_keypress)
-    wants_keyboard = true;
-  if (app->module.output_api && app->module.output_api->on_keypress)
-    wants_keyboard = true;
+  bool wants_keyboard =
+      app->module.output_api && app->module.output_api->on_keypress;
 
   if (!wants_keyboard) {
     return; // Don't steal terminal focus or trigger SIGTTOU if no modules care

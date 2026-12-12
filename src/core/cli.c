@@ -23,10 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Store original command-line arguments for improved error reporting.
-static int g_original_argc = 0;
-static const char **g_original_argv = NULL;
-
 #define OPTIONS_COUNT(x) (int)(sizeof(x) / sizeof((x)[0]))
 
 // --- Helper: append a block of options into the flat options buffer ---
@@ -277,8 +273,6 @@ build_cli_options(AppConfig *config, MemoryArena *arena,
 bool cli_parse(int argc, char *argv[], AppContext *app) {
   AppConfig *config = (AppConfig *)app->config;
   MemoryArena *arena = &app->process_chain.setup_arena;
-  g_original_argc = argc;
-  g_original_argv = (const char **)argv;
 
   // --- Stage 1: Targeted Pre-scan & Module Defaults ---
   const char *pre_input = NULL;
