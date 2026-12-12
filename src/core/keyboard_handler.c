@@ -72,6 +72,12 @@ static void *keyboard_listener_thread(void *arg) {
   bool term_modified = (tcsetattr(tty_fd, TCSANOW, &new_term) == 0);
 #endif
 
+#ifndef _WIN32
+  // ANSI escape sequences (ESC '[' or ESC 'O', then a final byte 0x40-0x7E)
+  // are dropped so keys like Home (ESC [ H) don't reach modules as letters.
+  enum { KEY_NORMAL, KEY_AFTER_ESC, KEY_IN_SEQUENCE } escape_state = KEY_NORMAL;
+#endif
+
   while (!is_shutdown_requested()) {
     int key = -1;
 
@@ -80,11 +86,27 @@ static void *keyboard_listener_thread(void *arg) {
     // directly
     if (_kbhit()) {
       key = _getch();
+      // Arrow and function keys arrive as 0x00/0xE0 plus a scan code; drop
+      // both so the scan code isn't taken for a letter (Up arrow is 'H').
+      if (key == 0x00 || key == 0xE0) {
+        (void)_getch();
+        key = -1;
+      }
     }
 #else
     unsigned char c;
     if (read(tty_fd, &c, 1) == 1) {
-      key = c;
+      if (escape_state == KEY_IN_SEQUENCE) {
+        if (c >= 0x40 && c <= 0x7E)
+          escape_state = KEY_NORMAL;
+      } else if (escape_state == KEY_AFTER_ESC && (c == '[' || c == 'O')) {
+        escape_state = KEY_IN_SEQUENCE;
+      } else if (c == 0x1B) {
+        escape_state = KEY_AFTER_ESC;
+      } else {
+        escape_state = KEY_NORMAL;
+        key = c;
+      }
     }
 #endif
 
