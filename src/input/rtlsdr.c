@@ -165,16 +165,12 @@ static void input_rtlsdr_stream_callback(unsigned char *buffer, uint32_t length,
                                          void *cb_context) {
   AppContext *app = (AppContext *)cb_context;
 
-  // --- HEARTBEAT ---
-
   if (is_shutdown_requested() || input_has_error(app)) {
     return;
   }
 
-  // --- NEW ARCHITECTURE: DUMP THE WHOLE BLOCK ---
-  // RTL-SDR provides interleaved CU8 (1 byte I, 1 byte Q = 2 bytes per sample).
-  // We no longer chop this up. We send the full hardware buffer to the ring
-  // buffer.
+  // RTL-SDR delivers interleaved CU8 (2 bytes per sample); the whole USB
+  // transfer is queued in one call.
   uint32_t num_samples = length / 2;
 
   if (!app->module.queue_samples(app->module.process_chain_context, buffer,

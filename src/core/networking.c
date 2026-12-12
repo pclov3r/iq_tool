@@ -8,7 +8,7 @@
  */
 
 #include "networking.h"
-#include "config/constants.h" // Added for NETWORK_SOCKET_TIMEOUT_MS
+#include "config/constants.h" // NETWORK_SOCKET_TIMEOUT_MS
 #include "log.h"
 #include "mem_arena.h"
 #include "platform.h" // Sets WIN32_LEAN_AND_MEAN before <windows.h>
@@ -19,7 +19,7 @@
 #include <errno.h>
 #include <netdb.h>
 #include <sys/socket.h>
-#include <sys/time.h> // Added for struct timeval
+#include <sys/time.h> // struct timeval
 #include <unistd.h>
 #endif
 

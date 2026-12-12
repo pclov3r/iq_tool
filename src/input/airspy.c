@@ -266,8 +266,6 @@ static bool input_airspy_validate_options(AppContext *app) {
 static int input_airspy_buffered_stream_callback(airspy_transfer *transfer) {
   AppContext *app = (AppContext *)transfer->ctx;
 
-  // --- HEARTBEAT ---
-
   if (is_shutdown_requested() || input_has_error(app)) {
     return -1;
   }

@@ -32,7 +32,7 @@
 #include "sample_conversion_functions.h"
 #include "common_types.h" // Provides SampleFormat, ComplexFloat
 #include "log.h"
-#include <assert.h> // Added for robust error checking in debug builds
+#include <assert.h>
 #include <limits.h>
 #include <math.h>
 #include <stddef.h> // For size_t

@@ -10,13 +10,12 @@
  * Key Features:
  * 1. **Atomic Writes:** Packets are either written entirely or dropped to
  * preserve stream integrity.
- * 2. **Alignment:** The 32-byte header ensures the payload is aligned for SIMD
- * operations.
+ * 2. **Fixed Header:** Every payload is preceded by a 32-byte header.
  * 3. **Stateful Reading:** The chunker can "sip" small chunks of data from a
  * large packet in the buffer, decoupling the hardware transfer size from the
  * DSP block size.
- * 4. **Self-Healing:** Uses a Magic Number to resynchronize if the stream is
- * corrupted.
+ * 4. **Corruption Check:** Each header carries a magic number; a mismatch
+ * stops the stream with an error instead of decoding garbage.
  *
  * Data Invariant:
  * All data payloads written to this stream MUST be Interleaved (I, Q, I, Q...).
@@ -55,10 +54,7 @@ struct SampleChunk;
 /**
  * @brief The packet header placed before every data payload in the ring buffer.
  *
- * We use explicit padding to ensure the total size is 32 bytes. This guarantees
- * that the payload immediately following this header starts on a 32-byte
- * aligned boundary (assuming the ring buffer itself is aligned), which is
- * critical for SIMD/AVX performance.
+ * Explicit padding keeps the header at exactly 32 bytes on every platform.
  */
 #include <assert.h>
 
@@ -74,7 +70,7 @@ typedef struct {
 #pragma pack(pop)
 
 static_assert(sizeof(PacketHeader) == 32,
-              "PacketHeader MUST be exactly 32 bytes for SIMD alignment");
+              "PacketHeader must be exactly 32 bytes");
 
 /**
  * @brief Tracks the state of the current packet being read by the consumer.

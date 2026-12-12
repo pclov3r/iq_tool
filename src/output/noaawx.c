@@ -1,6 +1,6 @@
 /**
  * @file output/noaawx.c
- * @brief NOAA weather satellite APT demodulator and image decoder module.
+ * @brief NOAA Weather Radio (NFM) demodulator with SAME/EAS alert decoding.
  */
 
 #include "app_context.h"
@@ -43,7 +43,6 @@ static int SAME_ALERT_EXTRA_REPEATS =
 static int SAME_ALERT_REPEAT_DELAY_SEC =
     10; // Delay between extra prints in seconds
 
-// Statics moved to Context struct
 
 // --- Context ---
 typedef struct {
@@ -89,13 +88,13 @@ typedef struct {
   bool is_unmuted;
   int num_eom_bursts;
 
-  // Statistics & Metrics (Moved from static scope)
+  // Statistics & Metrics
   size_t stat_counter;
   double accum_mag_sum;
   double accum_mag_sq_sum;
   size_t stat_rate_threshold;
 
-  // SAME Alert State (Moved from file-scope statics)
+  // SAME Alert State
   char same_alert_saved_header[256];
   int same_alert_repeat_counter;
   int same_alert_samples_until_next_print;
@@ -156,7 +155,7 @@ static bool output_noaawx_initialize(ModuleContext *context) {
   if (!decoder->audio_out)
     return false;
 
-  // 3. DSP Setup
+  // 1. DSP Setup
   decoder->input_samplerate =
       (float)context->config->baseband_sample_rate.rate_hz;
 
@@ -226,7 +225,7 @@ static bool output_noaawx_initialize(ModuleContext *context) {
              decoder->input_samplerate);
   }
 
-  // 4. Buffers
+  // 2. Buffers
   size_t in_samples = app->process_chain.alloc_size_samples;
   decoder->max_chunk_samples = in_samples;
   decoder->mono_buffer = mem_arena_alloc(&app->process_chain.setup_arena,
@@ -4107,7 +4106,7 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
       run_bit_wise_voting(decoder);
     }
 
-    // 1. Calculate block-level sum of magnitudes and sum of squares in double
+    // Block-level sum of magnitudes and sum of squares in double
     // precision to prevent catastrophic cancellation in variance.
     double block_mag_sum = 0.0;
     double block_mag_sq_sum = 0.0;

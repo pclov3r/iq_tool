@@ -155,7 +155,8 @@
 /**
  * @def PROCESS_CHAIN_MAX_CHUNKS
  * @brief Maximum number of chunks in the process_chain (Sanity Ceiling).
- * Prevents excessive RAM usage on very low sample rate signals.
+ * Prevents excessive RAM usage at very high sample rates, where the target
+ * buffer duration would otherwise need a huge number of chunks.
  */
 #define PROCESS_CHAIN_MAX_CHUNKS 16384
 

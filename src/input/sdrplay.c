@@ -211,7 +211,7 @@ static struct {
   double bandwidth_hz;
   float sdrplay_bandwidth_hz_arg;
   bool bandwidth_provided;
-  // New Flags for Notch Filters
+  // Notch filters
   bool notch_fm;
   bool notch_dab;
   bool notch_am;
@@ -443,8 +443,6 @@ static void input_sdrplay_buffered_stream_callback(
   SdrplayContext *private_data =
       (SdrplayContext *)app->module.input_private_data;
 
-  // --- HEARTBEAT ---
-
   if (is_shutdown_requested() || input_has_error(app)) {
     return;
   }
@@ -463,10 +461,10 @@ static void input_sdrplay_buffered_stream_callback(
 
     int16_t *interleaved_data = private_data->interleave_buffer;
 
-    // 2. Interleave using helper
+    // 1. Interleave using helper
     interleave_s16(xi, xq, interleaved_data, numSamples);
 
-    // 3. Write single Interleaved block to RingBuffer
+    // 2. Write single Interleaved block to RingBuffer
     if (!app->module.queue_samples(app->module.process_chain_context,
                                    interleaved_data, numSamples, CS16)) {
       /* Warning handled internally by process_chain */

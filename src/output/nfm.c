@@ -66,7 +66,7 @@ typedef struct {
   float *resamp_buffer; // Temp buffer for resampled audio
   int16_t *pcm_out;     // Final Interleaved PCM
 
-  // Statistics & Metrics (Moved from static scope)
+  // Statistics & Metrics
   size_t stat_counter;
   double accum_mag_sum;
   double accum_mag_sq_sum;
@@ -127,7 +127,7 @@ static bool output_nfm_initialize(ModuleContext *context) {
   if (!nfm_decoder->audio_out)
     return false;
 
-  // 3. DSP Setup
+  // 1. DSP Setup
   nfm_decoder->input_samplerate =
       (float)context->config->baseband_sample_rate.rate_hz;
   nfm_decoder->output_ratio =
@@ -163,7 +163,7 @@ static bool output_nfm_initialize(ModuleContext *context) {
            s_nfm_config.squelch_snr,
            s_nfm_config.disable_discriminator_filter ? "Disabled" : "Enabled");
 
-  // 4. Buffers
+  // 2. Buffers
   size_t in_samples = app->process_chain.alloc_size_samples;
   size_t out_samples =
       (size_t)ceil(in_samples * nfm_decoder->output_ratio) + 64;

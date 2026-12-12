@@ -133,15 +133,12 @@ static bool input_hackrf_validate_options(AppContext *app) {
 static int input_hackrf_buffered_stream_callback(hackrf_transfer *transfer) {
   AppContext *app = (AppContext *)transfer->rx_ctx;
 
-  // --- HEARTBEAT ---
-
   if (is_shutdown_requested() || input_has_error(app)) {
     return -1;
   }
 
-  // --- NEW ARCHITECTURE: DUMP THE WHOLE BLOCK ---
-  // HackRF provides interleaved CS8 (2 bytes per sample).
-  // valid_length is in bytes.
+  // HackRF delivers interleaved CS8 (2 bytes per sample); the whole USB
+  // transfer is queued in one call. valid_length is in bytes.
   if (!app->module.queue_samples(
           app->module.process_chain_context, transfer->buffer,
           transfer->valid_length / 2 /* num_samples */, CS8)) {

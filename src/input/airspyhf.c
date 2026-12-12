@@ -163,8 +163,6 @@ static int
 input_airspyhf_buffered_stream_callback(airspyhf_transfer_t *transfer) {
   AppContext *app = (AppContext *)transfer->ctx;
 
-  // --- HEARTBEAT ---
-
   if (is_shutdown_requested() || input_has_error(app)) {
     return -1;
   }

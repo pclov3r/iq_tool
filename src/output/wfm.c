@@ -163,7 +163,7 @@ typedef struct {
   size_t rds_display_counter;
   size_t rds_display_threshold;
 
-  // Statistics & Metrics (Moved from static scope)
+  // Statistics & Metrics
   size_t stat_counter;
   size_t pilot_stats_counter;
   double accum_mag_sum;
@@ -378,14 +378,14 @@ static bool output_wfm_initialize(ModuleContext *context) {
   if (!wfm_demod->audio_out)
     return false;
 
-  // 3. DSP Configuration
+  // 1. DSP Configuration
   float mpx_rate = (float)context->config->baseband_sample_rate.rate_hz;
   wfm_demod->input_samplerate = mpx_rate;
   wfm_demod->gain = s_wfm_config.gain_val;
   log_info("WFM: Baseband %.15g Hz | Audio %d Hz | De-emphasis %.15g us",
            mpx_rate, AUDIO_SAMPLE_RATE, s_wfm_config.deemph_us);
 
-  // 4. Create Liquid Objects
+  // 2. Create Liquid Objects
 
   float deviation = 75000.0f;
   // Engineering Note: We use the correct modulation index math here (deviation
@@ -455,7 +455,7 @@ static bool output_wfm_initialize(ModuleContext *context) {
       msresamp_rrrf_create(wfm_demod->output_resample_ratio,
                            context->config->dsp.filter.args.attenuation);
 
-  // 5. Scratch Buffers (Local Elastic Allocation)
+  // 3. Scratch Buffers (Local Elastic Allocation)
   // We calculate the maximum buffer size required for ANY stage of this
   // specific module. If upsampling (e.g. 32k -> 48k), the output buffer needs
   // more space than the input.
@@ -490,7 +490,7 @@ static bool output_wfm_initialize(ModuleContext *context) {
       return false;
   }
 
-  // 6. Initialize RDS (Enabled unless disabled)
+  // 4. Initialize RDS (Enabled unless disabled)
   if (!s_wfm_config.rds_disable) {
     bool is_rbds = (s_wfm_config.rds_standard == RDS_STANDARD_RBDS);
     wfm_demod->rds_decoder =

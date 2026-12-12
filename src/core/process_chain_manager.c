@@ -225,7 +225,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
     }
   }
 
-  // 3. Absolute Chunk Limit Safety Check (overflow-safe before adding padding)
+  // 4. Absolute Chunk Limit Safety Check (overflow-safe before adding padding)
   if (absolute_max_size >
       (size_t)PROCESS_CHAIN_MAX_CHUNK_SAMPLES -
           (size_t)PROCESS_CHAIN_BUFFER_PADDING_SAMPLES) {
@@ -246,7 +246,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   app->process_chain.alloc_size_samples = sample_allocation_count;
 
   // -------------------------------------------------------------------------
-  // 4. Calculate Dynamic ProcessChain Depth ("Trays")
+  // 5. Calculate Dynamic ProcessChain Depth ("Trays")
   // -------------------------------------------------------------------------
   double input_rate = config->input_sample_rate_hz;
 
@@ -357,7 +357,7 @@ static bool allocate_processing_buffers(AppConfig *config, AppContext *app) {
   }
 
   // -------------------------------------------------------------------------
-  // 5. Calculate Dynamic Ring Buffer Sizes
+  // 6. Calculate Dynamic Ring Buffer Sizes
   // -------------------------------------------------------------------------
 
   // Calculate input buffer size (for buffered mode when not pre-allocated by
@@ -388,7 +388,7 @@ bool process_chain_setup_buffers(ProcessChainContext *context) {
   AppConfig *config = context->config;
   AppContext *app = context->app;
 
-  // --- Step 0: Resolve Config & Allocate Memory Pools ---
+  // --- Step 1: Resolve Config & Allocate Memory Pools ---
   if (!resolve_process_chain_config(config, app))
     return false;
   if (!allocate_processing_buffers(config, app))
