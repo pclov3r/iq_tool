@@ -444,6 +444,12 @@ bool iq_correction_run_initial_calibration(
 
   void *state = iq_correction_init((AppConfig *)context->config, app,
                                    &app->process_chain.setup_arena);
+  if (!state) {
+    log_fatal("Failed to initialize I/Q calibration.");
+    if (dc_block_state)
+      dc_block_api->cleanup(dc_block_state);
+    return false;
+  }
 
   for (int block_index = 0; block_index < 64; block_index++) {
     size_t bytes_read = read_callback(user_data, raw_buffer, num_bytes);
@@ -451,10 +457,11 @@ bool iq_correction_run_initial_calibration(
       break;
 
     temp_chunk.frames_read = IQ_WORKING_BUFFER_LENGTH;
-    sample_convert_block_to_cf32(
-        temp_chunk.raw_input_data, temp_chunk.current_buffer,
-        temp_chunk.frames_read, temp_chunk.packet_sample_format,
-        ((AppConfig *)app->config)->dsp.input_gain);
+    if (!sample_convert_block_to_cf32(
+            temp_chunk.raw_input_data, temp_chunk.current_buffer,
+            temp_chunk.frames_read, temp_chunk.packet_sample_format,
+            ((AppConfig *)app->config)->dsp.input_gain))
+      break;
 
     if (dc_block_state) {
       temp_chunk.state = CHUNK_STATE_DATA;
@@ -462,18 +469,14 @@ bool iq_correction_run_initial_calibration(
     }
 
     iq_correction_run_estimation(state, temp_chunk.current_buffer);
-    if (state) {
-      atomic_store_explicit(&((IqState *)state)->last_optimization_time, 0.0,
-                            memory_order_relaxed);
-    }
+    atomic_store_explicit(&((IqState *)state)->last_optimization_time, 0.0,
+                          memory_order_relaxed);
   }
 
-  if (state) {
-    uint64_t final_packed = atomic_load_explicit(
-        &((IqState *)state)->packed_state, memory_order_relaxed);
-    unpack_iq_state(final_packed, &s_calibrated_phase, &s_calibrated_amplitude);
-    iq_correction_destroy(state);
-  }
+  uint64_t final_packed = atomic_load_explicit(
+      &((IqState *)state)->packed_state, memory_order_relaxed);
+  unpack_iq_state(final_packed, &s_calibrated_phase, &s_calibrated_amplitude);
+  iq_correction_destroy(state);
   if (dc_block_state) {
     dc_block_api->cleanup(dc_block_state);
   }
