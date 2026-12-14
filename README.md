@@ -344,7 +344,7 @@ Filter Quality Options
     --attenuation=<flt>                       Set global filter & resampler stop-band attenuation in dB. (Default: Auto).
 
 Filter Implementation Options
-    --filter-type=<str>                       Set filter implementation {fir|fft}. (Default: auto).
+    --filter-type=<str>                       Set filter implementation {fir|fft}. (Default: fft).
     --filter-fft-size=<int>                   Set FFT size for 'fft' filter type. Must be a power of 2.
 
 Hybrid WFM + HD Radio Output (wfmhd)

@@ -220,26 +220,6 @@ static void _invert_to_highpass_or_notch(liquid_float_complex *taps,
   taps[(taps_length - 1) / 2] += 1.0f + 0.0f * I;
 }
 
-static bool _is_filter_chain_complex(const AppConfig *config) {
-  for (int i = 0; i < config->dsp.filter.count; i++) {
-    const FilterRequest *request = &config->dsp.filter.requests[i];
-    if ((request->type == FILTER_TYPE_PASSBAND ||
-         request->type == FILTER_TYPE_STOPBAND) &&
-        fabsf(request->freq1_hz) > 1e-9f) {
-      return true;
-    }
-  }
-  return false;
-}
-
-static FilterTypeRequest _resolve_filter_type(const AppConfig *config,
-                                              bool is_complex) {
-  if (config->dsp.filter.type_req != FILTER_TYPE_AUTO) {
-    return config->dsp.filter.type_req;
-  }
-  return is_complex ? FILTER_TYPE_FFT : FILTER_TYPE_FIR;
-}
-
 static unsigned int _compute_stage_taps(const AppConfig *config,
                                         const FilterRequest *request,
                                         double sample_rate) {
@@ -444,16 +424,7 @@ static bool _compile_filter_object(AppConfig *config, FilterState *state,
     }
   }
 
-  FilterTypeRequest final_choice =
-      _resolve_filter_type(config, is_final_filter_complex);
-  if (config->dsp.filter.type_req == FILTER_TYPE_AUTO) {
-    log_info(is_final_filter_complex
-                 ? "Automatically choosing efficient FFT method by default."
-                 : "Symmetric filter detected. Using default low-latency FIR "
-                   "method.");
-  }
-
-  if (final_choice == FILTER_TYPE_FFT) {
+  if (config->dsp.filter.type_req == FILTER_TYPE_FFT) {
     log_info("Preparing FFT-based filter object (this may take a moment)...");
     unsigned int block_size = (unsigned int)_compute_fft_block_size(
         config, (size_t)master_taps_length);
@@ -637,7 +608,7 @@ static const struct argparse_option cli_options[] = {
         OPT_FLOAT(0, "attenuation", &s_attenuation, "Set global filter & resampler stop-band attenuation in dB. " "(Default: Auto).", NULL, 0, 0),
 
         OPT_GROUP("Filter Implementation Options"),
-        OPT_STRING(0, "filter-type", &s_filter_type_str, "Set filter implementation {fir|fft}. (Default: auto).", NULL, 0, 0),
+        OPT_STRING(0, "filter-type", &s_filter_type_str, "Set filter implementation {fir|fft}. (Default: fft).", NULL, 0, 0),
         OPT_INTEGER(0, "filter-fft-size", &s_filter_fft_size, "Set FFT size for 'fft' filter type. Must be a power of 2.", NULL, 0, 0),
 };
 // clang-format on
@@ -835,15 +806,10 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
       }
     }
     if (config->dsp.filter.args.fft_size != 0) {
-      if (config->dsp.filter.args.type_str &&
-          config->dsp.filter.type_req == FILTER_TYPE_FIR) {
+      if (config->dsp.filter.type_req == FILTER_TYPE_FIR) {
         log_error("--filter-fft-size cannot be used with an explicit "
                   "'--filter-type fir'.");
         return false;
-      }
-      if (config->dsp.filter.type_req != FILTER_TYPE_FFT) {
-        log_debug("--filter-fft-size forces filter type to FFT.");
-        config->dsp.filter.type_req = FILTER_TYPE_FFT;
       }
       int n = config->dsp.filter.args.fft_size;
       if (n < 4 || ((n & (n - 1)) != 0)) {
@@ -1092,8 +1058,7 @@ static size_t dsp_filter_get_chunk_size(AppConfig *config) {
     return 0;
   }
 
-  bool is_complex = _is_filter_chain_complex(config);
-  if (_resolve_filter_type(config, is_complex) != FILTER_TYPE_FFT) {
+  if (config->dsp.filter.type_req != FILTER_TYPE_FFT) {
     return 0;
   }
 

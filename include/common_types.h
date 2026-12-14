@@ -61,9 +61,8 @@ typedef enum {
 } FilterImplementationType;
 
 typedef enum {
-  FILTER_TYPE_AUTO,
-  FILTER_TYPE_FIR,
-  FILTER_TYPE_FFT
+  FILTER_TYPE_FFT, // Default (zero value): cheaper than FIR at every length
+  FILTER_TYPE_FIR
 } FilterTypeRequest;
 
 typedef enum {
