@@ -113,9 +113,13 @@ static bool _configure_filter_stage(AppConfig *config, AppContext *app) {
                 "excessive CPU usage.");
       config->dsp.filter.apply_post_resample = true;
     } else {
-      log_info("Filter cutoff (%.15g Hz) meets or exceeds output Nyquist "
-               "(%.15g Hz). Applying filter before resampling.",
-               max_filter_freq_hz, output_nyquist);
+      log_warn("Filter reaches %.15g Hz, which meets or exceeds the output "
+               "Nyquist frequency (%.15g Hz), so it runs before resampling at "
+               "the full input rate (%.15g Hz).",
+               max_filter_freq_hz, output_nyquist, input_rate);
+      log_warn("The resampler removes everything above %.15g Hz anyway. Keep "
+               "filters below it to run them after resampling.",
+               output_nyquist);
       config->dsp.filter.apply_post_resample = false;
     }
   }
