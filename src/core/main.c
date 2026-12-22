@@ -447,7 +447,7 @@ static void print_configuration_summary(const AppConfig *config,
           : "Unknown";
   utility_add_summary_item(&output_info, "Sample Type", "%s", sample_type_str);
 
-  if (config->output_module.payload == PAYLOAD_AUDIO) {
+  if (config->output_module.payload != PAYLOAD_IQ) {
     utility_add_summary_item(&output_info, "Baseband Sample Rate", "%.15g Hz",
                              app->dsp.process_chain_sample_rate_hz);
   } else {
@@ -469,7 +469,7 @@ static void print_configuration_summary(const AppConfig *config,
   process_chain_get_summary_info(app, &output_info);
 
   const char *agc_label =
-      (config->output_module.payload == PAYLOAD_AUDIO) ? "Baseband AGC" : "Output AGC";
+      (config->output_module.payload != PAYLOAD_IQ) ? "Baseband AGC" : "Output AGC";
 
   if (app->dsp.process_chain_agc.enable) {
     if (app->dsp.process_chain_agc.target_level > 0.0f) {
@@ -483,7 +483,7 @@ static void print_configuration_summary(const AppConfig *config,
     utility_add_summary_item(&output_info, agc_label, "Disabled");
   }
 
-  if (config->output_module.payload == PAYLOAD_AUDIO &&
+  if (config->output_module.payload != PAYLOAD_IQ &&
       app->dsp.process_chain_gain != 1.0f) {
     utility_add_summary_item(&output_info, "Baseband Gain", "%.2fx",
                              app->dsp.process_chain_gain);
@@ -527,8 +527,9 @@ static unsigned int samples_per_frame(SampleFormat format) {
 
 static void print_final_summary(const AppConfig *config, const AppContext *app,
                                 bool success) {
-  // If the output target is not a file (e.g., stdout), don't print a summary.
-  if (config->output_module.path_arg == NULL) {
+  // Only for I/Q written to a file, as the summary counts samples.
+  if (config->output_module.path_arg == NULL ||
+      config->output_module.payload != PAYLOAD_IQ) {
     return;
   }
 

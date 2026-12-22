@@ -40,6 +40,8 @@ typedef struct Module {
       int *count);           ///< Pointer to the CLI option function.
   bool requires_output_path; ///< For output modules, indicates if a file path
                              ///< argument is needed.
+  bool accepts_output_path;  ///< For output modules that can also do without a
+                             ///< file path.
   bool requires_input_path;  // For INPUT modules (read from file)
   bool module_defines_format;
   OutputPayload payload;

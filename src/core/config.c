@@ -19,7 +19,7 @@ bool validate_output_type_and_sample_format(AppConfig *config) {
     config->output_module.payload = out_mod->payload;
   }
 
-  if (config->output_module.payload == PAYLOAD_AUDIO) {
+  if (config->output_module.payload != PAYLOAD_IQ) {
     if (!config->baseband_sample_format.format_str) {
       if (out_mod && out_mod->module_defines_format) {
         config->baseband_sample_format.format_str = "cf32";
@@ -131,7 +131,7 @@ bool validate_option_combinations(AppConfig *config) {
     }
   }
 
-  if (config->output_module.payload == PAYLOAD_AUDIO) {
+  if (config->output_module.payload != PAYLOAD_IQ) {
     if (config->output_sample_rate.source >= CONFIG_SOURCE_PRESET) {
       log_error("--output-sample-rate cannot be used with demodulators. Please "
                 "use --baseband-sample-rate.");
@@ -195,8 +195,8 @@ bool validate_option_combinations(AppConfig *config) {
                 "resampling options.");
       return false;
     }
-    if (config->output_module.payload == PAYLOAD_AUDIO) {
-      log_error("Option --raw-passthrough cannot be used with audio "
+    if (config->output_module.payload != PAYLOAD_IQ) {
+      log_error("Option --raw-passthrough cannot be used with "
                 "demodulation modules.");
       return false;
     }

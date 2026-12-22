@@ -784,7 +784,7 @@ static bool dsp_filter_validate_options(struct AppContext *app) {
           resolved_attenuation = in_mod->default_filter_attenuation_db;
         } else {
           SampleFormat ref_format =
-              (config->output_module.payload == PAYLOAD_AUDIO)
+              (config->output_module.payload != PAYLOAD_IQ)
                   ? config->baseband_sample_format.format
                   : config->output_sample_format.format;
           const SampleFormatInfo *fmt_info =
@@ -1066,7 +1066,7 @@ static size_t dsp_filter_get_chunk_size(AppConfig *config) {
     return 0;
   }
 
-  double post_rate = (config->output_module.payload == PAYLOAD_AUDIO)
+  double post_rate = (config->output_module.payload != PAYLOAD_IQ)
                          ? config->baseband_sample_rate.rate_hz
                          : config->output_sample_rate.rate_hz;
   double sample_rate = config->dsp.filter.apply_post_resample

@@ -42,7 +42,15 @@ typedef enum {
   SC16Q11
 } SampleFormat;
 
-typedef enum { PAYLOAD_IQ, PAYLOAD_AUDIO } OutputPayload;
+/**
+ * @brief What an output module puts out. Everything but I/Q comes from a
+ * demodulator, which takes the --baseband-* options instead of --output-*.
+ */
+typedef enum {
+  PAYLOAD_IQ,
+  PAYLOAD_AUDIO,
+  PAYLOAD_TRANSPORT_STREAM ///< MPEG transport stream of digital television
+} OutputPayload;
 
 typedef enum {
   FILTER_TYPE_NONE,

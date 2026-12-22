@@ -324,8 +324,9 @@ void *process_chain_thread_output(void *arg) {
       size_t written = out_api->write_chunk(&context, item->final_output_data,
                                             bytes_to_write);
 
-      // Stats & Progress Reporting (Only for file outputs)
+      // Stats & Progress Reporting (Only for I/Q file outputs)
       if (config->output_module.path_arg != NULL &&
+          config->output_module.payload == PAYLOAD_IQ &&
           app->stats.progress_callback && written > 0) {
         size_t frames_written =
             (app->module.output_bytes_per_iq_sample > 0)

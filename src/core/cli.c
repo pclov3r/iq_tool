@@ -490,7 +490,8 @@ static bool validate_and_process_args(AppContext *app, int non_opt_argc,
     log_error("Invalid value for --output: '%s'.", config->output_module.name);
     return false;
   }
-  if (selected_output_module->requires_output_path) {
+  if (selected_output_module->requires_output_path ||
+      (selected_output_module->accepts_output_path && non_opt_argc > 0)) {
     if (non_opt_argc < 1) {
       log_error("Missing <out_file> argument for '--output %s'.",
                 config->output_module.name);
