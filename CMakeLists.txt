@@ -113,6 +113,31 @@ if(WITH_NRSC5)
     list(APPEND MODULE_FFAST_MATH_SOURCES src/output/wfmhd.c)
 endif()
 
+# ATSC needs no external package: the receiver is in-tree.
+option(WITH_ATSC "Enable ATSC 1.0 television output" OFF)
+if(WITH_ATSC)
+    set(LIBATSC_SOURCES
+        external/libatsc/atsc_channel.c
+        external/libatsc/atsc_equalizer.c
+        external/libatsc/atsc_fec.c
+        external/libatsc/atsc_filter.c
+        external/libatsc/atsc_frontend.c
+        external/libatsc/atsc_notch.c
+        external/libatsc/atsc_psip.c
+        external/libatsc/atsc_queue.c
+        external/libatsc/atsc_rs.c
+        external/libatsc/atsc_tables.c
+        external/libatsc/atsc_trellis.c
+        external/libatsc/libatsc.c
+    )
+    include_directories(external/libatsc)
+    list(APPEND MODULE_SOURCES src/output/atsc.c ${LIBATSC_SOURCES})
+    list(APPEND MODULE_DEFINITIONS WITH_ATSC)
+    list(APPEND MODULE_SUMMARY_LIST "  ATSC Support:        ENABLED (in-tree)")
+else()
+    list(APPEND MODULE_SUMMARY_LIST "  ATSC Support:        DISABLED (use -DWITH_ATSC=ON to enable)")
+endif()
+
 if(ANY_MODULE_REQUIRES_LIBUSB)
     find_package(LibUSB REQUIRED)
     include_directories(${LibUSB_INCLUDE_DIRS})
@@ -336,6 +361,10 @@ target_link_options(iq_tool PRIVATE
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     set_source_files_properties(${COMPILE_WITH_FFAST_MATH_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffast-math")
+    # The receiver recovers from NaN input only if comparisons with NaN work.
+    if(WITH_ATSC)
+        set_source_files_properties(${LIBATSC_SOURCES} PROPERTIES COMPILE_OPTIONS "-ffast-math;-fno-finite-math-only")
+    endif()
 endif()
 
 set_source_files_properties(${NETWORK_SOURCES} PROPERTIES COMPILE_OPTIONS "-fstack-protector-strong;-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2")

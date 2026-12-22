@@ -45,6 +45,7 @@ Second, it's worth knowing that this was a learning project for me. I chose to u
         *   **NOAAWX (SAME):** Demodulates NOAA Weather Radio signals and decodes SAME (Specific Area Message Encoding) alerts.
         *   **AM:** Demodulates AM signals using a Synchronous (PLL) detector, or standard Envelope detection.
         *   **NRSC5 (HD Radio):** Integrated support for demodulating and playing HD Radio streams (via `libnrsc5`).
+        *   **ATSC 1.0 Television:** Receives a 6 MHz 8-VSB channel and writes its MPEG transport stream to a file, or to stdout for a player such as `mpv`. Build with `-DWITH_ATSC=ON`; no extra library is needed. Needs an SNR of about 14 dB. The console lists the station's channels, often even when the signal is too weak to watch: leave it running for a few minutes.
 *   **Automatic Gain Control (AGC):** A Harris/LMS block-level tracker with a configurable deadband for digital (MER preservation) and analog signal leveling.
     *   **Filtering:**
         *   Apply low-pass, high-pass, band-pass, or notch FIR filters.
@@ -118,7 +119,7 @@ Second, it's worth knowing that this was a learning project for me. I chose to u
     cmake ..
 
     # Or, build with everything enabled
-    cmake -DWITH_RTLSDR=ON -DWITH_SDRPLAY=ON -DWITH_HACKRF=ON -DWITH_AIRSPY=ON -DWITH_AIRSPYHF=ON -DWITH_BLADERF=ON -DWITH_HYDRASDR=ON -DWITH_NRSC5=ON ..
+    cmake -DWITH_RTLSDR=ON -DWITH_SDRPLAY=ON -DWITH_HACKRF=ON -DWITH_AIRSPY=ON -DWITH_AIRSPYHF=ON -DWITH_BLADERF=ON -DWITH_HYDRASDR=ON -DWITH_NRSC5=ON -DWITH_ATSC=ON ..
 
     make or make -j N (Replace N with number of threads)
     make install 
@@ -356,6 +357,10 @@ NRSC5 Output (nrsc5)
     --nrsc5-program=<int>                     Select initial HD program/subchannel (0-7). (Required) Press keys 0-7 during playback to switch.
     --nrsc5-aas-dir=<str>                     Directory to dump AAS files (logos, maps, etc).
 
+ATSC 1.0 Television Output (atsc)
+ (Writes an MPEG transport stream to the output file, or to stdout without one)
+ (No module-specific options)
+
 Help & Version
     -v, --version                             show program's version number and exit
     -r, --revision                            show program's revision number and exit
@@ -392,6 +397,16 @@ iq_tool --input sdrplay --sdr-rf-freq 102.5e6 --sdrplay-lna-state 4 --sdrplay-an
 Tune an Airspy to 433.92 MHz with linearity gain, downsample to 250 ksps, and pipe the `cu8` output to `rtl_433` for decoding weather stations and sensors.
 ```bash
 iq_tool --input airspy --sdr-rf-freq 433.92e6 --airspy-gain-mode linearity --airspy-gain-value 15 --output stdout --output-sample-rate 250000 --output-sample-format cu8 | rtl_433 -r -
+```
+
+**Example 6: Watching ATSC 1.0 Television**
+Tune a HackRF to the **centre** of a 6 MHz channel (581 MHz is RF channel 32) and play it. The SDR must capture the whole channel, so use 8 to 10 MS/s and leave `--baseband-sample-rate` unset: the receiver works at the SDR's own rate. Set the analog bandwidth to about 7 MHz where the device has that option (`--bladerf-bandwidth`, `--sdrplay-bandwidth`). RTL-SDR and Airspy HF+ are too narrow.
+```bash
+iq_tool --input hackrf --sdr-rf-freq 581e6 --sdr-sample-rate 8e6 --hackrf-lna-gain 24 --hackrf-vga-gain 20 --dc-block --output atsc | mpv -
+```
+To record it to a file instead, give a file name after `atsc`:
+```bash
+iq_tool --input hackrf --sdr-rf-freq 581e6 --sdr-sample-rate 8e6 --hackrf-lna-gain 24 --hackrf-vga-gain 20 --dc-block --output atsc recording.ts
 ```
 
 ### Configuration via Presets
@@ -456,6 +471,7 @@ The sequence of threads and their responsibilities are as follows:
 4.  **Output Thread:**
     The final stage in the pipeline. It dequeues formatted buffers from `output_queue` and delivers them to the destination.
     *   **Synchronous Output (File/Stdout):** It manages backpressure; if the destination is slow, the output thread will block the pipeline to ensure no data is lost.
+    *   **ATSC Output:** It hands samples to the receiver in `external/libatsc`, which runs four threads of its own (synchronization and removal of narrow interference, two equalizer passes, trellis decoder/error correction) and writes the transport stream. Where the signal is too weak to decode, it adds up the damaged copies of the channel list, which stations repeat about three times a second, until the names can be read.
     *   **Real-time Output (Audio/Live):** For demodulator and audio modules (AM, NFM, WFM, NOAAWX, NRSC5), the output thread interacts with the OS sound driver or decoders. If the pipeline runs faster than real-time, the output thread manages timing to synchronize playback.
 
 #### The Modular System
@@ -478,6 +494,8 @@ The tool features a fully modular architecture designed to support additional da
 ### Acknowledgements
 
 A massive thank you to Benjamin of **[HydraSDR](https://hydrasdr.com/)** for generously providing a HydraSDR unit.
+
+Thank you to the **[GNU Radio](https://github.com/gnuradio/gnuradio)** project: its ATSC receiver was the reference for the one here, which also uses a Reed-Solomon decoder derived from Phil Karn's libfec.
 
 ### Contributing
 

@@ -22,6 +22,7 @@ MODULES=(
     "airspyhf REQUIRES_LIBUSB=YES"
     "hydrasdr REQUIRES_LIBUSB=YES"
     "nrsc5 REQUIRES_LIBUSB=NO"
+    "atsc REQUIRES_LIBUSB=NO"
 )
 
 # --- Dependency Path ---
@@ -108,6 +109,7 @@ usage() {
     echo "  --with-hackrf      Enable and link HackRF support."
     echo "  --with-bladerf     Enable and link bladeRF support."
     echo "  --with-nrsc5       Enable and link NRSC5 (HD Radio) support."
+    echo "  --with-atsc        Enable ATSC 1.0 television support."
     echo "  --with-airspy      Enable and link Airspy support."
     echo "  --with-airspyhf    Enable and link Airspy HF+ support."
     echo "  --with-hydrasdr    Enable and link HydraSDR support."
@@ -220,7 +222,11 @@ for entry in "${MODULES[@]}"; do
         # Dynamically inject the CMake vars
         inc_var="${mod^^}_INCLUDE_DIR"
         lib_var="${mod^^}_LIBRARY"
-        inject_module "${mod^^}" "${!inc_var}" "${!lib_var}"
+        if [ -n "${!inc_var}" ]; then
+            inject_module "${mod^^}" "${!inc_var}" "${!lib_var}"
+        else
+            cmake_opts+=("-DWITH_${mod^^}=ON") # In-tree module, no library
+        fi
 
         # Dynamically check if a DLL variable exists and add it (skip nrsc5 intentionally)
         dll_var="${mod^^}_DLL"

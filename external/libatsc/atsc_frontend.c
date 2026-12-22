@@ -1,0 +1,534 @@
+/**
+ * @file atsc_frontend.c
+ * @brief Pilot acquisition, carrier PLL, matched filter, symbol timing and
+ * segment sync.
+ *
+ *   IQ -> NCO (pilot to DC) -> polyphase RRC filter, sampled once per symbol
+ *      -> level control -> pilot removal -> segment sync
+ *
+ * The polyphase filter is matched filter, resampler and timing interpolator in
+ * one, so any input rate wide enough for the channel works. One complex sample
+ * per symbol keeps the whole 6 MHz channel, which lets the equalizer correct
+ * timing phase as well as echoes.
+ *
+ * Channel selection, DC removal and tuning belong to iq_tool.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+#include "atsc_internal.h"
+#include <limits.h>
+#include <liquid.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Chunk and FFT sizes up to 20 MS/s. Each doubling of the rate beyond that
+// doubles them, so that the loops and the pilot search always work on about the
+// same length of time.
+enum { BASE_CHUNK = 64, BASE_FFT_SIZE = 8192 };
+#define BASE_MAX_RATE 20e6
+
+enum {
+  PHASES = 256, // timing resolution of the polyphase filter
+  FFT_AVERAGES = 16,
+  MAX_SYMBOLS = 256 // symbols one chunk can produce
+};
+
+#define PILOT_SEARCH_HZ 200e3
+#define PILOT_MIN_RATIO 12.0f // pilot bin over the median bin
+#define PLL_BANDWIDTH_HZ 1500.0
+#define PILOT_LOST_SEC 0.25
+#define LEVEL_CHUNKS 4096 // averaging time of the level control
+#define PILOT_CHUNKS 1024 // ... and of the pilot lock detector
+
+// d(early - late)/d(timing) of the +5 -5 -5 +5 segment sync, per symbol.
+#define TIMING_SLOPE 26.7f
+
+// Segment sync is judged on averaged segments, every CHECK_SEGMENTS.
+enum {
+  CHECK_SEGMENTS = 8,
+  SEARCH_SEGMENTS = 16,  // averaged before the first decision
+  PULL_IN_SEGMENTS = 96, // for the timing loop to settle
+  MISPLACED_CHECKS = 16  // failed in a row before giving up
+};
+
+typedef enum { SYNC_SEARCH, SYNC_PULL_IN, SYNC_TRACK } SyncState;
+
+struct AtscFrontEnd {
+  AtscReceiver *receiver;
+  int chunk; // input samples per PLL update; divides IQ_BLOCK
+  float complex *mixed;
+  nco_crcf oscillator;
+  firpfb_cccf filter;
+
+  // pilot acquisition
+  bool pilot_found;
+  AtscNotch *notch;
+  float complex *search_samples;
+  int search_count, search_length, fft_size;
+  float complex *fft_in, *fft_out;
+  fftplan fft;
+  float *spectrum; // and room for a sorted copy
+
+  // carrier loop
+  float phase_gain, frequency_gain;
+  float pilot_i, pilot_power; // smoothed, for lock detection
+  int pilot_lost;
+
+  // level and pilot removal
+  float power, mean_i, mean_q;
+  int64_t level_count;
+
+  // symbol timing: next output instant, in input samples
+  double next_symbol, nominal_step, clock_error;
+
+  // segment sync
+  SyncState sync_state;
+  int segment_count, segment_position, symbols_to_skip, misplaced_checks;
+  bool restart;
+  float segment_i[SEGMENT_SYMBOLS], segment_q[SEGMENT_SYMBOLS];
+  float segment_mean[SEGMENT_SYMBOLS];
+};
+
+// --- Setup ---
+
+static double
+root_raised_cosine(double time,
+                   double rolloff) { // time in periods of SYMBOL_RATE / 2
+  if (fabs(time) < 1e-9)
+    return 1.0 - rolloff + 4.0 * rolloff / M_PI;
+  double divisor = 1.0 - 16.0 * rolloff * rolloff * time * time;
+  if (fabs(divisor) < 1e-9)
+    return rolloff / sqrt(2.0) *
+           ((1 + 2 / M_PI) * sin(M_PI / (4 * rolloff)) +
+            (1 - 2 / M_PI) * cos(M_PI / (4 * rolloff)));
+  return (sin(M_PI * time * (1 - rolloff)) +
+          4 * rolloff * time * cos(M_PI * time * (1 + rolloff))) /
+         (M_PI * time * divisor);
+}
+
+// RRC centred on the channel, i.e. PILOT_OFFSET above the pilot.
+static firpfb_cccf make_filter(double sample_rate) {
+  const double half_span = 8.0;
+  double samples_per_period = sample_rate / (ATSC_SYMBOL_RATE / 2);
+  double span = 2 * half_span * samples_per_period; // input samples
+  if (span > INT_MAX / (2 * PHASES))
+    return NULL; // absurd sample rate
+  int taps = ((int)ceil(span) + 3) & ~3;
+  int length = taps * PHASES;
+  float complex *coefficients = malloc((size_t)length * sizeof *coefficients);
+  if (!coefficients)
+    return NULL;
+  for (int n = 0; n < length; n++) {
+    double time = (n - length / 2) / (double)PHASES; // input samples
+    double window = liquid_kaiser((unsigned)n, (unsigned)length, 2.0f);
+    coefficients[n] = (float complex)(
+        window * root_raised_cosine(time / samples_per_period, ATSC_ROLLOFF) /
+        samples_per_period *
+        cexp(I * 2 * M_PI * ATSC_PILOT_OFFSET / sample_rate * time));
+  }
+  firpfb_cccf filter =
+      firpfb_cccf_create(PHASES, coefficients, (unsigned)length);
+  free(coefficients);
+  return filter;
+}
+
+// --- Pilot acquisition ---
+
+// Find the pilot in the averaged spectrum. Returns false if nothing stands out.
+static bool find_pilot(AtscFrontEnd *front_end, double *error_hz) {
+  const int size = front_end->fft_size;
+  double bin_hz = front_end->receiver->sample_rate / size;
+  int half = (int)(PILOT_SEARCH_HZ / bin_hz);
+  int centre = (int)lround(-ATSC_PILOT_OFFSET / bin_hz);
+  int width = 2 * half + 1;
+  float *power = front_end->spectrum, *sorted = power + width;
+  memset(power, 0, (size_t)width * sizeof *power);
+
+  for (int average = 0; average < FFT_AVERAGES; average++) {
+    for (int n = 0; n < size; n++)
+      front_end->fft_in[n] =
+          front_end->search_samples[average * size + n] *
+          (0.5f - 0.5f * cosf(2 * (float)M_PI * (float)n / (float)size));
+    fft_execute(front_end->fft);
+    for (int bin = 0; bin < width; bin++) {
+      float complex value =
+          front_end->fft_out[(centre - half + bin + size) % size];
+      power[bin] +=
+          crealf(value) * crealf(value) + cimagf(value) * cimagf(value);
+    }
+  }
+
+  int best = 1;
+  for (int bin = 1; bin < width - 1; bin++)
+    if (power[bin] > power[best])
+      best = bin;
+  memcpy(sorted, power, (size_t)width * sizeof *sorted);
+  bool found = power[best] > PILOT_MIN_RATIO * atsc_median(sorted, width) &&
+               power[best] > 0;
+  if (found) {
+    // Parabolic interpolation on log power.
+    float left = logf(power[best - 1] + 1e-30f), middle = logf(power[best]),
+          right = logf(power[best + 1] + 1e-30f);
+    float curve = left - 2 * middle + right;
+    double offset = curve < 0 ? 0.5 * (left - right) / curve : 0.0;
+    *error_hz = (centre - half + best + offset) * bin_hz + ATSC_PILOT_OFFSET;
+  }
+  return found;
+}
+
+// --- Segment sync ---
+
+static void lose_segment_sync(AtscFrontEnd *front_end) {
+  front_end->sync_state = SYNC_SEARCH;
+  front_end->segment_count = 0;
+  front_end->misplaced_checks = 0;
+  front_end->restart = true;
+  memset(front_end->segment_mean, 0, sizeof front_end->segment_mean);
+  front_end->clock_error = 0;
+  atomic_store(&front_end->receiver->stats.front_locked, false);
+}
+
+// Move the segment boundary forward by `shift` symbols.
+static void shift_boundary(AtscFrontEnd *front_end, int shift) {
+  float shifted[SEGMENT_SYMBOLS];
+  for (int n = 0; n < SEGMENT_SYMBOLS; n++)
+    shifted[n] = front_end->segment_mean[(n + shift) % SEGMENT_SYMBOLS];
+  memcpy(front_end->segment_mean, shifted, sizeof shifted);
+  front_end->symbols_to_skip = shift;
+  front_end->segment_count = 0;
+}
+
+static void locate_sync(const float *mean, int *best, float *best_value,
+                        float *at_zero, float *rms) {
+  float sum = 0;
+  *best = 0;
+  *best_value = -1e9f;
+  for (int n = 0; n < SEGMENT_SYMBOLS; n++) {
+    float correlation = mean[n] - mean[(n + 1) % SEGMENT_SYMBOLS] -
+                        mean[(n + 2) % SEGMENT_SYMBOLS] +
+                        mean[(n + 3) % SEGMENT_SYMBOLS];
+    if (n == 0)
+      *at_zero = correlation;
+    if (correlation > *best_value)
+      *best_value = correlation, *best = n;
+    sum += correlation * correlation;
+  }
+  *rms = sqrtf(sum / SEGMENT_SYMBOLS);
+}
+
+static void steer_timing(AtscFrontEnd *front_end) {
+  const float *sync = front_end->segment_i;
+  float late =
+      (sync[2] + sync[3] - sync[0] - sync[1]) / TIMING_SLOPE; // symbols
+  late = fminf(fmaxf(late, -0.5f), 0.5f);
+  bool pull_in = front_end->sync_state == SYNC_PULL_IN;
+  double phase_gain = pull_in ? 0.12 : 0.02,
+         frequency_gain = pull_in ? 4e-3 : 1e-4;
+  front_end->clock_error -= frequency_gain * late / SEGMENT_SYMBOLS;
+  front_end->clock_error = fmin(fmax(front_end->clock_error, -300e-6), 300e-6);
+  front_end->next_symbol -= phase_gain * late * front_end->nominal_step;
+}
+
+static void output_segment(AtscFrontEnd *front_end) {
+  SymbolSegment *output = atsc_queue_begin_write(&front_end->receiver->symbols);
+  output->restart = front_end->restart;
+  memcpy(output->i, front_end->segment_i, sizeof output->i);
+  memcpy(output->q, front_end->segment_q, sizeof output->q);
+  atsc_queue_end_write(&front_end->receiver->symbols);
+  front_end->restart = false;
+}
+
+static void finish_segment(AtscFrontEnd *front_end) {
+  const float rate =
+      front_end->sync_state == SYNC_SEARCH ? 1.0f / 8 : 1.0f / 16;
+  for (int n = 0; n < SEGMENT_SYMBOLS; n++)
+    front_end->segment_mean[n] +=
+        rate * (front_end->segment_i[n] - front_end->segment_mean[n]);
+  front_end->segment_count++;
+
+  if (front_end->sync_state != SYNC_SEARCH)
+    steer_timing(front_end);
+
+  if (front_end->sync_state == SYNC_TRACK)
+    output_segment(front_end);
+
+  if (front_end->segment_count % CHECK_SEGMENTS)
+    return;
+  int best;
+  float peak, here, rms;
+  locate_sync(front_end->segment_mean, &best, &peak, &here, &rms);
+
+  switch (front_end->sync_state) {
+  case SYNC_SEARCH:
+    if (front_end->segment_count >= SEARCH_SEGMENTS && peak > 5.0f * rms) {
+      front_end->sync_state = SYNC_PULL_IN;
+      shift_boundary(front_end, best);
+    }
+    break;
+  case SYNC_PULL_IN:
+    if (peak < 4.0f * rms) {
+      lose_segment_sync(front_end);
+    } else if (best != 0 && peak > 1.2f * here) {
+      shift_boundary(front_end, best);
+    } else if (front_end->segment_count >= PULL_IN_SEGMENTS) {
+      front_end->sync_state = SYNC_TRACK;
+      front_end->segment_count = 0;
+      atomic_store(&front_end->receiver->stats.front_locked, true);
+    }
+    break;
+  case SYNC_TRACK:
+    atomic_store(&front_end->receiver->stats.clock_ppm,
+                 (float)(-front_end->clock_error * 1e6));
+    if (here > 3.0f * rms && !(best != 0 && peak > 1.3f * here)) {
+      front_end->misplaced_checks = 0;
+    } else if (++front_end->misplaced_checks >= MISPLACED_CHECKS) {
+      lose_segment_sync(front_end);
+    }
+    break;
+  }
+}
+
+// --- Per-chunk processing ---
+
+static void restart_acquisition(AtscFrontEnd *front_end) {
+  lose_segment_sync(front_end);
+  front_end->pilot_found = false;
+  front_end->search_count = 0;
+  atsc_notch_reset(front_end->notch); // it sees no input during the search
+}
+
+// Mix the pilot to DC, filter, and sample once per symbol.
+static int sample_symbols(AtscFrontEnd *front_end, const float complex *input,
+                          float complex symbols[MAX_SYMBOLS]) {
+  int count = 0;
+  nco_crcf_mix_block_down(front_end->oscillator, (float complex *)input,
+                          front_end->mixed, (unsigned)front_end->chunk);
+  double step = front_end->nominal_step * (1.0 + front_end->clock_error);
+  for (int n = 0; n < front_end->chunk; n++) {
+    firpfb_cccf_push(front_end->filter, front_end->mixed[n]);
+    while (front_end->next_symbol < 1.0 && count < MAX_SYMBOLS) {
+      int phase = front_end->next_symbol > 0
+                      ? (int)(front_end->next_symbol * PHASES)
+                      : 0;
+      firpfb_cccf_execute(front_end->filter, (unsigned)phase,
+                          &symbols[count++]);
+      front_end->next_symbol += step;
+    }
+    front_end->next_symbol -= 1.0;
+  }
+  return count;
+}
+
+// The pilot is the chunk mean; nearby data barely reaches Q.
+static void steer_carrier(AtscFrontEnd *front_end, float complex pilot) {
+  float error = cargf(pilot);
+  error = fminf(fmaxf(error, -1.0f), 1.0f);
+  nco_crcf_adjust_phase(front_end->oscillator, front_end->phase_gain * error);
+  nco_crcf_adjust_frequency(front_end->oscillator, front_end->frequency_gain *
+                                                       error /
+                                                       (float)front_end->chunk);
+}
+
+// Track pilot and signal level, quickly at first, then slowly. Returns the gain
+// that brings the data symbols to their nominal levels.
+static float track_level(AtscFrontEnd *front_end, float complex pilot,
+                         float power) {
+  front_end->level_count++;
+  float rate = fmaxf(1.0f / (float)front_end->level_count, 1.0f / LEVEL_CHUNKS);
+  front_end->power += rate * (power - front_end->power);
+  front_end->mean_i += rate * (crealf(pilot) - front_end->mean_i);
+  front_end->mean_q += rate * (cimagf(pilot) - front_end->mean_q);
+  float variance = front_end->power - front_end->mean_i * front_end->mean_i;
+  return variance > 0 ? sqrtf(ATSC_DATA_POWER / variance) : 0.0f;
+}
+
+// False once the pilot has been out of phase lock for PILOT_LOST_SEC.
+static bool pilot_present(AtscFrontEnd *front_end, float complex pilot) {
+  float rate = 1.0f / PILOT_CHUNKS;
+  front_end->pilot_i += rate * (crealf(pilot) - front_end->pilot_i);
+  front_end->pilot_power +=
+      rate * (crealf(pilot) * crealf(pilot) + cimagf(pilot) * cimagf(pilot) -
+              front_end->pilot_power);
+  if (front_end->level_count <= LEVEL_CHUNKS)
+    return true;
+  bool ok = front_end->pilot_i > 0.5f * sqrtf(front_end->pilot_power) &&
+            front_end->pilot_power > 0;
+  front_end->pilot_lost = ok ? 0 : front_end->pilot_lost + 1;
+  return front_end->pilot_lost * (double)front_end->chunk <=
+         PILOT_LOST_SEC * front_end->receiver->sample_rate;
+}
+
+// Returns false when the pilot has been lost.
+static bool process_chunk(AtscFrontEnd *front_end, const float complex *input) {
+  float complex symbols[MAX_SYMBOLS];
+  int count = sample_symbols(front_end, input, symbols);
+  if (count == 0)
+    return true;
+
+  float complex pilot = 0;
+  float power = 0;
+  for (int k = 0; k < count; k++) {
+    pilot += symbols[k];
+    power += crealf(symbols[k]) * crealf(symbols[k]);
+  }
+  pilot /= (float)count;
+  power /= (float)count;
+
+  steer_carrier(front_end, pilot);
+  float gain = track_level(front_end, pilot, power);
+  if (!pilot_present(front_end, pilot))
+    return false;
+
+  for (int k = 0; k < count; k++) {
+    if (front_end->symbols_to_skip > 0) {
+      front_end->symbols_to_skip--;
+      continue;
+    }
+    front_end->segment_i[front_end->segment_position] =
+        gain * (crealf(symbols[k]) - front_end->mean_i);
+    front_end->segment_q[front_end->segment_position] =
+        gain * (cimagf(symbols[k]) - front_end->mean_q);
+    if (++front_end->segment_position == SEGMENT_SYMBOLS) {
+      front_end->segment_position = 0;
+      finish_segment(front_end);
+    }
+  }
+  return true;
+}
+
+static void start_tracking(AtscFrontEnd *front_end, double error_hz) {
+  double sample_rate = front_end->receiver->sample_rate;
+  nco_crcf_reset(front_end->oscillator);
+  nco_crcf_set_frequency(
+      front_end->oscillator,
+      (float)(2 * M_PI * (error_hz - ATSC_PILOT_OFFSET) / sample_rate));
+  firpfb_cccf_reset(front_end->filter);
+  front_end->power = front_end->mean_i = front_end->mean_q = 0;
+  front_end->pilot_i = front_end->pilot_power = 0;
+  front_end->level_count = 0;
+  front_end->pilot_lost = 0;
+  front_end->next_symbol = 0;
+  front_end->segment_position = front_end->symbols_to_skip = 0;
+  front_end->pilot_found = true;
+}
+
+static double pilot_hz(const AtscFrontEnd *front_end) {
+  return nco_crcf_get_frequency(front_end->oscillator) *
+         front_end->receiver->sample_rate / (2 * M_PI);
+}
+
+static void process_samples(AtscFrontEnd *front_end, const float complex *input,
+                            int count) {
+  for (int start = 0; start + front_end->chunk <= count;
+       start += front_end->chunk)
+    if (!process_chunk(front_end, input + start)) {
+      restart_acquisition(front_end);
+      return;
+    }
+  atomic_store(&front_end->receiver->stats.carrier_hz,
+               (float)(pilot_hz(front_end) + ATSC_PILOT_OFFSET));
+}
+
+static void acquire(AtscFrontEnd *front_end, const IqBlock *block) {
+  memcpy(front_end->search_samples + front_end->search_count, block->iq,
+         (size_t)block->count * sizeof *front_end->search_samples);
+  front_end->search_count += block->count;
+  if (front_end->search_count < front_end->search_length)
+    return;
+
+  double error_hz;
+  int available = front_end->search_count;
+  front_end->search_count = 0;
+  if (find_pilot(front_end, &error_hz)) {
+    start_tracking(front_end, error_hz);
+    process_samples(front_end, front_end->search_samples,
+                    available); // demodulate what we just searched
+  }
+}
+
+// --- Lifecycle ---
+
+AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
+  double sample_rate = receiver->sample_rate;
+  AtscFrontEnd *front_end = calloc(1, sizeof *front_end);
+  if (!front_end)
+    return NULL;
+  front_end->receiver = receiver;
+  front_end->restart = true;
+  front_end->nominal_step = sample_rate / ATSC_SYMBOL_RATE;
+  front_end->chunk = BASE_CHUNK;
+  front_end->fft_size = BASE_FFT_SIZE;
+  for (double rate = sample_rate;
+       rate > BASE_MAX_RATE && front_end->chunk < IQ_BLOCK; rate /= 2) {
+    front_end->chunk *= 2;
+    front_end->fft_size *= 2;
+  }
+  front_end->search_length = front_end->fft_size * FFT_AVERAGES;
+  size_t fft_size = (size_t)front_end->fft_size;
+  front_end->oscillator = nco_crcf_create(LIQUID_VCO);
+  front_end->filter = make_filter(sample_rate);
+  front_end->mixed =
+      malloc((size_t)front_end->chunk * sizeof *front_end->mixed);
+  front_end->search_samples =
+      malloc(((size_t)front_end->search_length + IQ_BLOCK) *
+             sizeof *front_end->search_samples);
+  front_end->fft_in = malloc(fft_size * sizeof *front_end->fft_in);
+  front_end->fft_out = malloc(fft_size * sizeof *front_end->fft_out);
+  front_end->spectrum = malloc(2 * fft_size * sizeof *front_end->spectrum);
+  if (front_end->fft_in && front_end->fft_out)
+    front_end->fft =
+        fft_create_plan((unsigned)front_end->fft_size, front_end->fft_in,
+                        front_end->fft_out, LIQUID_FFT_FORWARD, 0);
+  front_end->notch = atsc_notch_create(sample_rate);
+  if (!front_end->notch || !front_end->oscillator || !front_end->filter ||
+      !front_end->mixed || !front_end->search_samples || !front_end->spectrum ||
+      !front_end->fft) {
+    atsc_frontend_destroy(front_end);
+    return NULL;
+  }
+
+  // Second-order loop, damping 0.707.
+  double bandwidth = PLL_BANDWIDTH_HZ * front_end->chunk / sample_rate / 0.53;
+  front_end->phase_gain = (float)(2 * 0.707 * bandwidth);
+  front_end->frequency_gain = (float)(bandwidth * bandwidth);
+  return front_end;
+}
+
+void atsc_frontend_destroy(AtscFrontEnd *front_end) {
+  if (!front_end)
+    return;
+  if (front_end->fft)
+    fft_destroy_plan(front_end->fft);
+  if (front_end->filter)
+    firpfb_cccf_destroy(front_end->filter);
+  if (front_end->oscillator)
+    nco_crcf_destroy(front_end->oscillator);
+  atsc_notch_destroy(front_end->notch);
+  free(front_end->spectrum);
+  free(front_end->fft_in);
+  free(front_end->fft_out);
+  free(front_end->search_samples);
+  free(front_end->mixed);
+  free(front_end);
+}
+
+void *atsc_frontend_run(void *arg) {
+  AtscReceiver *receiver = arg;
+  AtscFrontEnd *front_end = receiver->front_end;
+  IqBlock *block;
+  while ((block = atsc_queue_begin_read(&receiver->iq))) {
+    if (block->restart)
+      restart_acquisition(front_end);
+    if (front_end->pilot_found)
+      atsc_notch_run(front_end->notch, block->iq, block->count,
+                     pilot_hz(front_end));
+    if (front_end->pilot_found)
+      process_samples(front_end, block->iq, block->count);
+    else
+      acquire(front_end, block);
+    atsc_queue_end_read(&receiver->iq);
+  }
+  atsc_queue_close(&receiver->symbols);
+  return NULL;
+}
