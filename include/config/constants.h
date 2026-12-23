@@ -141,10 +141,12 @@
  * @def PROCESS_CHAIN_TARGET_BUFFER_DURATION_SEC
  * @brief Target amount of time to buffer inside the processing chain.
  *
- * Instead of a hardcoded number of chunks, we calculate the depth dynamically
- * to ensure we have enough buffer to survive disk stalls (e.g. 2 seconds).
+ * Instead of a hardcoded number of chunks, we calculate the depth dynamically.
+ * This only has to smooth out the scheduling of the threads: longer stalls,
+ * such as a busy disk, are covered by the input ring buffer. Each second costs
+ * up to 28 bytes per sample, or 224 MB at 8 MHz.
  */
-#define PROCESS_CHAIN_TARGET_BUFFER_DURATION_SEC 2.0f
+#define PROCESS_CHAIN_TARGET_BUFFER_DURATION_SEC 0.5f
 
 /**
  * @def PROCESS_CHAIN_MIN_CHUNKS
