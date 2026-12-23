@@ -133,86 +133,114 @@ static size_t _ring_buffer_read_exact(RingBuffer *buffer, void *dst,
   return total_read;
 }
 
-int64_t packet_serializer_read_packet(
+typedef enum {
+  HEADER_DATA,
+  HEADER_RESET,
+  HEADER_END_OF_STREAM,
+  HEADER_INVALID
+} HeaderResult;
+
+// Reads the next packet header and, for data, prepares `state` for its payload.
+static HeaderResult _read_header(RingBuffer *buffer, SerializerState *state) {
+  PacketHeader header;
+  memset(&header, 0, sizeof(header));
+
+  size_t bytes_read = _ring_buffer_read_exact(buffer, &header, sizeof(header));
+  if (bytes_read == 0)
+    return HEADER_END_OF_STREAM;
+
+  if (bytes_read < sizeof(header) || header.magic != IQPK_MAGIC) {
+    log_error("Stream Sync Error: Magic number mismatch or truncated header "
+              "(read %zu/%zu, expected 0x%08X, got 0x%08X).",
+              bytes_read, sizeof(header), IQPK_MAGIC, header.magic);
+    return HEADER_INVALID;
+  }
+
+  if (header.flags & PACKET_FLAG_STREAM_RESET)
+    return HEADER_RESET;
+
+  if (header.num_samples == 0) {
+    log_error("Stream Error: Received zero-length non-reset data packet.");
+    return HEADER_INVALID;
+  }
+
+  state->samples_remaining_in_packet = header.num_samples;
+  state->current_packet_format = (SampleFormat)header.format_id;
+  return HEADER_DATA;
+}
+
+int64_t packet_serializer_read_chunk(
     RingBuffer *buffer, SampleChunk *target_chunk, SerializerState *state,
     bool *is_reset_event, size_t request_size_samples, bool raw_passthrough) {
-  *is_reset_event = false;
+  *is_reset_event = state->reset_pending;
+  state->reset_pending = false;
+  if (*is_reset_event)
+    return 0;
 
-  // 1. Fetch Header if needed
-  if (state->samples_remaining_in_packet == 0) {
-    PacketHeader header;
-    memset(&header, 0, sizeof(header));
-
-    size_t bytes_read = _ring_buffer_read_exact(buffer, &header, sizeof(header));
-
-    if (bytes_read == 0)
-      return 0; // End of Stream (Normal)
-
-    if (bytes_read < sizeof(header) || header.magic != IQPK_MAGIC) {
-      log_error("Stream Sync Error: Magic number mismatch or truncated header "
-                "(read %zu/%zu, expected 0x%08X, got 0x%08X).",
-                bytes_read, sizeof(header), IQPK_MAGIC, header.magic);
-      return -1;
-    }
-
-    if (header.flags & PACKET_FLAG_STREAM_RESET) {
-      *is_reset_event = true;
-      return 0;
-    }
-
-    if (header.num_samples == 0) {
-      log_error("Stream Error: Received zero-length non-reset data packet.");
-      return -1;
-    }
-
-    state->samples_remaining_in_packet = header.num_samples;
-    state->current_packet_format = (SampleFormat)header.format_id;
-  }
-
-  // 2. Read Payload
-  size_t samples_to_read = request_size_samples;
-  if (samples_to_read > state->samples_remaining_in_packet) {
-    samples_to_read = state->samples_remaining_in_packet;
-  }
-
-  // Validate format
-  const SampleFormatInfo *pkt_fmt_info =
-      get_format_info_by_enum(state->current_packet_format);
-  size_t bpp = pkt_fmt_info ? pkt_fmt_info->bytes_per_iq_sample : 0;
-  if (bpp == 0)
-    return -1;
-
-  void *target_buffer = raw_passthrough
-                            ? (void *)target_chunk->final_output_data
-                            : target_chunk->raw_input_data;
+  unsigned char *target_buffer = raw_passthrough
+                                     ? target_chunk->final_output_data
+                                     : target_chunk->raw_input_data;
   size_t capacity_bytes = raw_passthrough
                               ? target_chunk->final_output_capacity_bytes
                               : target_chunk->raw_input_capacity_bytes;
+  size_t samples_read = 0;
 
-  // Validate capacity
-  size_t capacity_samples = capacity_bytes / bpp;
-  if (capacity_samples == 0) {
-    log_error("Stream Error: Target chunk buffer capacity (%zu B) too small "
-              "for sample size (%zu B).",
-              capacity_bytes, bpp);
-    return -1;
+  while (samples_read < request_size_samples) {
+    if (state->samples_remaining_in_packet == 0) {
+      HeaderResult result = _read_header(buffer, state);
+      if (result == HEADER_INVALID)
+        return -1;
+      if (result == HEADER_END_OF_STREAM)
+        break;
+      if (result == HEADER_RESET) {
+        // Samples from before the reset go out first, in a chunk of their own.
+        if (samples_read > 0)
+          state->reset_pending = true;
+        else
+          *is_reset_event = true;
+        break;
+      }
+    }
+
+    // A chunk holds one format only.
+    if (samples_read > 0 &&
+        state->current_packet_format != target_chunk->packet_sample_format)
+      break;
+    target_chunk->packet_sample_format = state->current_packet_format;
+
+    size_t bytes_per_sample =
+        get_bytes_per_iq_sample(state->current_packet_format);
+    if (bytes_per_sample == 0)
+      return -1;
+
+    size_t samples_to_read = request_size_samples - samples_read;
+    if (samples_to_read > state->samples_remaining_in_packet)
+      samples_to_read = state->samples_remaining_in_packet;
+    size_t capacity_samples = capacity_bytes / bytes_per_sample;
+    if (samples_to_read > capacity_samples - samples_read)
+      samples_to_read = capacity_samples - samples_read;
+    if (samples_to_read == 0) {
+      if (samples_read > 0)
+        break;
+      log_error("Stream Error: Target chunk buffer capacity (%zu B) too small "
+                "for sample size (%zu B).",
+                capacity_bytes, bytes_per_sample);
+      return -1;
+    }
+
+    // Read exact payload bytes across partial ring buffer reads
+    size_t bytes_to_read = samples_to_read * bytes_per_sample;
+    if (_ring_buffer_read_exact(buffer,
+                                target_buffer + samples_read * bytes_per_sample,
+                                bytes_to_read) < bytes_to_read) {
+      log_error(
+          "Stream Error: Unexpected end of buffer while reading payload.");
+      return -1;
+    }
+
+    state->samples_remaining_in_packet -= (uint32_t)samples_to_read;
+    samples_read += samples_to_read;
   }
-  if (samples_to_read > capacity_samples)
-    samples_to_read = capacity_samples;
 
-  if (samples_to_read == 0)
-    return -1;
-
-  // Read exact payload bytes across partial ring buffer reads
-  size_t bytes_to_read = samples_to_read * bpp;
-  if (_ring_buffer_read_exact(buffer, target_buffer, bytes_to_read) <
-      bytes_to_read) {
-    log_error("Stream Error: Unexpected end of buffer while reading payload.");
-    return -1;
-  }
-
-  state->samples_remaining_in_packet -= samples_to_read;
-  target_chunk->packet_sample_format = state->current_packet_format;
-
-  return (int64_t)samples_to_read;
+  return (int64_t)samples_read;
 }

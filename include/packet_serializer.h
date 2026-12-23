@@ -12,8 +12,8 @@
  * preserve stream integrity.
  * 2. **Fixed Header:** Every payload is preceded by a 32-byte header.
  * 3. **Stateful Reading:** The chunker can "sip" small chunks of data from a
- * large packet in the buffer, decoupling the hardware transfer size from the
- * DSP block size.
+ * large packet in the buffer, or fill one chunk from several small packets,
+ * decoupling the hardware transfer size from the DSP block size.
  * 4. **Corruption Check:** Each header carries a magic number; a mismatch
  * stops the stream with an error instead of decoding garbage.
  *
@@ -84,6 +84,8 @@ typedef struct {
                                         ///< current ring buffer packet.
   SampleFormat
       current_packet_format; ///< The sample format of the current packet.
+  bool reset_pending; ///< A reset was read, but samples from before it came
+                      ///< first.
 } SerializerState;
 
 /**
@@ -137,8 +139,9 @@ packet_serializer_write_reset_event(struct RingBuffer *buffer);
 /**
  * @brief Reads data from the ring buffer into a SampleChunk.
  *
- * This function acts as a state machine. It handles reading the Packet Header
- * and sipping the Payload in chunks.
+ * This function acts as a state machine. It handles reading the Packet Headers
+ * and sipping the Payloads, waiting for more packets until the chunk is full. A
+ * reset, a change of sample format or the end of the stream ends a chunk early.
  *
  * @param buffer The source ring buffer.
  * @param target_chunk The SampleChunk to fill with data. The
@@ -150,15 +153,15 @@ packet_serializer_write_reset_event(struct RingBuffer *buffer);
  * chunk.
  * @param raw_passthrough If true, read payload directly into final_output_data.
  *
- * @return The actual number of samples read (may be less than requested if the
- *         packet ends), 0 if end-of-stream or reset event, or -1 on fatal
+ * @return The actual number of samples read (less than requested if the chunk
+ *         ended early), 0 if end-of-stream or reset event, or -1 on fatal
  * error.
  */
-int64_t packet_serializer_read_packet(struct RingBuffer *buffer,
-                                      struct SampleChunk *target_chunk,
-                                      SerializerState *state,
-                                      bool *is_reset_event,
-                                      size_t request_size_samples,
-                                      bool raw_passthrough);
+int64_t packet_serializer_read_chunk(struct RingBuffer *buffer,
+                                     struct SampleChunk *target_chunk,
+                                     SerializerState *state,
+                                     bool *is_reset_event,
+                                     size_t request_size_samples,
+                                     bool raw_passthrough);
 
 #endif // PACKET_SERIALIZER_H_

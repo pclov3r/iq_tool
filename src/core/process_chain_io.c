@@ -107,7 +107,7 @@ void *process_chain_thread_chunker(void *arg) {
 
       // Call the serializer with the state and the calculated elastic request
       // size
-      int64_t frames_read = packet_serializer_read_packet(
+      int64_t frames_read = packet_serializer_read_chunk(
           app->process_chain.input_ring_buffer, item, &state, &is_reset,
           app->process_chain.read_chunk_size, config->dsp.raw_passthrough);
 
