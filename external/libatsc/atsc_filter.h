@@ -19,21 +19,18 @@ enum { ADAPT_BLOCK = 4 }; // symbols per tap update
 // Least lengths in symbols; training adds taps where echoes need them.
 enum { FORWARD_TAPS = 96, PAST_TAPS = 192 };
 
-// As wide as the CPU's registers: wider vectors compile, but to slow code. Taps
-// come in multiples of the width.
+// As wide as the CPU's registers: wider vectors compile, but to slow code.
 #ifdef __AVX__
 enum { VECTOR_FLOATS = 8 };
 #else
 enum { VECTOR_FLOATS = 4 };
 #endif
-_Static_assert(TAPS_MULTIPLE % VECTOR_FLOATS == 0,
-               "taps must fill whole vectors");
 typedef float Vector __attribute__((vector_size(VECTOR_FLOATS * sizeof(float)),
                                     aligned(4), may_alias));
 #define LOAD_VECTOR(p) (*(const Vector *)(p))
 
 // Four accumulators keep the dot product from waiting on the latency of each
-// addition.
+// addition. GCC uses only one for a plain loop, which is slower.
 static inline float dot_product(const float *left, const float *right,
                                 int count) {
   Vector sum0 = {0}, sum1 = {0}, sum2 = {0}, sum3 = {0};
@@ -59,14 +56,14 @@ static inline float dot_product(const float *left, const float *right,
 }
 
 // taps[k] += sum over j of gradient[j] * samples[j + k]: ADAPT_BLOCK LMS
-// updates in one pass.
-static inline void add_gradient(float *taps, const float gradient[ADAPT_BLOCK],
-                                const float *samples, int count) {
-  for (int k = 0; k < count; k += VECTOR_FLOATS)
-    *(Vector *)(taps + k) += gradient[0] * LOAD_VECTOR(samples + k) +
-                             gradient[1] * LOAD_VECTOR(samples + k + 1) +
-                             gradient[2] * LOAD_VECTOR(samples + k + 2) +
-                             gradient[3] * LOAD_VECTOR(samples + k + 3);
+// updates in one pass. The compiler vectorizes this well, but only if it knows
+// that the arrays don't overlap.
+static inline void add_gradient(float *restrict taps,
+                                const float gradient[ADAPT_BLOCK],
+                                const float *restrict samples, int count) {
+  for (int k = 0; k < count; k++)
+    taps[k] += gradient[0] * samples[k] + gradient[1] * samples[k + 1] +
+               gradient[2] * samples[k + 2] + gradient[3] * samples[k + 3];
 }
 
 // Around symbol n, tap k applies to sample n - lookback + k (forward), to
