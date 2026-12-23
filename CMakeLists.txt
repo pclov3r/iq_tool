@@ -66,22 +66,29 @@ set(MODULE_LIBRARIES "")
 set(MODULE_DEFINITIONS "")
 set(MODULE_SUMMARY_LIST "")
 
+# A module whose code is all in this tree has NONE as its package.
 macro(register_module OPTION_FLAG DESCRIPTION SUMMARY_NAME PKG_NAME SRC_FILE REQUIRES_LIBUSB NEEDS_FFAST_MATH)
     option(${OPTION_FLAG} "${DESCRIPTION}" OFF)
-    string(TOUPPER "${PKG_NAME}" PKG_UPPER)
-    set(${PKG_UPPER}_INCLUDE_DIR "" CACHE PATH "Manual include path for lib${PKG_NAME}")
-    set(${PKG_UPPER}_LIBRARY "" CACHE PATH "Manual library path for lib${PKG_NAME}")
+    if(NOT "${PKG_NAME}" STREQUAL "NONE")
+        string(TOUPPER "${PKG_NAME}" PKG_UPPER)
+        set(${PKG_UPPER}_INCLUDE_DIR "" CACHE PATH "Manual include path for lib${PKG_NAME}")
+        set(${PKG_UPPER}_LIBRARY "" CACHE PATH "Manual library path for lib${PKG_NAME}")
+    endif()
 
     if(${OPTION_FLAG})
-        find_package(${PKG_NAME} REQUIRED)
+        if("${PKG_NAME}" STREQUAL "NONE")
+            set(LIB_STR "in-tree")
+        else()
+            find_package(${PKG_NAME} REQUIRED)
+            include_directories(${${PKG_NAME}_INCLUDE_DIRS})
+            string(REPLACE ";" " " LIB_STR "${${PKG_NAME}_LIBRARIES}")
+        endif()
 
         if(${NEEDS_FFAST_MATH})
             list(APPEND MODULE_FFAST_MATH_SOURCES src/${SRC_FILE})
         else()
             list(APPEND MODULE_SOURCES src/${SRC_FILE})
         endif()
-
-        include_directories(${${PKG_NAME}_INCLUDE_DIRS})
 
         if(NOT (${OPTION_FLAG} STREQUAL "WITH_SDRPLAY" AND WIN32))
             list(APPEND MODULE_LIBRARIES ${${PKG_NAME}_LIBRARIES} ${ARGN})
@@ -93,7 +100,6 @@ macro(register_module OPTION_FLAG DESCRIPTION SUMMARY_NAME PKG_NAME SRC_FILE REQ
             set(ANY_MODULE_REQUIRES_LIBUSB TRUE)
         endif()
 
-        string(REPLACE ";" " " LIB_STR "${${PKG_NAME}_LIBRARIES}")
         list(APPEND MODULE_SUMMARY_LIST "  ${SUMMARY_NAME} ENABLED (${LIB_STR})")
     else()
         list(APPEND MODULE_SUMMARY_LIST "  ${SUMMARY_NAME} DISABLED (use -D${OPTION_FLAG}=ON to enable)")
@@ -109,12 +115,11 @@ register_module(WITH_SDRPLAY     "Enable SDRplay device support"        "SDRplay
 register_module(WITH_HACKRF      "Enable HackRF device support"         "HackRF Support:     "    HackRF       input/hackrf.c      TRUE       FALSE)       # NONE
 register_module(WITH_BLADERF     "Enable BladeRF device support"        "BladeRF Support:    "    BladeRF      input/bladerf.c     TRUE       FALSE)       # NONE
 register_module(WITH_NRSC5       "Enable NRSC5 output support"          "NRSC5 Support:      "    NRSC5        output/nrsc5.c      FALSE      TRUE         "${CMAKE_DL_LIBS}")
+register_module(WITH_ATSC        "Enable ATSC 1.0 television output"    "ATSC Support:       "    NONE         output/atsc.c       FALSE      FALSE)       # NONE
 if(WITH_NRSC5)
     list(APPEND MODULE_FFAST_MATH_SOURCES src/output/wfmhd.c)
 endif()
 
-# ATSC needs no external package: the receiver is in-tree.
-option(WITH_ATSC "Enable ATSC 1.0 television output" OFF)
 if(WITH_ATSC)
     set(LIBATSC_SOURCES
         external/libatsc/atsc_channel.c
@@ -131,11 +136,7 @@ if(WITH_ATSC)
         external/libatsc/libatsc.c
     )
     include_directories(external/libatsc)
-    list(APPEND MODULE_SOURCES src/output/atsc.c ${LIBATSC_SOURCES})
-    list(APPEND MODULE_DEFINITIONS WITH_ATSC)
-    list(APPEND MODULE_SUMMARY_LIST "  ATSC Support:        ENABLED (in-tree)")
-else()
-    list(APPEND MODULE_SUMMARY_LIST "  ATSC Support:        DISABLED (use -DWITH_ATSC=ON to enable)")
+    list(APPEND MODULE_SOURCES ${LIBATSC_SOURCES})
 endif()
 
 if(ANY_MODULE_REQUIRES_LIBUSB)
