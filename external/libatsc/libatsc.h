@@ -44,11 +44,13 @@ typedef struct {
   float mer_db;     ///< Modulation error ratio, at the equalizer output
   float carrier_hz; ///< Pilot offset from its nominal frequency
   float clock_ppm;  ///< Transmitter symbol clock relative to the input's
-  uint64_t packets; ///< Totals since creation
-  uint64_t bad_packets;
-  uint64_t decoded_bits;   ///< In packets that came out right
-  uint64_t corrected_bits; ///< Of those, wrong before error correction
-  uint64_t relocks;        ///< Times decoding was lost after having locked
+  // Totals since creation; every packet is counted as one of these
+  uint64_t good_packets;      ///< Arrived without errors
+  uint64_t corrected_packets; ///< Had errors, all of them corrected
+  uint64_t bad_packets;       ///< Had more errors than can be corrected
+  uint64_t decoded_bits;      ///< In packets that came out right
+  uint64_t corrected_bits;    ///< Of those, wrong before error correction
+  uint64_t relocks;           ///< Times decoding was lost after having locked
   int channel_count; ///< 0 until known; on a weak signal it may grow slowly
   AtscChannel channels[ATSC_MAX_CHANNELS];
 } AtscStatus;

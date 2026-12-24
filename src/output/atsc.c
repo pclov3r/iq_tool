@@ -26,7 +26,6 @@
 
 #define NEEDED_MER_DB 14
 #define CHANNELS_INTERVAL_SEC 30
-#define BER_CHARS 16
 #define STREAM_BUFFER_BYTES (8 * 1024 * 1024) // about 3 seconds
 #define STREAM_WRITE_BYTES (256 * ATSC_TS_PACKET_BYTES)
 
@@ -49,6 +48,9 @@ typedef struct {
   double last_channels_time;
   double power_sum; // of the samples since the last status
   size_t power_count;
+  // Bit error ratio, of the readings since the signal was found
+  double ber_sum, ber_min, ber_max;
+  int ber_count;
 } AtscOutputContext;
 
 // --- Helper Functions ---
@@ -140,14 +142,23 @@ static void report_channels(AtscOutputContext *data, const AtscStatus *status,
   }
 }
 
-// The share of bits that arrived wrong, in the packets that could be corrected.
-static void format_ber(char text[BER_CHARS], uint64_t corrected_bits,
-                       uint64_t decoded_bits) {
-  if (decoded_bits > 0)
-    snprintf(text, BER_CHARS, "%f",
-             (double)corrected_bits / (double)decoded_bits);
-  else
-    snprintf(text, BER_CHARS, "n/a");
+// The share of bits that arrived wrong, in the packets that could be corrected,
+// or -1 if there were none.
+static double bit_error_ratio(uint64_t corrected_bits, uint64_t decoded_bits) {
+  return decoded_bits > 0 ? (double)corrected_bits / (double)decoded_bits : -1;
+}
+
+static void report_ber(AtscOutputContext *data, double ber) {
+  if (ber < 0) {
+    log_info("ATSC: BER: n/a");
+    return;
+  }
+  data->ber_min = data->ber_count > 0 ? fmin(data->ber_min, ber) : ber;
+  data->ber_max = data->ber_count > 0 ? fmax(data->ber_max, ber) : ber;
+  data->ber_sum += ber;
+  data->ber_count++;
+  log_info("ATSC: BER: %f, avg: %f, min: %f, max: %f", ber,
+           data->ber_sum / data->ber_count, data->ber_min, data->ber_max);
 }
 
 static void add_power(AtscOutputContext *data, const float complex *samples,
@@ -181,17 +192,25 @@ static void report_status(AtscOutputContext *data) {
   } else if (changed || !measured) {
     log_info("ATSC: %s", atsc_state_text(status.state));
   } else {
-    char ber[BER_CHARS];
-    format_ber(ber, status.corrected_bits - data->last_status.corrected_bits,
-               status.decoded_bits - data->last_status.decoded_bits);
-    log_info("ATSC: MER: %.1f dB, BER: %s, dBFS: %.1f, carrier: %+.0f Hz, "
-             "clock: %+.1f ppm, packets: %" PRIu64 ", bad: %" PRIu64,
-             status.mer_db, ber,
+    log_info("ATSC: dBFS: %.1f",
              utility_calculate_dbfs(
-                 (float)(data->power_sum / (double)data->power_count)),
-             status.carrier_hz, status.clock_ppm,
-             status.packets - data->last_status.packets,
+                 (float)(data->power_sum / (double)data->power_count)));
+    log_info("ATSC: MER: %.1f dB", status.mer_db);
+    report_ber(data,
+               bit_error_ratio(
+                   status.corrected_bits - data->last_status.corrected_bits,
+                   status.decoded_bits - data->last_status.decoded_bits));
+    log_info("ATSC: Carrier: %+.0f Hz, clock: %+.1f ppm", status.carrier_hz,
+             status.clock_ppm);
+    log_info("ATSC: Packets: %" PRIu64 " good, %" PRIu64 " corrected, %" PRIu64
+             " bad",
+             status.good_packets - data->last_status.good_packets,
+             status.corrected_packets - data->last_status.corrected_packets,
              status.bad_packets - data->last_status.bad_packets);
+  }
+  if (!measured) {
+    data->ber_sum = 0;
+    data->ber_count = 0;
   }
   data->power_sum = 0;
   data->power_count = 0;
@@ -323,11 +342,14 @@ static void output_atsc_cleanup(ModuleContext *context) {
   if (data->stream != stdout && fclose(data->stream) != 0)
     log_error("ATSC: Failed to finish the output file: %s", strerror(errno));
 
-  char ber[BER_CHARS];
-  format_ber(ber, status.corrected_bits, status.decoded_bits);
-  log_info("ATSC: Received %" PRIu64 " packets, %" PRIu64
-           " uncorrectable, BER: %s, lock lost %" PRIu64 " times.",
-           status.packets, status.bad_packets, ber, status.relocks);
+  double ber = bit_error_ratio(status.corrected_bits, status.decoded_bits);
+  char ber_text[16] = "n/a";
+  if (ber >= 0)
+    snprintf(ber_text, sizeof ber_text, "%f", ber);
+  log_info("ATSC: Total packets: %" PRIu64 " good, %" PRIu64
+           " corrected, %" PRIu64 " bad, BER: %s, lock lost %" PRIu64 " times.",
+           status.good_packets, status.corrected_packets, status.bad_packets,
+           ber_text, status.relocks);
   atomic_store_explicit(&app->stats.final_output_size_bytes,
                         (int_least64_t)data->bytes_written,
                         memory_order_relaxed);

@@ -43,6 +43,7 @@ struct AtscFec {
   uint8_t bytes[RING_BYTES];        // still interleaved
   bool known[RING_BYTES];           // part of a corrected packet
   int8_t decoded_in[RING_SEGMENTS]; // by packet: which pass, or NOT_DECODED
+  bool damaged[RING_SEGMENTS];      // by packet: it had errors to correct
   int64_t last_run[PASSES];         // latest group each pass has worked on
   int8_t weights[RING_BYTES][8]; // of each bit, lowest first; on weak signals
   int64_t weighed_from;          // the groups since this one have them
@@ -158,6 +159,8 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
     codeword[k] = fec->bytes[places[k]];
   }
   int fixed = atsc_rs_decode(codeword);
+  if (fixed != 0)
+    fec->damaged[packet % RING_SEGMENTS] = true;
   if (fixed < 0)
     return false;
   // All zeros is what the trellis decoder makes of no signal. It is a valid
@@ -208,12 +211,15 @@ static void check_strength(AtscReceiver *receiver, bool good) {
 static void output_packet(AtscReceiver *receiver, int64_t index) {
   AtscFec *fec = receiver->fec;
   bool good = fec->decoded_in[index % RING_SEGMENTS] != NOT_DECODED;
-  atomic_fetch_add(&receiver->stats.packets, 1);
+  if (!good)
+    atomic_fetch_add(&receiver->stats.bad_packets, 1);
+  else if (fec->damaged[index % RING_SEGMENTS])
+    atomic_fetch_add(&receiver->stats.corrected_packets, 1);
+  else
+    atomic_fetch_add(&receiver->stats.good_packets, 1);
   check_strength(receiver, good);
   if (good)
     fec->started = true;
-  else
-    atomic_fetch_add(&receiver->stats.bad_packets, 1);
   if (!fec->started)
     return;
 
@@ -265,8 +271,10 @@ static void run_pass(AtscReceiver *receiver, int pass, int64_t group) {
     if (packet < 0 || packet + INTERLEAVER_SEGMENTS >= fec->end)
       continue;
     int8_t *decoded_in = &fec->decoded_in[packet % RING_SEGMENTS];
-    if (pass == 0)
+    if (pass == 0) {
       *decoded_in = NOT_DECODED;
+      fec->damaged[packet % RING_SEGMENTS] = false;
+    }
     if (*decoded_in == NOT_DECODED && changed &&
         decode_packet(receiver, packet))
       *decoded_in = (int8_t)pass;
