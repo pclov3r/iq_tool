@@ -1,10 +1,11 @@
 /**
  * @file atsc_filter.h
- * @brief The adaptive filter that both equalizer passes use.
+ * @brief The adaptive filter that all equalizer passes use, and its inner
+ * loops.
  *
  * Feed-forward taps work on the complex samples and produce a real output;
  * feedback taps cancel echoes using symbol decisions: those of earlier symbols
- * and, in the second pass, of later ones too.
+ * and, in the second and third pass, of later ones too.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -14,7 +15,7 @@
 #include "atsc_internal.h"
 #include <string.h>
 
-enum { ADAPT_BLOCK = 4 }; // symbols per tap update
+enum { ADAPT_BLOCK = 8 }; // symbols per tap update
 
 // Least lengths in symbols; training adds taps where echoes need them.
 enum { FORWARD_TAPS = 96, PAST_TAPS = 192 };
@@ -55,15 +56,46 @@ static inline float dot_product(const float *left, const float *right,
   return sum;
 }
 
-// taps[k] += sum over j of gradient[j] * samples[j + k]: ADAPT_BLOCK LMS
-// updates in one pass. The compiler vectorizes this well, but only if it knows
-// that the arrays don't overlap.
+// The two inner loops for a whole block. Doing its symbols side by side loads
+// each tap once instead of ADAPT_BLOCK times. The compiler vectorizes both
+// well, but only if the symbols are written out and the arrays can't overlap.
+_Static_assert(ADAPT_BLOCK == 8, "the loops below are written out for 8");
+
+// sums[j] += dot product of the taps and samples[j ...]
+static inline void add_products(float sums[restrict ADAPT_BLOCK],
+                                const float *restrict taps,
+                                const float *restrict samples, int count) {
+  float sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0, sum4 = 0, sum5 = 0, sum6 = 0,
+        sum7 = 0;
+  for (int k = 0; k < count; k++) {
+    sum0 += taps[k] * samples[k];
+    sum1 += taps[k] * samples[k + 1];
+    sum2 += taps[k] * samples[k + 2];
+    sum3 += taps[k] * samples[k + 3];
+    sum4 += taps[k] * samples[k + 4];
+    sum5 += taps[k] * samples[k + 5];
+    sum6 += taps[k] * samples[k + 6];
+    sum7 += taps[k] * samples[k + 7];
+  }
+  sums[0] += sum0;
+  sums[1] += sum1;
+  sums[2] += sum2;
+  sums[3] += sum3;
+  sums[4] += sum4;
+  sums[5] += sum5;
+  sums[6] += sum6;
+  sums[7] += sum7;
+}
+
+// taps[k] += sum over j of gradient[j] * samples[j + k]
 static inline void add_gradient(float *restrict taps,
-                                const float gradient[ADAPT_BLOCK],
+                                const float gradient[restrict ADAPT_BLOCK],
                                 const float *restrict samples, int count) {
   for (int k = 0; k < count; k++)
     taps[k] += gradient[0] * samples[k] + gradient[1] * samples[k + 1] +
-               gradient[2] * samples[k + 2] + gradient[3] * samples[k + 3];
+               gradient[2] * samples[k + 2] + gradient[3] * samples[k + 3] +
+               gradient[4] * samples[k + 4] + gradient[5] * samples[k + 5] +
+               gradient[6] * samples[k + 6] + gradient[7] * samples[k + 7];
 }
 
 // Around symbol n, tap k applies to sample n - lookback + k (forward), to
@@ -130,6 +162,15 @@ typedef struct {
 // decisions.
 bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
                         TrainingMemory *memory);
+
+// Forward part of ADAPT_BLOCK outputs from the input on.
+static inline void filter_forward(const AtscFilter *filter, FilterInput input,
+                                  float sums[ADAPT_BLOCK]) {
+  add_products(sums, filter->taps, input.i - filter->lookback,
+               filter->forward_taps);
+  add_products(sums, filter->taps + filter->forward_taps,
+               input.q - filter->lookback, filter->forward_taps);
+}
 
 static inline float filter_output(const AtscFilter *filter, FilterInput input) {
   const float *past = filter->taps + 2 * filter->forward_taps;

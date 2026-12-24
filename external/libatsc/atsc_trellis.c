@@ -76,6 +76,9 @@ void atsc_trellis_decode(TrellisWork *work) {
       int dibit = symbol + 1 - TRELLIS_WARMUP;
       if (dibit < TRELLIS_PERIOD)
         work->dibits[dibit][coder] = (uint8_t)((z2 ^ later_z2) << 1 | later_z1);
+      if (dibit > 0 && dibit <= TRELLIS_PERIOD)
+        work->levels[dibit - 1][coder] =
+            symbol_level(4 * z2 + 2 * (unsigned)z1 + (unsigned)z0);
       later_z2 = z2;
       later_z1 = (unsigned)z1;
       state = z0 + 2 * from;

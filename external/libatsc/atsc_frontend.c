@@ -15,7 +15,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
-#include "atsc_internal.h"
+#include "atsc_filter.h"
 #include <limits.h>
 #include <liquid.h>
 #include <math.h>
@@ -57,9 +57,15 @@ typedef enum { SYNC_SEARCH, SYNC_PULL_IN, SYNC_TRACK } SyncState;
 struct AtscFrontEnd {
   AtscReceiver *receiver;
   int chunk; // input samples per PLL update; divides IQ_BLOCK
-  float complex *mixed;
-  nco_crcf oscillator;
-  firpfb_cccf filter;
+
+  // oscillator
+  double phase, frequency; // in radians, and radians per sample
+  float *wave_i, *wave_q;  // its output for one chunk
+
+  // polyphase filter: for each phase, `taps` coefficients for i, then for q
+  int taps;
+  float *coefficients;
+  float *mixed_i, *mixed_q; // the last `taps` samples, then the chunk
 
   // pilot acquisition
   bool pilot_found;
@@ -107,30 +113,34 @@ root_raised_cosine(double time,
          (M_PI * time * divisor);
 }
 
-// RRC centred on the channel, i.e. PILOT_OFFSET above the pilot.
-static firpfb_cccf make_filter(double sample_rate) {
+// RRC centred on the channel, i.e. PILOT_OFFSET above the pilot. Coefficients
+// are in the order of the samples they apply to, oldest first.
+static bool make_filter(AtscFrontEnd *front_end) {
   const double half_span = 8.0;
+  double sample_rate = front_end->receiver->sample_rate;
   double samples_per_period = sample_rate / (ATSC_SYMBOL_RATE / 2);
   double span = 2 * half_span * samples_per_period; // input samples
-  if (span > INT_MAX / (2 * PHASES))
-    return NULL; // absurd sample rate
-  int taps = ((int)ceil(span) + 3) & ~3;
+  if (span > INT_MAX / (4 * PHASES))
+    return false; // absurd sample rate
+  int taps = front_end->taps = ((int)ceil(span) + 7) & ~7;
   int length = taps * PHASES;
-  float complex *coefficients = malloc((size_t)length * sizeof *coefficients);
-  if (!coefficients)
-    return NULL;
+  front_end->coefficients =
+      malloc(2 * (size_t)length * sizeof *front_end->coefficients);
+  if (!front_end->coefficients)
+    return false;
   for (int n = 0; n < length; n++) {
     double time = (n - length / 2) / (double)PHASES; // input samples
     double window = liquid_kaiser((unsigned)n, (unsigned)length, 2.0f);
-    coefficients[n] = (float complex)(
+    double complex value =
         window * root_raised_cosine(time / samples_per_period, ATSC_ROLLOFF) /
         samples_per_period *
-        cexp(I * 2 * M_PI * ATSC_PILOT_OFFSET / sample_rate * time));
+        cexp(I * 2 * M_PI * ATSC_PILOT_OFFSET / sample_rate * time);
+    float *row = front_end->coefficients + n % PHASES * 2 * taps;
+    int tap = taps - 1 - n / PHASES;
+    row[tap] = (float)creal(value);
+    row[taps + tap] = (float)cimag(value);
   }
-  firpfb_cccf filter =
-      firpfb_cccf_create(PHASES, coefficients, (unsigned)length);
-  free(coefficients);
-  return filter;
+  return true;
 }
 
 // --- Pilot acquisition ---
@@ -298,25 +308,59 @@ static void restart_acquisition(AtscFrontEnd *front_end) {
   atsc_notch_reset(front_end->notch); // it sees no input during the search
 }
 
-// Mix the pilot to DC, filter, and sample once per symbol.
+// Mix the pilot to DC.
+static void mix_chunk(AtscFrontEnd *front_end, const float complex *input) {
+  const int chunk = front_end->chunk;
+  float *restrict wave_i = front_end->wave_i;
+  float *restrict wave_q = front_end->wave_q;
+  float *restrict mixed_i = front_end->mixed_i + front_end->taps;
+  float *restrict mixed_q = front_end->mixed_q + front_end->taps;
+  // Each round turns the wave so far onwards, which doubles its length.
+  wave_i[0] = (float)cos(front_end->phase);
+  wave_q[0] = (float)-sin(front_end->phase);
+  float complex turn = (float complex)cexp(-I * front_end->frequency);
+  for (int length = 1; length < chunk; length *= 2, turn *= turn) {
+    float turn_i = crealf(turn), turn_q = cimagf(turn);
+    for (int n = 0; n < length; n++) {
+      wave_i[length + n] = wave_i[n] * turn_i - wave_q[n] * turn_q;
+      wave_q[length + n] = wave_i[n] * turn_q + wave_q[n] * turn_i;
+    }
+  }
+  const float *samples = (const float *)input;
+  for (int n = 0; n < chunk; n++) {
+    float i = samples[2 * n], q = samples[2 * n + 1];
+    mixed_i[n] = i * wave_i[n] - q * wave_q[n];
+    mixed_q[n] = i * wave_q[n] + q * wave_i[n];
+  }
+  front_end->phase =
+      remainder(front_end->phase + front_end->frequency * chunk, 2 * M_PI);
+}
+
+// Filter, and sample once per symbol.
 static int sample_symbols(AtscFrontEnd *front_end, const float complex *input,
                           float complex symbols[MAX_SYMBOLS]) {
+  const int chunk = front_end->chunk, taps = front_end->taps;
   int count = 0;
-  nco_crcf_mix_block_down(front_end->oscillator, (float complex *)input,
-                          front_end->mixed, (unsigned)front_end->chunk);
+  mix_chunk(front_end, input);
   double step = front_end->nominal_step * (1.0 + front_end->clock_error);
-  for (int n = 0; n < front_end->chunk; n++) {
-    firpfb_cccf_push(front_end->filter, front_end->mixed[n]);
-    while (front_end->next_symbol < 1.0 && count < MAX_SYMBOLS) {
-      int phase = front_end->next_symbol > 0
-                      ? (int)(front_end->next_symbol * PHASES)
-                      : 0;
-      firpfb_cccf_execute(front_end->filter, (unsigned)phase,
-                          &symbols[count++]);
-      front_end->next_symbol += step;
-    }
-    front_end->next_symbol -= 1.0;
+  double next = front_end->next_symbol;
+  for (; next < chunk && count < MAX_SYMBOLS; next += step) {
+    double instant = next > 0 ? next : 0;
+    int newest = (int)instant;
+    int phase = (int)((instant - newest) * PHASES);
+    const float *for_i = front_end->coefficients + phase * 2 * taps,
+                *for_q = for_i + taps;
+    const float *i = front_end->mixed_i + newest + 1,
+                *q = front_end->mixed_q + newest + 1;
+    symbols[count++] =
+        dot_product(for_i, i, taps) - dot_product(for_q, q, taps) +
+        I * (dot_product(for_i, q, taps) + dot_product(for_q, i, taps));
   }
+  front_end->next_symbol = next - chunk;
+  memmove(front_end->mixed_i, front_end->mixed_i + chunk,
+          (size_t)taps * sizeof(float));
+  memmove(front_end->mixed_q, front_end->mixed_q + chunk,
+          (size_t)taps * sizeof(float));
   return count;
 }
 
@@ -324,10 +368,9 @@ static int sample_symbols(AtscFrontEnd *front_end, const float complex *input,
 static void steer_carrier(AtscFrontEnd *front_end, float complex pilot) {
   float error = cargf(pilot);
   error = fminf(fmaxf(error, -1.0f), 1.0f);
-  nco_crcf_adjust_phase(front_end->oscillator, front_end->phase_gain * error);
-  nco_crcf_adjust_frequency(front_end->oscillator, front_end->frequency_gain *
-                                                       error /
-                                                       (float)front_end->chunk);
+  front_end->phase += front_end->phase_gain * error;
+  front_end->frequency +=
+      front_end->frequency_gain * error / (float)front_end->chunk;
 }
 
 // Track pilot and signal level, quickly at first, then slowly. Returns the gain
@@ -399,11 +442,11 @@ static bool process_chunk(AtscFrontEnd *front_end, const float complex *input) {
 
 static void start_tracking(AtscFrontEnd *front_end, double error_hz) {
   double sample_rate = front_end->receiver->sample_rate;
-  nco_crcf_reset(front_end->oscillator);
-  nco_crcf_set_frequency(
-      front_end->oscillator,
-      (float)(2 * M_PI * (error_hz - ATSC_PILOT_OFFSET) / sample_rate));
-  firpfb_cccf_reset(front_end->filter);
+  front_end->phase = 0;
+  front_end->frequency =
+      2 * M_PI * (error_hz - ATSC_PILOT_OFFSET) / sample_rate;
+  memset(front_end->mixed_i, 0, (size_t)front_end->taps * sizeof(float));
+  memset(front_end->mixed_q, 0, (size_t)front_end->taps * sizeof(float));
   front_end->power = front_end->mean_i = front_end->mean_q = 0;
   front_end->pilot_i = front_end->pilot_power = 0;
   front_end->level_count = 0;
@@ -414,8 +457,7 @@ static void start_tracking(AtscFrontEnd *front_end, double error_hz) {
 }
 
 static double pilot_hz(const AtscFrontEnd *front_end) {
-  return nco_crcf_get_frequency(front_end->oscillator) *
-         front_end->receiver->sample_rate / (2 * M_PI);
+  return front_end->frequency * front_end->receiver->sample_rate / (2 * M_PI);
 }
 
 static void process_samples(AtscFrontEnd *front_end, const float complex *input,
@@ -466,10 +508,16 @@ AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
   }
   front_end->search_length = front_end->fft_size * FFT_AVERAGES;
   size_t fft_size = (size_t)front_end->fft_size;
-  front_end->oscillator = nco_crcf_create(LIQUID_VCO);
-  front_end->filter = make_filter(sample_rate);
-  front_end->mixed =
-      malloc((size_t)front_end->chunk * sizeof *front_end->mixed);
+  if (!make_filter(front_end)) {
+    atsc_frontend_destroy(front_end);
+    return NULL;
+  }
+  size_t chunk = (size_t)front_end->chunk,
+         room = (size_t)front_end->taps + chunk;
+  front_end->wave_i = malloc(2 * chunk * sizeof(float));
+  front_end->wave_q = front_end->wave_i + chunk;
+  front_end->mixed_i = malloc(2 * room * sizeof(float));
+  front_end->mixed_q = front_end->mixed_i + room;
   front_end->search_samples =
       malloc(((size_t)front_end->search_length + IQ_BLOCK) *
              sizeof *front_end->search_samples);
@@ -481,9 +529,8 @@ AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
         fft_create_plan((unsigned)front_end->fft_size, front_end->fft_in,
                         front_end->fft_out, LIQUID_FFT_FORWARD, 0);
   front_end->notch = atsc_notch_create(sample_rate);
-  if (!front_end->notch || !front_end->oscillator || !front_end->filter ||
-      !front_end->mixed || !front_end->search_samples || !front_end->spectrum ||
-      !front_end->fft) {
+  if (!front_end->notch || !front_end->wave_i || !front_end->mixed_i ||
+      !front_end->search_samples || !front_end->spectrum || !front_end->fft) {
     atsc_frontend_destroy(front_end);
     return NULL;
   }
@@ -500,16 +547,14 @@ void atsc_frontend_destroy(AtscFrontEnd *front_end) {
     return;
   if (front_end->fft)
     fft_destroy_plan(front_end->fft);
-  if (front_end->filter)
-    firpfb_cccf_destroy(front_end->filter);
-  if (front_end->oscillator)
-    nco_crcf_destroy(front_end->oscillator);
   atsc_notch_destroy(front_end->notch);
   free(front_end->spectrum);
   free(front_end->fft_in);
   free(front_end->fft_out);
   free(front_end->search_samples);
-  free(front_end->mixed);
+  free(front_end->mixed_i);
+  free(front_end->wave_i);
+  free(front_end->coefficients);
   free(front_end);
 }
 

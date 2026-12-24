@@ -103,6 +103,7 @@ typedef struct {
   // known to be wrong, otherwise 0.
   float bias[TRELLIS_WINDOW][2][TRELLIS_CODERS];
   uint8_t dibits[TRELLIS_PERIOD][TRELLIS_CODERS]; // result
+  float levels[TRELLIS_PERIOD][TRELLIS_CODERS];   // the same as symbols
   // Result of atsc_trellis_weigh(): both bits of each dibit, low bit first.
   // Positive for a 1; the further from 0, the surer.
   int8_t weights[TRELLIS_PERIOD][2][TRELLIS_CODERS];
@@ -163,7 +164,7 @@ typedef struct AtscEqualizer AtscEqualizer;
 typedef struct AtscFec AtscFec;
 typedef struct AtscPsip AtscPsip;
 
-enum { ATSC_STAGES = 4 };
+enum { ATSC_STAGES = 5 };
 
 struct AtscReceiver {
   double sample_rate;
@@ -197,6 +198,7 @@ AtscEqualizer *atsc_equalizer_create(AtscReceiver *receiver);
 void atsc_equalizer_destroy(AtscEqualizer *equalizer);
 void *atsc_equalizer_run_first(void *receiver);
 void *atsc_equalizer_run_second(void *receiver);
+void *atsc_equalizer_run_third(void *receiver);
 
 AtscFec *atsc_fec_create(void);
 void atsc_fec_destroy(AtscFec *fec);

@@ -24,7 +24,7 @@ const char *atsc_rate_error(double sample_rate) {
 static bool start_threads(AtscReceiver *receiver) {
   void *(*const stages[ATSC_STAGES])(void *) = {
       atsc_frontend_run, atsc_equalizer_run_first, atsc_equalizer_run_second,
-      atsc_fec_run};
+      atsc_equalizer_run_third, atsc_fec_run};
   for (int i = 0; i < ATSC_STAGES; i++) {
     if (pthread_create(&receiver->threads[i], NULL, stages[i], receiver) != 0)
       return false;
