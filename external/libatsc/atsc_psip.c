@@ -8,9 +8,9 @@
  *
  * A damaged copy is recognised by the bits that every such table has in common.
  * Other packets can look alike, so copies that resemble each other are added up
- * in groups, and only a group whose sum has all of those bits right is read.
- * That covers the channels in the first packet of the table; its checksum may
- * be in a later one, so instead every bit that is used has to stand out.
+ * in groups. Long before every bit of a sum is right, its Reed-Solomon code can
+ * repair the rest, and tell for sure that it did. That covers the channels in
+ * the first packet of the table.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -28,20 +28,24 @@ enum {
   CRC_BYTES = 4,
 
   PACKET_BITS = PACKET_DATA * 8,
+  CODEWORD_BITS = SEGMENT_BYTES * 8,
   PACKET_HEADER = 3,                 // the sync byte is not counted
   SECTION_START = PACKET_HEADER + 1, // in a packet that starts with a table
-  KNOWN_BYTES = 32,
+  KNOWN_BITS = 32 * 8,               // all known bits are among the first ones
   GROUPS = 32,
+  COUNTERS = 16, // values of the continuity counter in the header
+  DOUBTFUL = 8,  // bits to try both ways
 };
-#define MIN_SCORE 3.5f // for a copy to be considered, in standard deviations
+#define MIN_SCORE 3.0f // for a copy to be considered, in standard deviations
 #define MIN_MATCH 0.1f // correlation of copies in a group
-#define MIN_SURE 2.5f  // for each bit of the result, in standard deviations
+#define MIN_SURE 2.5f  // for a bit to be taken as wrong, in standard deviations
 
 typedef struct {
   int copies;
   uint32_t born; // by number of copies seen
   float match;   // typical correlation of a copy with the sum
-  float sum[PACKET_BITS], power[PACKET_BITS];
+  float sum[CODEWORD_BITS], power[KNOWN_BITS];
+  bool done; // it could be repaired, so more copies add nothing
 } Group;
 
 struct AtscPsip {
@@ -49,8 +53,10 @@ struct AtscPsip {
   uint8_t section[MAX_SECTION];
   int filled; // bytes of the section so far, or -1 while waiting for a start
 
-  int8_t known[KNOWN_BYTES * 8]; // -1 or 1 for a 0 or 1, 0 if it can be either
-  float known_weight[2];         // makes the zeros count as much as the ones
+  int8_t known[KNOWN_BITS]; // -1 or 1 for a 0 or 1, 0 if it can be either
+  float known_weight[2];    // makes the zeros count as much as the ones
+  // -1 for the bits that change with the continuity counter, 1 for the others
+  int8_t counter_signs[COUNTERS][CODEWORD_BITS];
   uint32_t copies;
   Group groups[GROUPS];
 };
@@ -63,8 +69,8 @@ static void publish(AtscReceiver *receiver, const AtscChannel *list,
   pthread_mutex_unlock(&receiver->channels_lock);
 }
 
-// Reads channels until the end of the section, or a byte that is not sure.
-static int read_channels(const uint8_t *section, const bool *sure, int length,
+// Reads channels until the end of the section, or of what there is of it.
+static int read_channels(const uint8_t *section, int length,
                          AtscChannel *list) {
   int count = 0, offset = SECTION_HEADER;
   for (int index = 0;
@@ -73,9 +79,6 @@ static int read_channels(const uint8_t *section, const bool *sure, int length,
     const uint8_t *entry = section + offset;
     if (offset + CHANNEL_BYTES > length)
       break;
-    for (int k = 0; sure && k < CHANNEL_BYTES; k++)
-      if (!sure[offset + k])
-        return count;
 
     AtscChannel channel = {
         .major = (uint16_t)((entry[14] & 0x0f) << 6 | entry[15] >> 2),
@@ -114,8 +117,7 @@ static void read_section(AtscReceiver *receiver, int length) {
       section[6] != 0 || crc32_mpeg(section, length) != 0)
     return;
   AtscChannel list[ATSC_MAX_CHANNELS];
-  publish(receiver, list,
-          read_channels(section, NULL, length - CRC_BYTES, list));
+  publish(receiver, list, read_channels(section, length - CRC_BYTES, list));
   psip->intact = true;
 }
 
@@ -186,7 +188,7 @@ static void init_known(AtscPsip *psip) {
   set_known(psip, channel + 17, 0x04, 0xff); // 8-VSB
 
   int count[2] = {0};
-  for (int bit = 0; bit < KNOWN_BYTES * 8; bit++)
+  for (int bit = 0; bit < KNOWN_BITS; bit++)
     if (psip->known[bit])
       count[psip->known[bit] > 0]++;
   for (int value = 0; value < 2; value++) // for a standard deviation of 1
@@ -197,9 +199,9 @@ static void init_known(AtscPsip *psip) {
 
 // How much a packet looks like the start of the table. Zeros and ones count for
 // the same, or empty packets would look like it too.
-static float score(const AtscPsip *psip, const int8_t bits[PACKET_BITS]) {
+static float score(const AtscPsip *psip, const int8_t bits[CODEWORD_BITS]) {
   int sum[2] = {0}, power = 0, count = 0;
-  for (int bit = 0; bit < KNOWN_BYTES * 8; bit++) {
+  for (int bit = 0; bit < KNOWN_BITS; bit++) {
     int known = psip->known[bit];
     sum[known > 0] += known * bits[bit];
     power += known * known * bits[bit] * bits[bit];
@@ -210,16 +212,47 @@ static float score(const AtscPsip *psip, const int8_t bits[PACKET_BITS]) {
          sqrtf((float)power / (float)count + 1e-6f);
 }
 
+// Leaves out where the known bits are: other tables start much like that too.
 static float correlate(const Group *group, const float copy[PACKET_BITS]) {
   float mean = 0, energy = 1e-6f, product = 0;
-  for (int bit = 0; bit < PACKET_BITS; bit++)
-    mean += group->sum[bit] / PACKET_BITS;
-  for (int bit = 0; bit < PACKET_BITS; bit++) {
+  for (int bit = KNOWN_BITS; bit < PACKET_BITS; bit++)
+    mean += group->sum[bit] / (PACKET_BITS - KNOWN_BITS);
+  for (int bit = KNOWN_BITS; bit < PACKET_BITS; bit++) {
     float difference = group->sum[bit] - mean;
     energy += difference * difference;
     product += difference * copy[bit];
   }
   return product / sqrtf(energy);
+}
+
+// Each copy has another continuity counter, and so another parity too. But the
+// code is linear: a certain change of the counter always flips the same bits.
+static void init_counter_signs(AtscPsip *psip) {
+  for (int counter = 0; counter < COUNTERS; counter++) {
+    uint8_t change[SEGMENT_BYTES] = {[2] = (uint8_t)counter};
+    atsc_rs_parity(change, change + PACKET_DATA);
+    for (int bit = 0; bit < CODEWORD_BITS; bit++)
+      psip->counter_signs[counter][bit] =
+          change[bit / 8] >> (7 - bit % 8) & 1 ? -1 : 1;
+  }
+}
+
+// The change of the counter that makes a copy fit the group best.
+static const int8_t *match_counter(const AtscPsip *psip, const Group *group,
+                                   const int8_t bits[CODEWORD_BITS]) {
+  const int8_t *best = psip->counter_signs[0];
+  float most = -INFINITY;
+  for (int counter = 0; counter < COUNTERS; counter++) {
+    const int8_t *signs = psip->counter_signs[counter];
+    float product = 0;
+    for (int bit = 0; bit < CODEWORD_BITS; bit++)
+      product += group->sum[bit] * (float)(bits[bit] * signs[bit]);
+    if (product > most) {
+      most = product;
+      best = signs;
+    }
+  }
+  return best;
 }
 
 static bool is_sure(const Group *group, int bit) {
@@ -230,37 +263,62 @@ static bool is_sure(const Group *group, int bit) {
 // A group can be of some other packet that starts much like the table. Then it
 // has known bits wrong, and a real copy is told apart by having those right.
 static bool belongs(const AtscPsip *psip, const Group *group,
-                    const int8_t bits[PACKET_BITS]) {
+                    const int8_t bits[CODEWORD_BITS]) {
   int right = 0;
-  for (int bit = 0; bit < KNOWN_BYTES * 8; bit++)
+  for (int bit = 0; bit < KNOWN_BITS; bit++)
     if (group->sum[bit] * psip->known[bit] < 0 && is_sure(group, bit))
       right += psip->known[bit] * bits[bit];
   return right <= 0;
 }
 
-static void read_group(AtscReceiver *receiver, const Group *group) {
-  const AtscPsip *psip = receiver->psip;
-  uint8_t bytes[PACKET_DATA] = {0};
-  bool sure[PACKET_DATA];
-  memset(sure, true, sizeof sure);
-  for (int bit = 0; bit < PACKET_BITS; bit++) {
-    bool one = group->sum[bit] > 0;
-    bytes[bit / 8] |= (uint8_t)(one << (7 - bit % 8));
-    if (!is_sure(group, bit))
-      sure[bit / 8] = false;
-    if (bit < KNOWN_BYTES * 8 && psip->known[bit] &&
-        one != (psip->known[bit] > 0))
-      return;
+// Chase decoding: try the most doubtful bits both ways, until the code can
+// repair what else is wrong.
+static bool repair(const AtscPsip *psip, const Group *group,
+                   uint8_t codeword[SEGMENT_BYTES]) {
+  uint8_t received[SEGMENT_BYTES] = {0};
+  float sureness[CODEWORD_BITS];
+  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+    int known = bit < KNOWN_BITS ? psip->known[bit] : 0;
+    bool one = known ? known > 0 : group->sum[bit] > 0;
+    received[bit / 8] |= (uint8_t)(one << (7 - bit % 8));
+    sureness[bit] = known ? INFINITY : fabsf(group->sum[bit]);
   }
-  const uint8_t *section = bytes + SECTION_START;
-  if (!sure[SECTION_START + SECTION_HEADER - 1])
+  int doubtful[DOUBTFUL];
+  for (int k = 0; k < DOUBTFUL; k++) {
+    int least = 0;
+    for (int bit = 0; bit < CODEWORD_BITS; bit++)
+      if (sureness[bit] < sureness[least])
+        least = bit;
+    doubtful[k] = least;
+    sureness[least] = INFINITY;
+  }
+  for (int flips = 0; flips < 1 << DOUBTFUL; flips++) {
+    memcpy(codeword, received, SEGMENT_BYTES);
+    for (int k = 0; k < DOUBTFUL; k++)
+      if (flips >> k & 1)
+        codeword[doubtful[k] / 8] ^= (uint8_t)(0x80 >> doubtful[k] % 8);
+    if (atsc_rs_decode(codeword) >= 0)
+      return true;
+  }
+  return false;
+}
+
+static void read_group(AtscReceiver *receiver, Group *group) {
+  const AtscPsip *psip = receiver->psip;
+  uint8_t codeword[SEGMENT_BYTES];
+  if (group->done || !repair(psip, group, codeword))
     return;
+  group->done = true;
+  for (int bit = 0; bit < KNOWN_BITS; bit++)
+    if (psip->known[bit] &&
+        (codeword[bit / 8] >> (7 - bit % 8) & 1) != (psip->known[bit] > 0))
+      return; // it is some other packet
+  const uint8_t *section = codeword + SECTION_START;
   AtscChannel list[ATSC_MAX_CHANNELS];
   int length = 3 + ((section[1] & 0x0f) << 8 | section[2]) - CRC_BYTES;
   int room = PACKET_DATA - SECTION_START;
-  int count = read_channels(section, sure + SECTION_START,
-                            length < room ? length : room, list);
-  if (count > receiver->channel_count)
+  int count = read_channels(section, length < room ? length : room, list);
+  if (count > 0)
     publish(receiver, list, count);
 }
 
@@ -269,19 +327,19 @@ bool atsc_psip_wants_damaged(const AtscReceiver *receiver) {
 }
 
 void atsc_psip_damaged_packet(AtscReceiver *receiver,
-                              const int8_t bits[PACKET_BITS]) {
+                              const int8_t bits[CODEWORD_BITS]) {
   AtscPsip *psip = receiver->psip;
   if (score(psip, bits) < MIN_SCORE)
     return;
 
   float copy[PACKET_BITS], mean = 0, energy = 1e-6f; // zero mean, unit energy
-  for (int bit = 0; bit < PACKET_BITS; bit++)
-    mean += (float)bits[bit] / PACKET_BITS;
-  for (int bit = 0; bit < PACKET_BITS; bit++) {
+  for (int bit = KNOWN_BITS; bit < PACKET_BITS; bit++)
+    mean += (float)bits[bit] / (PACKET_BITS - KNOWN_BITS);
+  for (int bit = KNOWN_BITS; bit < PACKET_BITS; bit++) {
     copy[bit] = (float)bits[bit] - mean;
     energy += copy[bit] * copy[bit];
   }
-  for (int bit = 0; bit < PACKET_BITS; bit++)
+  for (int bit = KNOWN_BITS; bit < PACKET_BITS; bit++)
     copy[bit] /= sqrtf(energy);
 
   Group *best = NULL, *least = psip->groups;
@@ -306,11 +364,11 @@ void atsc_psip_damaged_packet(AtscReceiver *receiver,
   }
   psip->copies++;
   best->copies++;
-  for (int bit = 0; bit < PACKET_BITS; bit++) {
-    float value = bits[bit];
-    best->sum[bit] += value;
-    best->power[bit] += value * value;
-  }
+  const int8_t *signs = match_counter(psip, best, bits);
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    best->sum[bit] += (float)(bits[bit] * signs[bit]);
+  for (int bit = 0; bit < KNOWN_BITS; bit++)
+    best->power[bit] += (float)(bits[bit] * bits[bit]);
   if (best->copies > 1)
     read_group(receiver, best);
 }
@@ -323,6 +381,7 @@ AtscPsip *atsc_psip_create(void) {
     return NULL;
   psip->filled = -1;
   init_known(psip);
+  init_counter_signs(psip);
   return psip;
 }
 

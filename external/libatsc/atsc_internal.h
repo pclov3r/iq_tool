@@ -38,7 +38,8 @@ enum {
   SEGMENT_SYNC = 4,      // of which sync, at the start
   SEGMENT_DATA = SEGMENT_SYMBOLS - SEGMENT_SYNC,
   PACKET_DATA = ATSC_TS_PACKET_BYTES - 1, // the 0x47 sync byte is not sent
-  SEGMENT_BYTES = PACKET_DATA + 20, // RS codeword carried by one data segment
+  PARITY_BYTES = 20,
+  SEGMENT_BYTES = PACKET_DATA + PARITY_BYTES, // RS codeword of one segment
   FIELD_SEGMENTS = 312, // data segments per field (field sync not included)
 
   // Field sync segment: segment sync, one PN511, three PN63, then fields that
@@ -75,6 +76,8 @@ typedef struct {
   uint16_t dibit_map[TRELLIS_CODERS][TRELLIS_PERIOD];
   // Data randomizer sequence for one field.
   uint8_t randomizer[FIELD_SEGMENTS * PACKET_DATA];
+  // What it does to the parity bytes, which are added after it.
+  uint8_t randomizer_parity[FIELD_SEGMENTS * PARITY_BYTES];
 } AtscTables;
 
 extern AtscTables atsc_tables;
@@ -85,6 +88,8 @@ void atsc_tables_init(void);
 // Reed-Solomon (207,187): corrects up to 10 bytes in place. Returns the number
 // of corrected bits, or -1 if the codeword is uncorrectable.
 int atsc_rs_decode(uint8_t codeword[SEGMENT_BYTES]);
+void atsc_rs_parity(const uint8_t data[PACKET_DATA],
+                    uint8_t parity[PARITY_BYTES]);
 void atsc_rs_init(void); // builds its tables; atsc_tables_init() calls this
 
 // --- Trellis decoder ---
@@ -210,8 +215,9 @@ void atsc_psip_destroy(AtscPsip *psip);
 void atsc_psip_packet(AtscReceiver *receiver,
                       const uint8_t packet[PACKET_DATA]);
 bool atsc_psip_wants_damaged(const AtscReceiver *receiver);
-// Bits as from atsc_trellis_weigh(), first bit first.
+// All of the codeword, with the randomizer taken out of the parity too. Bits as
+// from atsc_trellis_weigh(), first bit first.
 void atsc_psip_damaged_packet(AtscReceiver *receiver,
-                              const int8_t bits[PACKET_DATA * 8]);
+                              const int8_t bits[SEGMENT_BYTES * 8]);
 
 #endif

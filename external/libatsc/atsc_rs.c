@@ -3,7 +3,8 @@
  * @brief Decoder for ATSC's Reed-Solomon (207,187) code.
  *
  * This is the general purpose decoder of Phil Karn's libfec with the parameters
- * of this code filled in and the support for erasures left out.
+ * of this code filled in and the support for erasures left out, plus an
+ * encoder.
  */
 
 /*
@@ -35,8 +36,6 @@
 enum {
   FIELD_POLYNOMIAL = 0x11d, // field generator polynomial coefficients
   BLOCK_LENGTH = 255,       // symbols per block before shortening
-  // Roots of the code generator, 0 and up
-  PARITY_BYTES = SEGMENT_BYTES - PACKET_DATA,
   // Padding bytes at front of shortened block
   PADDING = BLOCK_LENGTH - SEGMENT_BYTES,
   INDEX_OF_ZERO = BLOCK_LENGTH // log(zero) = -inf
@@ -45,6 +44,9 @@ enum {
 // Galois field lookup tables, from index (log) form to polynomial form and back
 static uint8_t alpha_to[BLOCK_LENGTH + 1];
 static uint8_t index_of[BLOCK_LENGTH + 1];
+// Code generator in index form, highest power first, without the leading 1. Its
+// roots are alpha**0 and up.
+static uint8_t generator[PARITY_BYTES];
 
 void atsc_rs_init(void) {
   index_of[0] = INDEX_OF_ZERO;
@@ -57,6 +59,15 @@ void atsc_rs_init(void) {
     if (shift_register & (BLOCK_LENGTH + 1))
       shift_register ^= FIELD_POLYNOMIAL;
   }
+
+  uint8_t product[PARITY_BYTES + 1] = {1};
+  for (int root = 0; root < PARITY_BYTES; root++)
+    for (int k = root + 1; k > 0; k--)
+      if (product[k - 1] != 0)
+        product[k] ^=
+            alpha_to[(index_of[product[k - 1]] + root) % BLOCK_LENGTH];
+  for (int k = 0; k < PARITY_BYTES; k++)
+    generator[k] = index_of[product[k + 1]];
 }
 
 // x modulo BLOCK_LENGTH, without a slow divide
@@ -225,6 +236,18 @@ static bool errors_match(const uint8_t syndromes[PARITY_BYTES], int count,
       return false;
   }
   return true;
+}
+
+void atsc_rs_parity(const uint8_t data[PACKET_DATA],
+                    uint8_t parity[PARITY_BYTES]) {
+  memset(parity, 0, PARITY_BYTES);
+  for (int k = 0; k < PACKET_DATA; k++) {
+    int feedback = index_of[data[k] ^ parity[0]];
+    memmove(parity, parity + 1, PARITY_BYTES - 1);
+    parity[PARITY_BYTES - 1] = 0;
+    for (int j = 0; feedback != INDEX_OF_ZERO && j < PARITY_BYTES; j++)
+      parity[j] ^= alpha_to[modulo_block(feedback + generator[j])];
+  }
 }
 
 int atsc_rs_decode(uint8_t codeword[SEGMENT_BYTES]) {

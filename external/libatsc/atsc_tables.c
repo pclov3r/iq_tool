@@ -77,4 +77,7 @@ void atsc_tables_init(void) {
   build_dibit_map();
   build_randomizer();
   atsc_rs_init();
+  for (int segment = 0; segment < FIELD_SEGMENTS; segment++)
+    atsc_rs_parity(atsc_tables.randomizer + segment * PACKET_DATA,
+                   atsc_tables.randomizer_parity + segment * PARITY_BYTES);
 }

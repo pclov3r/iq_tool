@@ -179,12 +179,17 @@ static void salvage_packet(AtscReceiver *receiver, int64_t packet) {
   AtscFec *fec = receiver->fec;
   const uint8_t *randomizer =
       atsc_tables.randomizer + packet % FIELD_SEGMENTS * PACKET_DATA;
-  int8_t bits[PACKET_DATA * 8];
-  for (int byte = 0; byte < PACKET_DATA; byte++) {
+  const uint8_t *randomizer_parity =
+      atsc_tables.randomizer_parity + packet % FIELD_SEGMENTS * PARITY_BYTES;
+  int8_t bits[SEGMENT_BYTES * 8];
+  for (int byte = 0; byte < SEGMENT_BYTES; byte++) {
     const int8_t *weights = fec->weights[packet_byte(packet, byte)];
+    uint8_t flipped = byte < PACKET_DATA
+                          ? randomizer[byte]
+                          : randomizer_parity[byte - PACKET_DATA];
     for (int bit = 0; bit < 8; bit++)
       bits[byte * 8 + 7 - bit] =
-          (int8_t)(randomizer[byte] >> bit & 1 ? -weights[bit] : weights[bit]);
+          (int8_t)(flipped >> bit & 1 ? -weights[bit] : weights[bit]);
   }
   atsc_psip_damaged_packet(receiver, bits);
 }
