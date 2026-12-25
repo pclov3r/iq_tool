@@ -124,11 +124,12 @@ static bool buffer_packets(const uint8_t *packets, size_t bytes, void *user) {
   return true;
 }
 
-// Repeats the list now and then. In between only what is new: on a weak signal
-// the names come in one after another.
+// Repeats the list now and then while there is a signal. In between only what
+// is new: on a weak signal the names come in one after another.
 static void report_channels(AtscOutputContext *data, const AtscStatus *status,
-                            double now) {
-  bool repeat = now - data->last_channels_time >= CHANNELS_INTERVAL_SEC;
+                            bool measured, double now) {
+  bool repeat =
+      measured && now - data->last_channels_time >= CHANNELS_INTERVAL_SEC;
   for (int index = 0; index < status->channel_count; index++) {
     const AtscChannel *channel = &status->channels[index];
     AtscChannel *reported = &data->last_status.channels[index];
@@ -179,8 +180,7 @@ static void report_status(AtscOutputContext *data) {
   double now = platform_get_time();
   bool measured =
       status.state == ATSC_STATE_LOCKED || status.state == ATSC_STATE_WEAK;
-  if (measured)
-    report_channels(data, &status, now);
+  report_channels(data, &status, measured, now);
 
   bool changed = status.state != data->last_status.state;
   if (!changed && now - data->last_status_time < CONSOLE_UPDATE_INTERVAL_SEC)
