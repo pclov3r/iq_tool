@@ -51,6 +51,9 @@ typedef struct {
   uint64_t decoded_bits;      ///< In packets that came out right
   uint64_t corrected_bits;    ///< Of those, wrong before error correction
   uint64_t relocks;           ///< Times decoding was lost after having locked
+  /// Tells stations apart, though small ones may leave it at 0 or 1. Known once
+  /// there are channels.
+  uint16_t transport_stream_id;
   int channel_count; ///< 0 until known; on a weak signal it may grow slowly
   AtscChannel channels[ATSC_MAX_CHANNELS];
 } AtscStatus;

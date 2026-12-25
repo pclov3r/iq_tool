@@ -45,7 +45,7 @@ Second, it's worth knowing that this was a learning project for me. I chose to u
         *   **NOAAWX (SAME):** Demodulates NOAA Weather Radio signals and decodes SAME (Specific Area Message Encoding) alerts.
         *   **AM:** Demodulates AM signals using a Synchronous (PLL) detector, or standard Envelope detection.
         *   **NRSC5 (HD Radio):** Integrated support for demodulating and playing HD Radio streams (via `libnrsc5`).
-        *   **ATSC 1.0 Television:** Receives a 6 MHz 8-VSB channel and writes its MPEG transport stream to a file, or to stdout for a player such as `mpv`. Build with `-DWITH_ATSC=ON`; no extra library is needed. Needs an SNR of about 14 dB. The console lists the station's channels, often even when the signal is too weak to watch: leave it running for a few minutes.
+        *   **ATSC 1.0 Television:** Receives a 6 MHz 8-VSB channel and writes its MPEG transport stream to a file, or to stdout for a player such as `mpv`. Build with `-DWITH_ATSC=ON`; no extra library is needed. Needs an SNR of about 14 dB. The console lists the station's channels and its transport stream ID, often even when the signal is too weak to watch: leave it running for a few minutes.
 *   **Automatic Gain Control (AGC):** A Harris/LMS block-level tracker with a configurable deadband for digital (MER preservation) and analog signal leveling.
     *   **Filtering:**
         *   Apply low-pass, high-pass, band-pass, or notch FIR filters.

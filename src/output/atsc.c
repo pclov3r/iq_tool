@@ -25,7 +25,7 @@
 #include <string.h>
 
 #define NEEDED_MER_DB 14
-#define CHANNELS_INTERVAL_SEC 30
+#define STATION_INTERVAL_SEC 30
 #define STREAM_BUFFER_BYTES (8 * 1024 * 1024) // about 3 seconds
 #define STREAM_WRITE_BYTES (256 * ATSC_TS_PACKET_BYTES)
 
@@ -45,7 +45,7 @@ typedef struct {
   // Status reporting, used only by the output thread
   AtscStatus last_status;
   double last_status_time;
-  double last_channels_time;
+  double last_station_time;
   double power_sum; // of the samples since the last status
   size_t power_count;
   // Bit error ratio, of the readings since the signal was found
@@ -124,22 +124,34 @@ static bool buffer_packets(const uint8_t *packets, size_t bytes, void *user) {
   return true;
 }
 
-// Repeats the list now and then while there is a signal. In between only what
-// is new: on a weak signal the names come in one after another.
-static void report_channels(AtscOutputContext *data, const AtscStatus *status,
-                            bool measured, double now) {
+// The station's ID and its channels. Repeats them now and then while there is a
+// signal. In between only what is new: on a weak signal the names come in one
+// after another.
+static void report_station(AtscOutputContext *data, const AtscStatus *status,
+                           bool measured, double now) {
   bool repeat =
-      measured && now - data->last_channels_time >= CHANNELS_INTERVAL_SEC;
+      measured && now - data->last_station_time >= STATION_INTERVAL_SEC;
+  if (status->channel_count == 0)
+    return;
+  if (repeat)
+    data->last_station_time = now;
+
+  AtscStatus *last = &data->last_status;
+  if (repeat || last->channel_count == 0 ||
+      last->transport_stream_id != status->transport_stream_id)
+    log_info("ATSC: Transport stream ID: %d (0x%04X)",
+             status->transport_stream_id, status->transport_stream_id);
+  last->transport_stream_id = status->transport_stream_id;
+  last->channel_count = status->channel_count;
+
   for (int index = 0; index < status->channel_count; index++) {
     const AtscChannel *channel = &status->channels[index];
-    AtscChannel *reported = &data->last_status.channels[index];
+    AtscChannel *reported = &last->channels[index];
     if (!repeat && memcmp(channel, reported, sizeof *channel) == 0)
       continue;
     log_info("ATSC: Channel %d.%d: %s", channel->major, channel->minor,
              channel->name);
     *reported = *channel;
-    if (repeat)
-      data->last_channels_time = now;
   }
 }
 
@@ -180,7 +192,7 @@ static void report_status(AtscOutputContext *data) {
   double now = platform_get_time();
   bool measured =
       status.state == ATSC_STATE_LOCKED || status.state == ATSC_STATE_WEAK;
-  report_channels(data, &status, measured, now);
+  report_station(data, &status, measured, now);
 
   bool changed = status.state != data->last_status.state;
   if (!changed && now - data->last_status_time < CONSOLE_UPDATE_INTERVAL_SEC)

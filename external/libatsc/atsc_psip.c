@@ -1,6 +1,7 @@
 /**
  * @file atsc_psip.c
- * @brief Channel numbers and names, from the virtual channel table of A/65.
+ * @brief Channel numbers and names and the ID of the station, from the virtual
+ * channel table of A/65.
  *
  * Stations repeat this table about three times a second. It takes up to six
  * packets, depending on the number of channels. Each is collected by itself, so
@@ -290,6 +291,8 @@ static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
   AtscChannel list[ATSC_MAX_CHANNELS];
   int channels = read_channels(psip->table, total, list);
   pthread_mutex_lock(&receiver->channels_lock);
+  receiver->transport_stream_id =
+      (uint16_t)(psip->table[3] << 8 | psip->table[4]);
   memcpy(receiver->channels, list, (size_t)channels * sizeof *list);
   receiver->channel_count = channels;
   pthread_mutex_unlock(&receiver->channels_lock);

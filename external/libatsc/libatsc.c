@@ -130,6 +130,7 @@ void atsc_get_status(AtscReceiver *receiver, AtscStatus *status) {
       .relocks = atomic_load(&stats->relocks),
   };
   pthread_mutex_lock(&receiver->channels_lock);
+  status->transport_stream_id = receiver->transport_stream_id;
   status->channel_count = receiver->channel_count;
   memcpy(status->channels, receiver->channels, sizeof receiver->channels);
   pthread_mutex_unlock(&receiver->channels_lock);

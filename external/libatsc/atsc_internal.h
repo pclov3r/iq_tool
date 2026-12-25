@@ -180,9 +180,10 @@ struct AtscReceiver {
   pthread_t threads[ATSC_STAGES];
   int threads_started;
 
-  pthread_mutex_t channels_lock;
-  AtscChannel channels[ATSC_MAX_CHANNELS];
+  pthread_mutex_t channels_lock; // for the rest of these
+  uint16_t transport_stream_id;
   int channel_count;
+  AtscChannel channels[ATSC_MAX_CHANNELS];
 
   // Used only by the thread that feeds samples.
   IqBlock *filling;
