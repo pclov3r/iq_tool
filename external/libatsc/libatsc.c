@@ -70,7 +70,7 @@ static void submit_block(AtscReceiver *receiver) {
 bool atsc_push(AtscReceiver *receiver, const float complex *samples,
                size_t count) {
   while (count > 0) {
-    if (atomic_load(&receiver->stop))
+    if (receiver->finished || atomic_load(&receiver->stop))
       return false;
     if (!receiver->filling) {
       receiver->filling = atsc_queue_begin_write(&receiver->iq);

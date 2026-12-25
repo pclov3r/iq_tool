@@ -71,7 +71,8 @@ AtscReceiver *atsc_create(double sample_rate, AtscOutputFn output, void *user);
 /**
  * @brief Feeds samples centred on the channel; blocks while the receiver is
  * behind. atsc_push(), atsc_reset() and atsc_finish() must share one thread.
- * @return false once the output callback has asked to stop.
+ * @return false after atsc_finish(), or once the output callback has asked to
+ * stop.
  */
 bool atsc_push(AtscReceiver *receiver, const float complex *samples,
                size_t count);
