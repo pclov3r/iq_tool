@@ -62,22 +62,23 @@ static void build_randomizer(void) {
   static const uint16_t taps[8] = {0x8000, 0x2000, 0x1000, 0x0200,
                                    0x0020, 0x0010, 0x0008, 0x0004};
   unsigned state = 0x018f;
-  for (int i = 0; i < FIELD_SEGMENTS * PACKET_DATA; i++) {
-    unsigned value = 0;
-    for (int bit = 0; bit < 8; bit++)
-      if (state & taps[bit])
-        value |= 1u << bit;
-    atsc_tables.randomizer[i] = (uint8_t)value;
-    state = (state & 1u) ? (((state ^ 0xa638u) >> 1) | 0x8000u) : state >> 1;
+  for (int segment = 0; segment < FIELD_SEGMENTS; segment++) {
+    uint8_t *randomizer = atsc_tables.randomizer[segment];
+    for (int k = 0; k < PACKET_DATA; k++) {
+      unsigned value = 0;
+      for (int bit = 0; bit < 8; bit++)
+        if (state & taps[bit])
+          value |= 1u << bit;
+      randomizer[k] = (uint8_t)value;
+      state = (state & 1u) ? (((state ^ 0xa638u) >> 1) | 0x8000u) : state >> 1;
+    }
+    atsc_rs_parity(randomizer, randomizer + PACKET_DATA);
   }
 }
 
 void atsc_tables_init(void) {
   build_field_sync();
   build_dibit_map();
-  build_randomizer();
   atsc_rs_init();
-  for (int segment = 0; segment < FIELD_SEGMENTS; segment++)
-    atsc_rs_parity(atsc_tables.randomizer + segment * PACKET_DATA,
-                   atsc_tables.randomizer_parity + segment * PARITY_BYTES);
+  build_randomizer(); // uses the Reed-Solomon tables
 }

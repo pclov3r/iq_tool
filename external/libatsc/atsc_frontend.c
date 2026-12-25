@@ -98,9 +98,8 @@ struct AtscFrontEnd {
 
 // --- Setup ---
 
-static double
-root_raised_cosine(double time,
-                   double rolloff) { // time in periods of SYMBOL_RATE / 2
+// The time is in periods of ATSC_SYMBOL_RATE / 2.
+static double root_raised_cosine(double time, double rolloff) {
   if (fabs(time) < 1e-9)
     return 1.0 - rolloff + 4.0 * rolloff / M_PI;
   double divisor = 1.0 - 16.0 * rolloff * rolloff * time * time;
@@ -122,7 +121,7 @@ static bool make_filter(AtscFrontEnd *front_end) {
   double span = 2 * half_span * samples_per_period; // input samples
   if (span > INT_MAX / (4 * PHASES))
     return false; // absurd sample rate
-  int taps = front_end->taps = ((int)ceil(span) + 7) & ~7;
+  int taps = front_end->taps = round_up_taps((int)ceil(span));
   int length = taps * PHASES;
   front_end->coefficients =
       malloc(2 * (size_t)length * sizeof *front_end->coefficients);
@@ -484,8 +483,8 @@ static void acquire(AtscFrontEnd *front_end, const IqBlock *block) {
   front_end->search_count = 0;
   if (find_pilot(front_end, &error_hz)) {
     start_tracking(front_end, error_hz);
-    process_samples(front_end, front_end->search_samples,
-                    available); // demodulate what we just searched
+    // Demodulate what was just searched.
+    process_samples(front_end, front_end->search_samples, available);
   }
 }
 
@@ -565,13 +564,13 @@ void *atsc_frontend_run(void *arg) {
   while ((block = atsc_queue_begin_read(&receiver->iq))) {
     if (block->restart)
       restart_acquisition(front_end);
-    if (front_end->pilot_found)
+    if (front_end->pilot_found) {
       atsc_notch_run(front_end->notch, block->iq, block->count,
                      pilot_hz(front_end));
-    if (front_end->pilot_found)
       process_samples(front_end, block->iq, block->count);
-    else
+    } else {
       acquire(front_end, block);
+    }
     atsc_queue_end_read(&receiver->iq);
   }
   atsc_queue_close(&receiver->symbols);

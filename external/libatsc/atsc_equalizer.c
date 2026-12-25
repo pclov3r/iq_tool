@@ -41,7 +41,8 @@ typedef struct {
   float i[SEGMENT_SYMBOLS], q[SEGMENT_SYMBOLS]; // as received
   float decided[SEGMENT_SYMBOLS];
   float equalized[SEGMENT_SYMBOLS];
-  float scale; // that brings `equalized` to the nominal levels
+  // Brings `equalized` to the nominal levels; the first pass leaves it unset.
+  float scale;
   int forward_taps, lookback, past_taps, tap_count; // if trained
   float taps[3 * MAX_TAPS + FUTURE_TAPS];
 } DecidedSegment;
@@ -65,6 +66,7 @@ static void receive_taps(AtscFilter *filter, const DecidedSegment *input) {
 
 enum {
   REVISED_SYMBOLS = 8, // path symbols written back as decisions
+  RECENT_SYMBOLS = 32, // of each coder, whose positions are kept
   ADAPT_DELAY = REVISED_SYMBOLS * TRELLIS_CODERS,
 };
 
@@ -99,7 +101,7 @@ typedef struct {
   Int4 path; // survivor of each state
   Float4 metric;
   uint32_t best_path;
-  int positions[32]; // window index of recent symbols, by count
+  int positions[RECENT_SYMBOLS]; // window index of each, by count
   uint32_t count;
 } Trellis;
 
@@ -221,7 +223,7 @@ static inline void decode_symbol(FirstPass *pass, Block *block, int coder,
                                  int position) {
   Trellis *trellis = &pass->trellis[coder];
   uint32_t path = trellis_step(trellis, pass->output[position]);
-  trellis->positions[trellis->count & 31] = position;
+  trellis->positions[trellis->count % RECENT_SYMBOLS] = position;
   decide(pass, block, position, position, symbol_level(path & 7));
 
   // If the best path no longer extends the previous one, revise its symbols.
@@ -232,7 +234,8 @@ static inline void decode_symbol(FirstPass *pass, Block *block, int coder,
                                                      : REVISED_SYMBOLS - 1;
     for (int back = 1; back <= depth; back++)
       decide(pass, block, position,
-             trellis->positions[(trellis->count - (unsigned)back) & 31],
+             trellis->positions[(trellis->count - (unsigned)back) %
+                                RECENT_SYMBOLS],
              symbol_level((path >> (3 * back)) & 7));
   }
   trellis->best_path = path;
@@ -252,12 +255,17 @@ static float field_sync_correlation(const FirstPass *pass, int *field) {
   return correlation / (ATSC_SYNC_LEVEL * sqrtf((float)fixed * energy) + 1e-9f);
 }
 
+// Use the known symbols of the field sync as its decisions.
+static void decide_field_sync(FirstPass *pass, int field) {
+  memcpy(pass->window.decided + HISTORY, atsc_tables.field_sync[field],
+         sizeof atsc_tables.field_sync[0]);
+}
+
 // Modulation error ratio of the output over the known field sync with the
 // present taps.
 static float field_sync_mer(FirstPass *pass, int field) {
+  decide_field_sync(pass, field);
   float error_sum = 0;
-  memcpy(pass->window.decided + HISTORY, atsc_tables.field_sync[field],
-         sizeof atsc_tables.field_sync[0]);
   for (int k = 0; k < SYNC_KNOWN; k++) {
     float error =
         filter_output(&pass->filter, window_at(&pass->window, HISTORY + k)) -
@@ -268,8 +276,7 @@ static float field_sync_mer(FirstPass *pass, int field) {
 }
 
 static bool train(FirstPass *pass, int field) {
-  memcpy(pass->window.decided + HISTORY, atsc_tables.field_sync[field],
-         sizeof atsc_tables.field_sync[0]);
+  decide_field_sync(pass, field);
   if (!atsc_channel_train(&pass->filter, window_at(&pass->window, HISTORY),
                           &pass->training))
     return false;
@@ -426,7 +433,7 @@ static void advance(FirstPass *pass, const SymbolSegment *input) {
   window_shift(pass->window.decided);
   window_shift(pass->output);
   for (int coder = 0; pass->synced && coder < TRELLIS_CODERS; coder++)
-    for (int k = 0; k < 32; k++)
+    for (int k = 0; k < RECENT_SYMBOLS; k++)
       pass->trellis[coder].positions[k] -= SEGMENT_SYMBOLS;
 }
 
@@ -479,6 +486,18 @@ static void equalize_again(Refiner *refiner) {
     atsc_filter_tune(&refiner->filter);
 }
 
+// Mean squared error of the output, over the first `count` symbols of the
+// current segment.
+static float mean_error_power(const Refiner *refiner, int count) {
+  const float *decided = refiner->window.decided + HISTORY;
+  float sum = 0;
+  for (int k = 0; k < count; k++) {
+    float error = decided[k] - refiner->equalized[k];
+    sum += error * error;
+  }
+  return sum / (float)count;
+}
+
 // Look ahead to the next segment and equalize the current one. Returns false if
 // there is none yet.
 static bool refine(Refiner *refiner, const DecidedSegment *next) {
@@ -494,14 +513,9 @@ static bool refine(Refiner *refiner, const DecidedSegment *next) {
     return false;
   if (!refiner->info.strong)
     equalize_again(refiner);
-  const float *decided = refiner->window.decided + HISTORY;
-  float sum = 0;
-  for (int k = 0; k < SEGMENT_SYMBOLS; k++) {
-    float error = decided[k] - refiner->equalized[k];
-    sum += error * error;
-  }
   refiner->error_power +=
-      (sum / SEGMENT_SYMBOLS - refiner->error_power) / ERROR_SEGMENTS;
+      (mean_error_power(refiner, SEGMENT_SYMBOLS) - refiner->error_power) /
+      ERROR_SEGMENTS;
   return true;
 }
 
@@ -519,8 +533,7 @@ static void take_over(Refiner *refiner, const DecidedSegment *next) {
 // === Decisions for the third pass ===
 
 enum {
-  SEGMENT_ROWS = SEGMENT_DATA / TRELLIS_CODERS, // symbols of each coder
-  MAX_WAITING = GROUP_SEGMENTS + 1 + 2          // with field syncs in between
+  MAX_WAITING = GROUP_SEGMENTS + 1 + 2 // with field syncs in between
 };
 _Static_assert(SEGMENT_ROWS >= (int)TRELLIS_WARMUP,
                "one segment is too short to look ahead");
@@ -664,13 +677,7 @@ void *atsc_equalizer_run_second(void *arg) {
 // On a weak signal many decisions are wrong, and those are always near the
 // output: only against known symbols does the error show how weak it is.
 static void measure_mer(AtscReceiver *receiver, Refiner *refiner) {
-  const float *known = refiner->window.decided + HISTORY;
-  float sum = 0;
-  for (int k = 0; k < SYNC_KNOWN; k++) {
-    float error = known[k] - refiner->equalized[k];
-    sum += error * error;
-  }
-  float error_power = sum / SYNC_KNOWN;
+  float error_power = mean_error_power(refiner, SYNC_KNOWN);
   refiner->sync_error_power += (error_power - refiner->sync_error_power) /
                                (refiner->sync_error_power > 0 ? MER_FIELDS : 1);
   atomic_store(&receiver->stats.mer_db,

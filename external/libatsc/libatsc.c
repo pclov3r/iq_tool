@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define MIN_RATE_MHZ 6
+
 #define STRINGIFY_TOKEN(x) #x
 #define STRINGIFY(x) STRINGIFY_TOKEN(x)
 

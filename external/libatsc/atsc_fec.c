@@ -136,9 +136,8 @@ static void weigh_group(AtscFec *fec, int64_t group) {
 
 // --- Reed-Solomon ---
 
-// Where a byte of a packet is in the ring. It left the interleaver on branch
-// stream_byte % 52, delayed by that number times
-// INTERLEAVER_STEP.
+// Where a byte of a packet is in the ring. Each branch of the interleaver
+// delays its bytes by INTERLEAVER_STEP more than the branch before.
 static inline int packet_byte(int64_t packet, int index) {
   int64_t stream_byte = packet * SEGMENT_BYTES + index;
   return (int)((stream_byte +
@@ -180,19 +179,13 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
 // The rest is lost, but its channel list may still be of use.
 static void salvage_packet(AtscReceiver *receiver, int64_t packet) {
   AtscFec *fec = receiver->fec;
-  const uint8_t *randomizer =
-      atsc_tables.randomizer + packet % FIELD_SEGMENTS * PACKET_DATA;
-  const uint8_t *randomizer_parity =
-      atsc_tables.randomizer_parity + packet % FIELD_SEGMENTS * PARITY_BYTES;
+  const uint8_t *randomizer = atsc_tables.randomizer[packet % FIELD_SEGMENTS];
   int8_t bits[SEGMENT_BYTES * 8];
   for (int byte = 0; byte < SEGMENT_BYTES; byte++) {
     const int8_t *weights = fec->weights[packet_byte(packet, byte)];
-    uint8_t flipped = byte < PACKET_DATA
-                          ? randomizer[byte]
-                          : randomizer_parity[byte - PACKET_DATA];
     for (int bit = 0; bit < 8; bit++)
       bits[byte * 8 + 7 - bit] =
-          (int8_t)(flipped >> bit & 1 ? -weights[bit] : weights[bit]);
+          (int8_t)(randomizer[byte] >> bit & 1 ? -weights[bit] : weights[bit]);
   }
   atsc_psip_damaged_packet(receiver, bits);
 }
@@ -223,8 +216,7 @@ static void output_packet(AtscReceiver *receiver, int64_t index) {
   if (!fec->started)
     return;
 
-  const uint8_t *randomizer =
-      atsc_tables.randomizer + index % FIELD_SEGMENTS * PACKET_DATA;
+  const uint8_t *randomizer = atsc_tables.randomizer[index % FIELD_SEGMENTS];
   uint8_t *packet = fec->batch + fec->batched;
   packet[0] = 0x47;
   for (int k = 0; k < PACKET_DATA; k++)
@@ -289,8 +281,8 @@ static void add_segment(AtscReceiver *receiver, const float *soft) {
   AtscFec *fec = receiver->fec;
   int in_group = (int)(fec->segments % GROUP_SEGMENTS);
   int64_t group = fec->segments / GROUP_SEGMENTS;
-  float(*target)[TRELLIS_CODERS] = fec->soft[group % RING_GROUPS] +
-                                   in_group * (SEGMENT_DATA / TRELLIS_CODERS);
+  float(*target)[TRELLIS_CODERS] =
+      fec->soft[group % RING_GROUPS] + in_group * SEGMENT_ROWS;
   for (int symbol = 0; symbol < SEGMENT_DATA; symbol++)
     target[symbol / TRELLIS_CODERS]
           [trellis_coder(in_group, SEGMENT_SYNC + symbol)] =

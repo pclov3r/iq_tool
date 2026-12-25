@@ -471,7 +471,7 @@ The sequence of threads and their responsibilities are as follows:
 4.  **Output Thread:**
     The final stage in the pipeline. It dequeues formatted buffers from `output_queue` and delivers them to the destination.
     *   **Synchronous Output (File/Stdout):** It manages backpressure; if the destination is slow, the output thread will block the pipeline to ensure no data is lost.
-    *   **ATSC Output:** It hands samples to the receiver in `external/libatsc`, which runs four threads of its own (synchronization and removal of narrow interference, two equalizer passes, trellis decoder/error correction) and writes the transport stream. Where the signal is too weak to decode, it adds up the damaged copies of the channel list, which stations repeat about three times a second, until the names can be read.
+    *   **ATSC Output:** It hands samples to the receiver in `external/libatsc`, which runs five threads of its own (synchronization and removal of narrow interference, three equalizer passes, trellis decoder/error correction) and writes the transport stream. Where the signal is too weak to decode, it adds up the damaged copies of the channel list, which stations repeat about three times a second, until the names can be read.
     *   **Real-time Output (Audio/Live):** For demodulator and audio modules (AM, NFM, WFM, NOAAWX, NRSC5), the output thread interacts with the OS sound driver or decoders. If the pipeline runs faster than real-time, the output thread manages timing to synchronize playback.
 
 #### The Modular System

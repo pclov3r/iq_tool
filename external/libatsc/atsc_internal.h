@@ -17,12 +17,6 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-// --- Limits ---
-
-#define MIN_RATE_MHZ 6
-#define MAX_TAPS 512
-#define TAPS_MULTIPLE 8
-
 // --- A/53 constants ---
 
 #define ATSC_SYMBOL_RATE (4.5e6 / 286.0 * 684.0) // 10.762 Msym/s
@@ -48,7 +42,8 @@ enum {
   SYNC_PN63 = 63,
   SYNC_KNOWN = SEGMENT_SYNC + SYNC_PN511 + 3 * SYNC_PN63,
 
-  TRELLIS_CODERS = 12, // interleaved trellis coders
+  TRELLIS_CODERS = 12,                          // interleaved trellis coders
+  SEGMENT_ROWS = SEGMENT_DATA / TRELLIS_CODERS, // symbols of each coder
   // Symbols per coder before the byte mapping repeats, after 12 segments.
   TRELLIS_PERIOD = SEGMENT_DATA,
 
@@ -74,10 +69,9 @@ typedef struct {
   // Where the k-th dibit of each trellis coder goes: byte * 8 + left shift.
   // Covers 12 segments, after which the pattern repeats.
   uint16_t dibit_map[TRELLIS_CODERS][TRELLIS_PERIOD];
-  // Data randomizer sequence for one field.
-  uint8_t randomizer[FIELD_SEGMENTS * PACKET_DATA];
-  // What it does to the parity bytes, which are added after it.
-  uint8_t randomizer_parity[FIELD_SEGMENTS * PARITY_BYTES];
+  // Data randomizer sequence for one field. Each segment ends with what it does
+  // to the parity bytes, which the station adds after it.
+  uint8_t randomizer[FIELD_SEGMENTS][SEGMENT_BYTES];
 } AtscTables;
 
 extern AtscTables atsc_tables;

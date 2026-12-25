@@ -221,10 +221,6 @@ static bool measure(Channel *channel, Training training, float *matrix) {
 
 // --- Choosing the taps ---
 
-static int round_up_taps(int taps) {
-  return (taps + TAPS_MULTIPLE - 1) / TAPS_MULTIPLE * TAPS_MULTIPLE;
-}
-
 // At least the usual lengths, and more where the echoes need it.
 static void fit_length(AtscFilter *filter, const Channel *channel) {
   float limit =

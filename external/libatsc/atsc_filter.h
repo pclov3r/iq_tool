@@ -17,8 +17,12 @@
 
 enum { ADAPT_BLOCK = 8 }; // symbols per tap update
 
-// Least lengths in symbols; training adds taps where echoes need them.
-enum { FORWARD_TAPS = 96, PAST_TAPS = 192 };
+// Least lengths in symbols; training adds taps where echoes need them, up to
+// MAX_TAPS for the feedback.
+enum { FORWARD_TAPS = 96, PAST_TAPS = 192, MAX_TAPS = 512, TAPS_MULTIPLE = 8 };
+static inline int round_up_taps(int taps) {
+  return (taps + TAPS_MULTIPLE - 1) / TAPS_MULTIPLE * TAPS_MULTIPLE;
+}
 
 // As wide as the CPU's registers: wider vectors compile, but to slow code.
 #ifdef __AVX__
