@@ -208,7 +208,6 @@ AtscPsip *atsc_psip_create(void);
 void atsc_psip_destroy(AtscPsip *psip);
 void atsc_psip_packet(AtscReceiver *receiver,
                       const uint8_t packet[PACKET_DATA]);
-bool atsc_psip_wants_damaged(const AtscReceiver *receiver);
 // All of the codeword, with the randomizer taken out of the parity too. Bits as
 // from atsc_trellis_weigh(), first bit first.
 void atsc_psip_damaged_packet(AtscReceiver *receiver,

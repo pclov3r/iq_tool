@@ -252,8 +252,7 @@ static void run_pass(AtscReceiver *receiver, int pass, int64_t group) {
     fec->last_run[pass] = group;
   }
   if (pass == 0) {
-    if (atomic_load(&receiver->stats.too_weak) &&
-        atsc_psip_wants_damaged(receiver))
+    if (atomic_load(&receiver->stats.too_weak))
       weigh_group(fec, group);
     else
       fec->weighed_from = group + 1;
