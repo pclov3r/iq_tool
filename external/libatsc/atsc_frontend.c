@@ -35,8 +35,9 @@ enum {
 };
 
 #define PILOT_SEARCH_HZ 200e3
-#define PILOT_MIN_RATIO 12.0f // pilot bin over the median bin
-#define PLL_BANDWIDTH_HZ 1500.0
+#define PILOT_MIN_RATIO 12.0f   // pilot bin over the median bin
+#define PLL_BANDWIDTH_HZ 1500.0 // with a clean pilot
+#define MIN_PLL_SPEED 0.1f      // of that, with a noisy one
 #define PILOT_LOST_SEC 0.25
 #define PILOT_LOST_QUALITY 0.12f // noise alone reaches half of it
 #define LEVEL_CHUNKS 4096        // averaging time of the level control
@@ -369,9 +370,12 @@ static int sample_symbols(AtscFrontEnd *front_end, const float complex *input,
 static void steer_carrier(AtscFrontEnd *front_end, float complex pilot) {
   float error = cargf(pilot);
   error = fminf(fmaxf(error, -1.0f), 1.0f);
-  front_end->phase += front_end->phase_gain * error;
-  front_end->frequency +=
-      front_end->frequency_gain * error / (float)front_end->chunk;
+  // The noisier the pilot, the slower the loop, or it would follow the noise.
+  float speed =
+      fmaxf(front_end->pilot_quality * front_end->pilot_quality, MIN_PLL_SPEED);
+  front_end->phase += front_end->phase_gain * speed * error;
+  front_end->frequency += front_end->frequency_gain * speed * speed * error /
+                          (float)front_end->chunk;
 }
 
 // Track pilot and signal level, quickly at first, then slowly. Returns the gain
