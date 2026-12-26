@@ -38,8 +38,9 @@ enum {
 #define PILOT_MIN_RATIO 12.0f // pilot bin over the median bin
 #define PLL_BANDWIDTH_HZ 1500.0
 #define PILOT_LOST_SEC 0.25
-#define LEVEL_CHUNKS 4096 // averaging time of the level control
-#define PILOT_CHUNKS 1024 // ... and of the pilot lock detector
+#define PILOT_LOST_QUALITY 0.12f // noise alone reaches half of it
+#define LEVEL_CHUNKS 4096        // averaging time of the level control
+#define PILOT_CHUNKS 1024        // ... and of the pilot lock detector
 
 // d(early - late)/d(timing) of the +5 -5 -5 +5 segment sync, per symbol.
 #define TIMING_SLOPE 26.7f
@@ -79,6 +80,7 @@ struct AtscFrontEnd {
   // carrier loop
   float phase_gain, frequency_gain;
   float pilot_i, pilot_power; // smoothed, for lock detection
+  float pilot_quality;        // 1 if it is clean and in phase, 0 if it is gone
   int pilot_lost;
 
   // level and pilot removal
@@ -394,9 +396,12 @@ static bool pilot_present(AtscFrontEnd *front_end, float complex pilot) {
               front_end->pilot_power);
   if (front_end->level_count <= LEVEL_CHUNKS)
     return true;
-  bool ok = front_end->pilot_i > 0.5f * sqrtf(front_end->pilot_power) &&
-            front_end->pilot_power > 0;
-  front_end->pilot_lost = ok ? 0 : front_end->pilot_lost + 1;
+  front_end->pilot_quality =
+      front_end->pilot_power > 0
+          ? fmaxf(front_end->pilot_i, 0) / sqrtf(front_end->pilot_power)
+          : 0;
+  bool lost = front_end->pilot_quality < PILOT_LOST_QUALITY;
+  front_end->pilot_lost = lost ? front_end->pilot_lost + 1 : 0;
   return front_end->pilot_lost * (double)front_end->chunk <=
          PILOT_LOST_SEC * front_end->receiver->sample_rate;
 }
@@ -448,6 +453,7 @@ static void start_tracking(AtscFrontEnd *front_end, double error_hz) {
   memset(front_end->mixed_q, 0, (size_t)front_end->taps * sizeof(float));
   front_end->power = front_end->mean_i = front_end->mean_q = 0;
   front_end->pilot_i = front_end->pilot_power = 0;
+  front_end->pilot_quality = 1; // until it is known
   front_end->level_count = 0;
   front_end->pilot_lost = 0;
   front_end->next_symbol = 0;
