@@ -39,6 +39,16 @@ typedef struct {
   char name[ATSC_NAME_CHARS + 1];
 } AtscChannel;
 
+/// What the station says about itself. All zeros at first; on a weak signal the
+/// channels come in one group after another.
+typedef struct {
+  /// Tells stations apart, though small ones may leave it at 0 or 1.
+  uint16_t transport_stream_id;
+  int channel_count;    ///< Decoded so far
+  int missing_channels; ///< Known to exist, but still to be decoded
+  AtscChannel channels[ATSC_MAX_CHANNELS];
+} AtscStation;
+
 typedef struct {
   AtscState state;
   float mer_db;     ///< Modulation error ratio, at the equalizer output
@@ -51,11 +61,7 @@ typedef struct {
   uint64_t decoded_bits;      ///< In packets that came out right
   uint64_t corrected_bits;    ///< Of those, wrong before error correction
   uint64_t relocks;           ///< Times decoding was lost after having locked
-  /// Tells stations apart, though small ones may leave it at 0 or 1. Known once
-  /// there are channels.
-  uint16_t transport_stream_id;
-  int channel_count; ///< 0 until known; on a weak signal it may grow slowly
-  AtscChannel channels[ATSC_MAX_CHANNELS];
+  AtscStation station;
 } AtscStatus;
 
 /// Returns NULL if the rate is usable, else a sentence saying what is wrong.

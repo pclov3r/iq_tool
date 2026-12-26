@@ -48,7 +48,7 @@ AtscReceiver *atsc_create(double sample_rate, AtscOutputFn output, void *user) {
   receiver->sample_rate = sample_rate;
   receiver->output = output;
   receiver->user = user;
-  pthread_mutex_init(&receiver->channels_lock, NULL);
+  pthread_mutex_init(&receiver->station_lock, NULL);
   // Capacity covers scheduling delays: 0.03 to 0.2 s per queue.
   if (!atsc_queue_init(&receiver->iq, 64, 1, sizeof(IqBlock)) ||
       !atsc_queue_init(&receiver->symbols, 512, 16, sizeof(SymbolSegment)) ||
@@ -129,11 +129,9 @@ void atsc_get_status(AtscReceiver *receiver, AtscStatus *status) {
       .corrected_bits = atomic_load(&stats->corrected_bits),
       .relocks = atomic_load(&stats->relocks),
   };
-  pthread_mutex_lock(&receiver->channels_lock);
-  status->transport_stream_id = receiver->transport_stream_id;
-  status->channel_count = receiver->channel_count;
-  memcpy(status->channels, receiver->channels, sizeof receiver->channels);
-  pthread_mutex_unlock(&receiver->channels_lock);
+  pthread_mutex_lock(&receiver->station_lock);
+  status->station = receiver->station;
+  pthread_mutex_unlock(&receiver->station_lock);
 }
 
 const char *atsc_state_text(AtscState state) {
@@ -161,7 +159,7 @@ void atsc_destroy(AtscReceiver *receiver) {
   atsc_equalizer_destroy(receiver->equalizer);
   atsc_fec_destroy(receiver->fec);
   atsc_psip_destroy(receiver->psip);
-  pthread_mutex_destroy(&receiver->channels_lock);
+  pthread_mutex_destroy(&receiver->station_lock);
   atsc_queue_free(&receiver->iq);
   atsc_queue_free(&receiver->symbols);
   atsc_queue_free(&receiver->soft);

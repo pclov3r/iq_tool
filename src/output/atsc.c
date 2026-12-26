@@ -26,6 +26,7 @@
 
 #define NEEDED_MER_DB 14
 #define STATION_INTERVAL_SEC 30
+#define STATION_WAIT_SEC 2 // for more channels, before showing some
 #define STREAM_BUFFER_BYTES (8 * 1024 * 1024) // about 3 seconds
 #define STREAM_WRITE_BYTES (256 * ATSC_TS_PACKET_BYTES)
 
@@ -45,8 +46,10 @@ typedef struct {
   // Status reporting, used only by the output thread
   AtscStatus last_status;
   double last_status_time;
-  double last_station_time;
-  double power_sum; // of the samples since the last status
+  AtscStation shown_station;
+  double last_station_time; // when it was shown
+  double unchanged_time;    // when there was last nothing new to show
+  double power_sum;         // of the samples since the last status
   size_t power_count;
   // Bit error ratio, of the readings since the signal was found
   double ber_sum, ber_min, ber_max;
@@ -124,34 +127,48 @@ static bool buffer_packets(const uint8_t *packets, size_t bytes, void *user) {
   return true;
 }
 
-// The station's ID and its channels. Repeats them now and then while there is a
-// signal. In between only what is new: on a weak signal the names come in one
-// after another.
-static void report_station(AtscOutputContext *data, const AtscStatus *status,
-                           bool measured, double now) {
-  bool repeat =
-      measured && now - data->last_station_time >= STATION_INTERVAL_SEC;
-  if (status->channel_count == 0)
-    return;
-  if (repeat)
-    data->last_station_time = now;
+static bool is_same_station(const AtscStation *station,
+                            const AtscStation *other) {
+  return station->transport_stream_id == other->transport_stream_id &&
+         station->channel_count == other->channel_count &&
+         station->missing_channels == other->missing_channels &&
+         memcmp(station->channels, other->channels, sizeof other->channels) ==
+             0;
+}
 
-  AtscStatus *last = &data->last_status;
-  if (repeat || last->channel_count == 0 ||
-      last->transport_stream_id != status->transport_stream_id)
-    log_info("ATSC: Transport stream ID: %d (0x%04X)",
-             status->transport_stream_id, status->transport_stream_id);
-  last->transport_stream_id = status->transport_stream_id;
-  last->channel_count = status->channel_count;
-
-  for (int index = 0; index < status->channel_count; index++) {
-    const AtscChannel *channel = &status->channels[index];
-    AtscChannel *reported = &last->channels[index];
-    if (!repeat && memcmp(channel, reported, sizeof *channel) == 0)
-      continue;
+static void show_station(AtscOutputContext *data, const AtscStation *station) {
+  log_info("ATSC: Transport stream ID: %d (0x%04X)",
+           station->transport_stream_id, station->transport_stream_id);
+  for (int index = 0; index < station->channel_count; index++) {
+    const AtscChannel *channel = &station->channels[index];
     log_info("ATSC: Channel %d.%d: %s", channel->major, channel->minor,
              channel->name);
-    *reported = *channel;
+  }
+  for (int index = 0; index < station->missing_channels; index++)
+    log_info("ATSC: Channel ?.?: unknown");
+  data->shown_station = *station;
+}
+
+// Shows the station with all its channels each time more of them are decoded,
+// and repeats it now and then while there is a signal.
+static void report_station(AtscOutputContext *data, const AtscStation *station,
+                           bool measured, double now) {
+  bool changed = !is_same_station(station, &data->shown_station);
+  if (!changed)
+    data->unchanged_time = now;
+
+  bool due;
+  if (changed) { // on a good signal the missing channels follow at once
+    bool complete = station->missing_channels == 0;
+    due = complete || now - data->unchanged_time >= STATION_WAIT_SEC;
+  } else {
+    bool known = station->channel_count + station->missing_channels > 0;
+    due = known && measured &&
+          now - data->last_station_time >= STATION_INTERVAL_SEC;
+  }
+  if (due) {
+    show_station(data, station);
+    data->last_station_time = now;
   }
 }
 
@@ -192,7 +209,7 @@ static void report_status(AtscOutputContext *data) {
   double now = platform_get_time();
   bool measured =
       status.state == ATSC_STATE_LOCKED || status.state == ATSC_STATE_WEAK;
-  report_station(data, &status, measured, now);
+  report_station(data, &status.station, measured, now);
 
   bool changed = status.state != data->last_status.state;
   if (!changed && now - data->last_status_time < CONSOLE_UPDATE_INTERVAL_SEC)
@@ -354,6 +371,9 @@ static void output_atsc_cleanup(ModuleContext *context) {
   if (data->stream != stdout && fclose(data->stream) != 0)
     log_error("ATSC: Failed to finish the output file: %s", strerror(errno));
 
+  // The latest channels may still have been waiting for more to follow.
+  if (!is_same_station(&status.station, &data->shown_station))
+    show_station(data, &status.station);
   double ber = bit_error_ratio(status.corrected_bits, status.decoded_bits);
   char ber_text[16] = "n/a";
   if (ber >= 0)

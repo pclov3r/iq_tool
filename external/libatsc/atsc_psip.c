@@ -99,13 +99,13 @@ static int channel_count(const uint8_t *section) {
 }
 
 // Reads channels until the end of the section, or of what there is of it.
-static int read_channels(const uint8_t *section, int bytes, AtscChannel *list) {
-  int count = 0, offset = SECTION_HEADER;
-  for (int index = 0;
-       index < channel_count(section) && count < ATSC_MAX_CHANNELS; index++) {
+static AtscStation read_station(const uint8_t *section, int bytes) {
+  AtscStation station = {.missing_channels = channel_count(section)};
+  station.transport_stream_id = (uint16_t)(section[3] << 8 | section[4]);
+  int offset = SECTION_HEADER;
+  while (station.missing_channels > 0 && offset + CHANNEL_BYTES <= bytes &&
+         station.channel_count < ATSC_MAX_CHANNELS) {
     const uint8_t *entry = section + offset;
-    if (offset + CHANNEL_BYTES > bytes)
-      break;
 
     AtscChannel channel = {
         .major = (uint16_t)((entry[14] & 0x0f) << 6 | entry[15] >> 2),
@@ -118,10 +118,11 @@ static int read_channels(const uint8_t *section, int bytes, AtscChannel *list) {
     }
     bool hidden = entry[26] & 0x10;
     if (!hidden)
-      list[count++] = channel;
+      station.channels[station.channel_count++] = channel;
+    station.missing_channels--;
     offset += channel_length(entry);
   }
-  return count;
+  return station;
 }
 
 static uint32_t crc32_mpeg(const uint8_t *bytes, int count) {
@@ -142,6 +143,9 @@ static bool is_consistent(const uint8_t *table, int bytes) {
   // Only the first section, which has room for some 20 channels, and only what
   // applies already.
   if (section_length(table) > MAX_SECTION || !(table[5] & 1) || table[6] != 0)
+    return false;
+  if (SECTION_HEADER + channel_count(table) * CHANNEL_BYTES + TABLE_END >
+      section_length(table))
     return false;
   if (bytes == section_length(table))
     return crc32_mpeg(table, bytes) == 0;
@@ -288,14 +292,10 @@ static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
 
   if (total < SECTION_HEADER)
     return;
-  AtscChannel list[ATSC_MAX_CHANNELS];
-  int channels = read_channels(psip->table, total, list);
-  pthread_mutex_lock(&receiver->channels_lock);
-  receiver->transport_stream_id =
-      (uint16_t)(psip->table[3] << 8 | psip->table[4]);
-  memcpy(receiver->channels, list, (size_t)channels * sizeof *list);
-  receiver->channel_count = channels;
-  pthread_mutex_unlock(&receiver->channels_lock);
+  AtscStation station = read_station(psip->table, total);
+  pthread_mutex_lock(&receiver->station_lock);
+  receiver->station = station;
+  pthread_mutex_unlock(&receiver->station_lock);
 }
 
 // A repeat of the same table leaves what has been read of it alone.
