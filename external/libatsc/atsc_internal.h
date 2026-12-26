@@ -103,16 +103,21 @@ typedef struct {
   float bias[TRELLIS_WINDOW][2][TRELLIS_CODERS];
   uint8_t dibits[TRELLIS_PERIOD][TRELLIS_CODERS]; // result
   float levels[TRELLIS_PERIOD][TRELLIS_CODERS];   // the same as symbols
-  // Result of atsc_trellis_weigh(): both bits of each dibit, low bit first.
-  // Positive for a 1; the further from 0, the surer.
+  // Result of atsc_trellis_weigh(): both bits of each dibit, low bit first. The
+  // logarithm of how much likelier a 1 is than a 0, times WEIGHT_SCALE.
   int8_t weights[TRELLIS_PERIOD][2][TRELLIS_CODERS];
 
   int32_t came_from[TRELLIS_WINDOW][4][TRELLIS_CODERS];
-  float metric[TRELLIS_WINDOW + 1][4][TRELLIS_CODERS];
+  // How likely each level is by the symbol alone, and each state by everything
+  // before the symbol: [Z2][Z1 Z0] and [last Z2][state].
+  float likely[TRELLIS_WINDOW][2][4][TRELLIS_CODERS];
+  float before[TRELLIS_WINDOW + 1][2][4][TRELLIS_CODERS];
 } TrellisWork;
 void atsc_trellis_decode(TrellisWork *work);
-// The same symbols again, for how sure each bit is. Ignores the bias.
-void atsc_trellis_weigh(TrellisWork *work);
+// The same symbols again, for how sure each bit is. Ignores the bias. `noise`
+// is the power of the noise in them.
+#define WEIGHT_SCALE 32.0f
+void atsc_trellis_weigh(TrellisWork *work, float noise);
 
 // --- Removal of narrow interference ---
 
@@ -148,6 +153,7 @@ typedef struct {
 typedef struct {
   bool restart; // first data segment after (re)acquiring field sync
   float soft[SEGMENT_DATA];
+  float noise; // its power
 } SoftSegment;
 
 // Written by the stages, read by atsc_get_status().

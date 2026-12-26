@@ -86,66 +86,122 @@ void atsc_trellis_decode(TrellisWork *work) {
   }
 }
 
-static inline int8_t to_weight(float value) {
-  value *= 2.0f; // two neighbouring levels differ by up to 48
+// Both are off by less than 0.01, which is plenty here. Not every C library has
+// exp() and log() for vectors, and one by one they are too slow.
+static inline float rough_exp(float x) { // x <= 0
+  float value = 1.0f + x / 256.0f;       // to the power of 256
+  value = value > 0.0f ? value : 0.0f;
+  for (int k = 0; k < 8; k++)
+    value *= value;
+  return value;
+}
+static inline float rough_log(float x) {
+  int32_t bits;
+  memcpy(&bits, &x, sizeof bits);
+  float exponent = (float)((bits >> 23) - 128);
+  bits = (bits & 0x7fffff) | 0x3f800000;
+  float mantissa; // 1 to 2
+  memcpy(&mantissa, &bits, sizeof mantissa);
+  return 0.6931f *
+         (exponent + (2.0247f - 0.3448f * mantissa) * mantissa - 0.6749f);
+}
+
+static inline int8_t to_weight(float one, float zero) {
+  float value =
+      WEIGHT_SCALE * (rough_log(one + 1e-20f) - rough_log(zero + 1e-20f));
   return (int8_t)(value > 127.0f ? 127.0f : value < -127.0f ? -127.0f : value);
 }
 
-// For every bit, the best path through a 1 against the best through a 0.
-void atsc_trellis_weigh(TrellisWork *work) {
-  memset(work->metric[0], 0, sizeof work->metric[0]);
-  for (int symbol = 0; symbol < TRELLIS_WINDOW; symbol++)
+// How likely each level is, next to the likeliest one.
+static void compare_levels(TrellisWork *work, float noise) {
+  const float per_noise = -0.5f / noise;
+  for (int symbol = 0; symbol < TRELLIS_WINDOW; symbol++) {
+    float(*likely)[4][TRELLIS_CODERS] = work->likely[symbol];
+    float most[TRELLIS_CODERS];
+    EACH_CODER most[coder] = -INFINITY;
+    for (int z2 = 0; z2 < 2; z2++)
+      for (int z = 0; z < 4; z++)
+        EACH_CODER {
+          float off =
+              work->soft[symbol][coder] - centre(z) - (z2 ? 4.0f : -4.0f);
+          float value = off * off * per_noise;
+          likely[z2][z][coder] = value;
+          most[coder] = value > most[coder] ? value : most[coder];
+        }
+    for (int z2 = 0; z2 < 2; z2++)
+      for (int z = 0; z < 4; z++)
+        EACH_CODER likely[z2][z][coder] =
+            rough_exp(likely[z2][z][coder] - most[coder]);
+  }
+}
+
+static inline void divide_by_sum(float values[][TRELLIS_CODERS], int count) {
+  float sum[TRELLIS_CODERS] = {0};
+  for (int k = 0; k < count; k++)
+    EACH_CODER sum[coder] += values[k][coder];
+  for (int k = 0; k < count; k++)
+    EACH_CODER values[k][coder] /= sum[coder];
+}
+
+// How likely each bit is a 1, given everything before and after it: the sum
+// over all paths through the trellis instead of just the best ones, as at a low
+// SNR many are about as good.
+void atsc_trellis_weigh(TrellisWork *work, float noise) {
+  compare_levels(work, noise);
+
+  for (int z2 = 0; z2 < 2; z2++)
+    for (int state = 0; state < 4; state++)
+      EACH_CODER work->before[0][z2][state][coder] = 1.0f;
+  for (int symbol = 0; symbol < TRELLIS_WINDOW; symbol++) {
+    float(*before)[4][TRELLIS_CODERS] = work->before[symbol];
+    float(*next)[4][TRELLIS_CODERS] = work->before[symbol + 1];
+    float(*likely)[4][TRELLIS_CODERS] = work->likely[symbol];
     for (int state = 0; state < 4; state++) {
       int z0 = state >> 1, z1 = state & 1;
       EACH_CODER {
-        float received = work->soft[symbol][coder];
-        float distance_a = fabsf(received - centre(2 * z1 + z0)) - 4.0f;
-        float distance_b = fabsf(received - centre(2 * (z1 ^ 1) + z0)) - 4.0f;
-        work->metric[symbol + 1][state][coder] = smaller(
-            work->metric[symbol][z0][coder] + distance_a * distance_a,
-            work->metric[symbol][z0 + 2][coder] + distance_b * distance_b);
+        float from_a = before[0][z0][coder] + before[1][z0][coder];
+        float from_b = before[0][z0 + 2][coder] + before[1][z0 + 2][coder];
+        next[0][state][coder] = from_a * likely[0][2 * z1 + z0][coder] +
+                                from_b * likely[0][2 * (z1 ^ 1) + z0][coder];
+        next[1][state][coder] = from_a * likely[1][2 * z1 + z0][coder] +
+                                from_b * likely[1][2 * (z1 ^ 1) + z0][coder];
       }
     }
+    divide_by_sum(next[0], 8);
+  }
 
-  float after[4][TRELLIS_CODERS] = {0}; // best path from each state to the end
-  float later_z2[TRELLIS_CODERS] = {0}, later_z1[TRELLIS_CODERS] = {0};
-  for (int symbol = TRELLIS_WINDOW - 1; symbol >= TRELLIS_WARMUP - 1;
-       symbol--) {
-    float before[4][TRELLIS_CODERS], z1_cost[2][TRELLIS_CODERS],
-        z2_cost[2][TRELLIS_CODERS];
-    for (int bit = 0; bit < 2; bit++)
-      EACH_CODER z1_cost[bit][coder] = z2_cost[bit][coder] = 1e9f;
+  float after[4][TRELLIS_CODERS]; // of what follows, given each state
+  for (int state = 0; state < 4; state++)
+    EACH_CODER after[state][coder] = 1.0f;
+  for (int symbol = TRELLIS_WINDOW - 1; symbol >= TRELLIS_WARMUP; symbol--) {
+    float(*before)[4][TRELLIS_CODERS] = work->before[symbol];
+    float(*likely)[4][TRELLIS_CODERS] = work->likely[symbol];
+    float earlier[4][TRELLIS_CODERS] = {0};
+    float low[2][TRELLIS_CODERS] = {0}, high[2][TRELLIS_CODERS] = {0};
     for (int from = 0; from < 4; from++)
       for (int z1 = 0; z1 < 2; z1++) {
         int z0 = from & 1, to = z0 << 1 | (z1 ^ from >> 1);
         EACH_CODER {
-          float off = work->soft[symbol][coder] - centre(2 * z1 + z0);
-          float low = (off + 4.0f) * (off + 4.0f) + after[to][coder];
-          float high = (off - 4.0f) * (off - 4.0f) + after[to][coder];
-          float least = smaller(low, high),
-                so_far = work->metric[symbol][from][coder];
-          before[from][coder] =
-              z1 ? smaller(before[from][coder], least) : least;
-          z1_cost[z1][coder] = smaller(z1_cost[z1][coder], so_far + least);
-          z2_cost[0][coder] = smaller(z2_cost[0][coder], so_far + low);
-          z2_cost[1][coder] = smaller(z2_cost[1][coder], so_far + high);
+          float with_0 = likely[0][2 * z1 + z0][coder] * after[to][coder];
+          float with_1 = likely[1][2 * z1 + z0][coder] * after[to][coder];
+          float after_0 = before[0][from][coder],
+                after_1 = before[1][from][coder];
+          earlier[from][coder] += with_0 + with_1;
+          low[z1][coder] += (after_0 + after_1) * (with_0 + with_1);
+          // The high bit says whether Z2 changed.
+          high[0][coder] += after_0 * with_0 + after_1 * with_1;
+          high[1][coder] += after_0 * with_1 + after_1 * with_0;
         }
       }
-    memcpy(after, before, sizeof after);
-
-    int dibit = symbol + 1 - TRELLIS_WARMUP;
-    EACH_CODER {
-      float z1_weight = z1_cost[0][coder] - z1_cost[1][coder];
-      float z2_weight = z2_cost[0][coder] - z2_cost[1][coder];
-      if (dibit < TRELLIS_PERIOD) {
-        // The high bit says whether Z2 changed.
-        float less = smaller(fabsf(z2_weight), fabsf(later_z2[coder]));
-        work->weights[dibit][0][coder] = to_weight(later_z1[coder]);
+    divide_by_sum(earlier, 4);
+    memcpy(after, earlier, sizeof after);
+    int dibit = symbol - TRELLIS_WARMUP;
+    if (dibit < TRELLIS_PERIOD)
+      EACH_CODER {
+        work->weights[dibit][0][coder] =
+            to_weight(low[1][coder], low[0][coder]);
         work->weights[dibit][1][coder] =
-            to_weight((z2_weight > 0) == (later_z2[coder] > 0) ? -less : less);
+            to_weight(high[1][coder], high[0][coder]);
       }
-      later_z1[coder] = z1_weight;
-      later_z2[coder] = z2_weight;
-    }
   }
 }

@@ -19,6 +19,11 @@
  * that sees what follows each symbol makes them from the second pass's output.
  * A strong signal needs neither, so both are skipped then.
  *
+ * So are they on a very weak signal, where most decisions are wrong and only do
+ * harm. Then nothing uses them: the first pass has no feedback, and new taps
+ * now and then instead of LMS, from the average of many field syncs. That is no
+ * use for the picture, but enough for the names of the channels.
+ *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "atsc_filter.h"
@@ -31,7 +36,8 @@ typedef struct {
   bool restart;  // first segment after (re)acquiring field sync
   bool trained;  // it comes with taps to start from
   bool cautious; // adapt to known symbols only
-  bool strong;   // the first pass is enough
+  bool final;    // the later passes have nothing to add
+  bool weak;     // because too many decisions are wrong
   int segment;   // -1 = field sync, else 0..311
 } SegmentInfo;
 
@@ -93,6 +99,24 @@ _Static_assert(HISTORY >= MAX_TAPS + ADAPT_DELAY + ADAPT_BLOCK &&
 #define STRONG_MER_DB 21.0f
 #define STRONG_MARGIN_DB 2.0f
 
+enum {
+  MOST_SYNC_MISSES = 3, // in a row, before looking for the field sync again
+  // On a very weak signal
+  MOST_WEAK_SYNC_MISSES = 40,
+  WEAK_INTERVAL = 8, // fields between new taps
+  WEAK_SYNCS = 16,   // of each kind that are averaged for those: 0.8 s
+  // The part of a segment that counts for training, with room for echoes
+  SYNC_BEFORE = 160,
+  SYNC_AFTER = 1216
+};
+
+// Field syncs, averaged with their surroundings
+typedef struct {
+  float i[SYNC_BEFORE + SYNC_AFTER], q[SYNC_BEFORE + SYNC_AFTER];
+  int count;
+  float noise; // the power that is left of it
+} SyncAverage;
+
 // GCC/Clang vector types.
 typedef float Float4 __attribute__((vector_size(16)));
 typedef int32_t Int4 __attribute__((vector_size(16)));
@@ -123,9 +147,12 @@ typedef struct {
   int cautious_wait; // how many it was last time
 
   Trellis trellis[TRELLIS_CODERS];
-  int processed; // segments since field sync was acquired, up to 2
-  bool trained;  // the later passes have yet to get the taps
-  bool strong;   // the later passes are not needed
+  int processed;           // segments since field sync was acquired, up to 2
+  bool trained;            // the later passes have yet to get the taps
+  bool strong;             // the later passes are not needed
+  bool weak;               // without feedback
+  int weak_fields;         // until new taps
+  SyncAverage averages[2]; // for each of the two kinds of field sync
   TrainingMemory training;
 } FirstPass;
 
@@ -305,48 +332,107 @@ static bool retrain(FirstPass *pass, int field) {
   return train(pass, field);
 }
 
+static void average_sync(FirstPass *pass) {
+  SyncAverage *average = &pass->averages[pass->field];
+  average->count += average->count < WEAK_SYNCS;
+  const float rate = 1.0f / (float)average->count;
+  const float *i = pass->window.i + HISTORY - SYNC_BEFORE;
+  const float *q = pass->window.q + HISTORY - SYNC_BEFORE;
+  for (int k = 0; k < SYNC_BEFORE + SYNC_AFTER; k++) {
+    average->i[k] += rate * (i[k] - average->i[k]);
+    average->q[k] += rate * (q[k] - average->q[k]);
+  }
+  average->noise = (1 - rate) * (1 - rate) * average->noise + rate * rate;
+}
+
+// Keeps up the taps for a very weak signal. Returns whether it is one.
+static bool train_weak(FirstPass *pass) {
+  if (!atomic_load(&pass->receiver->stats.too_weak))
+    return false;
+  if (pass->weak_fields > 0) {
+    pass->weak_fields--;
+    return pass->weak;
+  }
+  pass->weak_fields = WEAK_INTERVAL;
+  const SyncAverage *average = &pass->averages[pass->field];
+  FilterInput sync = {average->i + SYNC_BEFORE, average->q + SYNC_BEFORE,
+                      atsc_tables.field_sync[pass->field]};
+  return atsc_channel_train_weak(&pass->filter, sync, 1.0f / average->noise,
+                                 &pass->training);
+}
+
+static void acquire_sync(FirstPass *pass, int field) {
+  if (!train(pass, field))
+    return;
+  pass->synced = true;
+  pass->segment = -1;
+  pass->field = field;
+  pass->sync_misses = 0;
+  pass->processed = 0;
+  pass->weak = false;
+  pass->weak_fields = 0;
+  memset(pass->averages, 0, sizeof pass->averages);
+  average_sync(pass);
+  for (int coder = 0; coder < TRELLIS_CODERS; coder++)
+    trellis_reset(&pass->trellis[coder]);
+  atomic_store(&pass->receiver->stats.field_locked, true);
+}
+
+static void miss_sync(FirstPass *pass, int most_misses) {
+  if (++pass->sync_misses >= most_misses)
+    lose_sync(pass);
+}
+
 static void check_field_sync(FirstPass *pass) {
   int field;
-  float correlation = field_sync_correlation(pass, &field);
-
+  bool found = field_sync_correlation(pass, &field) >= MIN_SYNC_CORRELATION;
   if (!pass->synced) {
-    if (correlation < MIN_SYNC_CORRELATION || !train(pass, field))
-      return;
-    pass->synced = true;
-    pass->segment = -1;
+    if (found)
+      acquire_sync(pass, field);
+    return;
+  }
+  if (pass->segment != -1)
+    return;
+
+  average_sync(pass);
+  bool was_weak = pass->weak;
+  pass->weak = train_weak(pass);
+  if (pass->weak) {
+    decide_field_sync(pass, pass->field);
+    if (found)
+      pass->sync_misses = 0;
+    else
+      miss_sync(pass, MOST_WEAK_SYNC_MISSES);
+    return;
+  }
+  if (was_weak)
+    train(pass, pass->field);
+
+  float mer = field_sync_mer(pass, pass->field);
+  bool strong = mer > STRONG_MER_DB - (pass->strong ? STRONG_MARGIN_DB : 0);
+  if (pass->strong && !strong)
+    pass->trained = true; // the later passes start from the present taps
+  pass->strong = strong;
+  if (pass->cautious > 0)
+    pass->cautious--;
+  if (!atomic_load(&pass->receiver->stats.too_weak)) {
+    pass->cautious = pass->cautious_wait = 0;
+  } else if (!pass->cautious && mer < pass->trained_mer - CAUTIOUS_LOSS_DB &&
+             train(pass, pass->field)) {
+    int wait = 2 * pass->cautious_wait + 1;
+    pass->cautious_wait =
+        wait < MAX_CAUTIOUS_FIELDS ? wait : MAX_CAUTIOUS_FIELDS;
+    pass->cautious = pass->cautious_wait;
+    return;
+  }
+  if (mer >= RETRAIN_MER_DB) {
+    pass->sync_misses = 0;
+    pass->retrain_wait = pass->fields_to_wait = 0;
+  } else if (found && retrain(pass, field)) {
     pass->field = field;
     pass->sync_misses = 0;
-    pass->processed = 0;
-    for (int coder = 0; coder < TRELLIS_CODERS; coder++)
-      trellis_reset(&pass->trellis[coder]);
-    atomic_store(&pass->receiver->stats.field_locked, true);
-  } else if (pass->segment == -1) {
-    float mer = field_sync_mer(pass, pass->field);
-    bool strong = mer > STRONG_MER_DB - (pass->strong ? STRONG_MARGIN_DB : 0);
-    if (pass->strong && !strong)
-      pass->trained = true; // the later passes start from the present taps
-    pass->strong = strong;
-    if (pass->cautious > 0)
-      pass->cautious--;
-    if (!atomic_load(&pass->receiver->stats.too_weak)) {
-      pass->cautious = pass->cautious_wait = 0;
-    } else if (!pass->cautious && mer < pass->trained_mer - CAUTIOUS_LOSS_DB &&
-               train(pass, pass->field)) {
-      int wait = 2 * pass->cautious_wait + 1;
-      pass->cautious_wait =
-          wait < MAX_CAUTIOUS_FIELDS ? wait : MAX_CAUTIOUS_FIELDS;
-      pass->cautious = pass->cautious_wait;
-      return;
-    }
-    if (mer >= RETRAIN_MER_DB) {
-      pass->sync_misses = 0;
-      pass->retrain_wait = pass->fields_to_wait = 0;
-    } else if (correlation >= MIN_SYNC_CORRELATION && retrain(pass, field)) {
-      pass->field = field;
-      pass->sync_misses = 0;
-    } else if (++pass->sync_misses >= 3) {
-      lose_sync(pass);
-    }
+  } else {
+    miss_sync(pass, MOST_SYNC_MISSES);
   }
 }
 
@@ -375,7 +461,8 @@ static void send_previous(FirstPass *pass) {
       .restart = pass->processed == 1,
       .trained = pass->trained,
       .cautious = pass->cautious > 0,
-      .strong = pass->strong,
+      .final = pass->strong || pass->weak,
+      .weak = pass->weak,
       .segment = pass->segment < 0 ? FIELD_SEGMENTS - 1 : pass->segment - 1};
   memcpy(output->i, pass->window.i + from, sizeof output->i);
   memcpy(output->q, pass->window.q + from, sizeof output->q);
@@ -410,12 +497,12 @@ static void equalize_first(FirstPass *pass) {
       decide(pass, &block, position, position,
              fminf(fmaxf(2.0f * floorf(equalized * 0.5f) + 1.0f, -7.0f), 7.0f));
     int from = symbol - ADAPT_DELAY - (ADAPT_BLOCK - 1);
-    if (symbol % ADAPT_BLOCK == ADAPT_BLOCK - 1 &&
+    if (symbol % ADAPT_BLOCK == ADAPT_BLOCK - 1 && !pass->weak &&
         (!pass->cautious || all_known(&pass->filter, pass->segment, from)))
       adapt(pass, HISTORY + from);
   }
 
-  if (!pass->cautious)
+  if (!pass->cautious && !pass->weak)
     atsc_filter_tune(&pass->filter);
   if (pass->processed > 0)
     send_previous(pass);
@@ -453,8 +540,10 @@ typedef struct {
   bool started;     // there is a current segment
   SegmentInfo info; // about the current segment
   float equalized[SEGMENT_SYMBOLS];
-  float error_power;      // average squared error
-  float sync_error_power; // the same for the field sync, or 0 if not known yet
+  float error_power; // average squared error
+  // Of the output during field syncs, or 0 if not known yet: how much of the
+  // nominal level it has, and its power.
+  float sync_level, sync_power;
 } Refiner;
 
 // A least-squares equalizer shrinks its output by the share of noise in it.
@@ -503,7 +592,7 @@ static float mean_error_power(const Refiner *refiner, int count) {
 static bool refine(Refiner *refiner, const DecidedSegment *next) {
   if (next->info.restart) {
     refiner->started = false;
-    refiner->sync_error_power = 0;
+    refiner->sync_level = refiner->sync_power = 0;
     memset(&refiner->window, 0, sizeof refiner->window);
   }
   window_append(refiner->window.i, next->i);
@@ -511,7 +600,7 @@ static bool refine(Refiner *refiner, const DecidedSegment *next) {
   window_append(refiner->window.decided, next->decided);
   if (!refiner->started)
     return false;
-  if (!refiner->info.strong)
+  if (!refiner->info.final)
     equalize_again(refiner);
   refiner->error_power +=
       (mean_error_power(refiner, SEGMENT_SYMBOLS) - refiner->error_power) /
@@ -674,21 +763,36 @@ void *atsc_equalizer_run_second(void *arg) {
   return NULL;
 }
 
+// The power of the noise, when the symbols are at their nominal levels.
+static float noise_power(const Refiner *refiner) {
+  float signal = refiner->sync_level * refiner->sync_level;
+  float noise =
+      refiner->sync_power - ATSC_SYNC_LEVEL * ATSC_SYNC_LEVEL * signal;
+  return fmaxf(noise, 1e-3f) / fmaxf(signal, 1e-4f);
+}
+
 // On a weak signal many decisions are wrong, and those are always near the
 // output: only against known symbols does the error show how weak it is.
 static void measure_mer(AtscReceiver *receiver, Refiner *refiner) {
-  float error_power = mean_error_power(refiner, SYNC_KNOWN);
-  refiner->sync_error_power += (error_power - refiner->sync_error_power) /
-                               (refiner->sync_error_power > 0 ? MER_FIELDS : 1);
+  const float *output = refiner->equalized;
+  const float *known = refiner->window.decided + HISTORY;
+  float level = dot_product(output, known, SYNC_KNOWN) /
+                dot_product(known, known, SYNC_KNOWN);
+  float power = dot_product(output, output, SYNC_KNOWN) / SYNC_KNOWN;
+  const float rate = refiner->sync_power > 0 ? 1.0f / MER_FIELDS : 1.0f;
+  refiner->sync_level += rate * (level - refiner->sync_level);
+  refiner->sync_power += rate * (power - refiner->sync_power);
   atomic_store(&receiver->stats.mer_db,
-               decibels(ATSC_DATA_POWER / refiner->sync_error_power));
+               decibels(ATSC_DATA_POWER / noise_power(refiner)));
 }
 
 static void send_soft(AtscReceiver *receiver) {
   AtscEqualizer *equalizer = receiver->equalizer;
   const Refiner *refiner = &equalizer->third;
-  float scale = output_scale(refiner);
+  float scale = refiner->info.weak ? 1.0f / fmaxf(refiner->sync_level, 0.01f)
+                                   : output_scale(refiner);
   SoftSegment *output = atsc_queue_begin_write(&receiver->soft);
+  output->noise = noise_power(refiner);
   output->restart = equalizer->restart;
   equalizer->restart = false;
   for (int k = 0; k < SEGMENT_DATA; k++)
@@ -715,10 +819,10 @@ static void equalize_third(AtscReceiver *receiver,
 static void finish_group(AtscReceiver *receiver, bool keep_last) {
   DecisionGroup *group = &receiver->equalizer->group;
   int done = group->waiting_count - keep_last;
-  bool strong = true;
+  bool final = true;
   for (int n = 0; n < done; n++)
-    strong = strong && group->waiting[n].info.strong;
-  if (!strong)
+    final = final && group->waiting[n].info.final;
+  if (!final)
     decide_group(group);
   for (int n = 0; n < done; n++)
     equalize_third(receiver, &group->waiting[n]);

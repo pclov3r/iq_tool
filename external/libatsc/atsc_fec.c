@@ -35,6 +35,7 @@ _Static_assert(RING_GROUPS > GROUPS_BEHIND * PASSES + 2, "ring too short");
 
 enum { NOT_DECODED = -1 };
 #define KNOWN_BIT_COST 1e6f
+#define MIN_NOISE 0.1f // no signal is trusted more than at a MER of 23 dB
 
 struct AtscFec {
   int64_t segments; // since field sync was acquired
@@ -47,6 +48,7 @@ struct AtscFec {
   int64_t last_run[PASSES];         // latest group each pass has worked on
   int8_t weights[RING_BYTES][8]; // of each bit, lowest first; on weak signals
   int64_t weighed_from;          // the groups since this one have them
+  float noise;                   // power, in the soft symbols
   TrellisWork work;
 
   uint8_t batch[BATCH_BYTES];
@@ -125,7 +127,7 @@ static void decode_group(AtscFec *fec, int64_t group, bool use_known) {
 }
 
 static void weigh_group(AtscFec *fec, int64_t group) {
-  atsc_trellis_weigh(&fec->work);
+  atsc_trellis_weigh(&fec->work, fec->noise);
   for (int dibit = 0; dibit < TRELLIS_PERIOD; dibit++)
     for (int coder = 0; coder < TRELLIS_CODERS; coder++) {
       int shift, byte = dibit_byte(group, coder, dibit, &shift);
@@ -325,6 +327,7 @@ void *atsc_fec_run(void *arg) {
         fec->checked = fec->checked_bad = 0;
         atomic_store(&receiver->stats.too_weak, false);
       }
+      fec->noise = fmaxf(input->noise, MIN_NOISE);
       add_segment(receiver, input->soft);
     }
     atsc_queue_end_read(&receiver->soft);

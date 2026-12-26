@@ -39,6 +39,9 @@ _Static_assert(MOST_EQUATIONS >= (int)ROWS &&
 #define FLOOR 1e-4f
 #define SYNC_ENERGY (ATSC_SYNC_LEVEL * ATSC_SYNC_LEVEL * SYNC_KNOWN)
 #define ECHO_POWER 0.01f // echoes that the equalizer length allows for
+// Of the signal in the output: with less, which is a MER of 9 dB, too many
+// decisions are wrong for feedback.
+#define FEEDBACK_SHARE 0.89f
 
 typedef struct {
   float i[DELAYS], q[DELAYS]; // the main path is at EARLIEST
@@ -260,16 +263,18 @@ static void contribution(const AtscFilter *filter, const Channel *channel,
   }
 }
 
-// The decision-feedback equalizer with the least mean square error.
-static bool compute_taps(AtscFilter *filter, const Channel *channel,
-                         TrainingMemory *memory) {
+// Finds the taps with the least mean square error; without feedback, the
+// forward taps have to deal with the later echoes too. Returns the share of the
+// signal in what will come out, or 0 if there is no solution.
+static float compute_taps(const AtscFilter *filter, const Channel *channel,
+                          bool feedback, TrainingMemory *memory) {
   const int size = 2 * filter->forward_taps;
   float *matrix = memory->matrix, *values = memory->values;
   float *taps = memory->taps;
   memset(matrix, 0, sizeof(float) * (size_t)(size * size));
   for (int offset = -filter->lookback - LATEST;
        offset < filter->forward_taps - filter->lookback + EARLIEST; offset++) {
-    if (offset < 0 && offset >= -filter->past_taps)
+    if (feedback && offset < 0 && offset >= -filter->past_taps)
       continue; // the feedback cancels these
     contribution(filter, channel, offset, values);
     for (int row = 0; row < size; row++) {
@@ -283,15 +288,22 @@ static bool compute_taps(AtscFilter *filter, const Channel *channel,
   for (int row = 0; row < size; row++)
     matrix[row * size + row] += channel->noise;
   if (!factor_matrix(matrix, size))
-    return false;
+    return 0;
 
   solve_equations(matrix, taps, size);
   for (int tap = 0; tap < filter->past_taps; tap++) {
     contribution(filter, channel, tap - filter->past_taps, values);
-    taps[size + tap] = -dot_product(taps, values, size);
+    taps[size + tap] = feedback ? -dot_product(taps, values, size) : 0;
   }
-  atsc_filter_load(filter, taps, size + filter->past_taps);
-  return true;
+  contribution(filter, channel, 0, values);
+  return dot_product(taps, values, size);
+}
+
+static void use_taps(AtscFilter *filter, AtscFilter fresh,
+                     const TrainingMemory *memory) {
+  atsc_filter_load(&fresh, memory->taps,
+                   2 * fresh.forward_taps + fresh.past_taps);
+  *filter = fresh;
 }
 
 bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
@@ -302,8 +314,25 @@ bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
                memory->matrix))
     return false;
   fit_length(&fresh, &channel);
-  if (!compute_taps(&fresh, &channel, memory))
+  if (compute_taps(&fresh, &channel, true, memory) <= 0)
     return false;
-  *filter = fresh;
+  use_taps(filter, fresh, memory);
+  return true;
+}
+
+bool atsc_channel_train_weak(AtscFilter *filter, FilterInput sync, float syncs,
+                             TrainingMemory *memory) {
+  Channel channel;
+  AtscFilter fresh = *filter;
+  if (!measure(&channel, (Training){sync.i, sync.q, sync.decided},
+               memory->matrix))
+    return false;
+  fit_length(&fresh, &channel);
+  channel.noise *= syncs; // as in the data, which is not averaged
+  float share = compute_taps(&fresh, &channel, true, memory);
+  if (share <= 0 || share > FEEDBACK_SHARE ||
+      compute_taps(&fresh, &channel, false, memory) <= 0)
+    return false;
+  use_taps(filter, fresh, memory);
   return true;
 }

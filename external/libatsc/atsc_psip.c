@@ -10,12 +10,15 @@
  * One intact copy of a packet is enough, but where the signal is too weak for
  * even that, the damaged copies are added up: their contents are the same each
  * time and the noise is not. Long before every bit of a sum is right, its
- * Reed-Solomon code can repair the rest, and tell for sure that it did.
+ * Reed-Solomon code can repair the rest, and a wrong sum hardly ever passes.
  *
- * A damaged first packet is recognised by the bits that every such table has in
- * common. Other packets can look alike, so copies that resemble each other are
- * added up in groups. From there on it is known what to look for, as the
- * channels of a station differ in little more than their names.
+ * The copies have to be found first, among some 4000 other packets each. For
+ * every packet the evidence is added up that it is a copy and not just any
+ * packet, bit by bit, as far as it is known what to expect. At first that is
+ * only what all such tables have in common. But every copy tells more, and once
+ * the first packet has been read it is easy to guess what comes next, as the
+ * channels of a station differ in little more than their names. So this works
+ * even where the noise is stronger than the signal.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -34,41 +37,54 @@ enum {
 
   PACKET_BITS = PACKET_DATA * 8,
   CODEWORD_BITS = SEGMENT_BYTES * 8,
-  PACKET_HEADER = 3, // the sync byte is not counted
-  HEADER_BITS = PACKET_HEADER * 8,
+  PACKET_HEADER = 3,                 // the sync byte is not included
   SECTION_START = PACKET_HEADER + 1, // in a packet that starts with a table
   LAST_START = PACKET_DATA - 40, // of a payload that is not too short to tell
-  COMMON_BITS = 32 * 8, // at the start of a packet, much alike in other tables
-  GROUPS = 32,
-  COUNTERS = 16, // values of the continuity counter in the header
-  DOUBTFUL = 8,  // bits to try both ways
+
+  // The bits that vary from copy to copy: the continuity counter, at the end of
+  // the header, and with it the parity.
+  COUNTER_BITS = 4,
+  COUNTERS = 1 << COUNTER_BITS,
+  VARYING_BITS = COUNTER_BITS + PARITY_BYTES * 8,
+
+  // What the first packet of a table is expected to hold
+  MOST_CHANNELS = 5, // the last one in part
+  MOST_STREAMS = 4,  // of a channel
+  MOST_CHANNEL_BYTES = CHANNEL_BYTES + 5 + 6 * MOST_STREAMS,
+
+  MAX_COPIES = 512,
+  SETTLING_ROUNDS = 8,
+  CHASE_BITS = 8 // to try both ways
 };
-// For a copy to be considered, in standard deviations
-#define MIN_FIRST_SCORE 3.0f
-#define MIN_NEXT_SCORE 4.0f
-#define MIN_MOVED_SCORE 6.0f // there are many places to try
-#define MIN_BALANCE 0.3f     // between the zeros and the ones of a score
-#define MIN_ALIKE 0.6f       // between the scores of copies of the same packet
-#define MIN_MATCH 0.1f       // correlation of a copy with the others
-#define MIN_SURE 2.5f        // to take a bit as wrong, in standard deviations
+// In what all tables have in common, in guesses from the channel before, and in
+// filler, which is always the same: any less adds up over a hundred bytes
+#define KNOWN_CONFIDENCE 0.97f
+#define GUESS_CONFIDENCE 0.80f
+#define FILLER_CONFIDENCE 0.999f
+#define COPY_RATE 2.5e-4f     // share of all packets
+#define FILLER_IN_FRONT 1e-3f // share of the copies
+#define MIN_CHANCE 0.05f      // of being a copy, to be worth adding
+#define MOST_CHANGED 20.0f    // bits of average confidence, by a repair
 
-// What a packet should look like, or its payload
-typedef struct {
-  int8_t bits[PACKET_BITS]; // -1 or 1 for a 0 or 1, 0 if it can be either
-  float trust;              // in these, in standard deviations of a sum
-} Pattern;
+// Evidence is always the logarithm of how much likelier one thing is than
+// another, so that of independent observations adds up. For a bit it is about a
+// 1 instead of a 0. The confidence in a bit says the same on a scale from -1,
+// surely a 0, to 1, surely a 1.
+static float to_confidence(float evidence) { return tanhf(evidence / 2); }
 
-// Damaged copies of what seems to be the same packet
+// The damaged copies of a packet, added up
 typedef struct {
-  const Pattern *pattern; // what they look like
-  int start;              // the byte of a packet where the pattern starts
+  float prior[CODEWORD_BITS];    // evidence for each bit before any copy
+  float sum[CODEWORD_BITS];      // and from the copies
+  float expected[CODEWORD_BITS]; // the confidence that follows from both
+  float evidence;                // that they are copies, in all
+  int start; // the byte where their part of the table starts
+  // The latest copies: the counter each seems to have, and its evidence for the
+  // bits that vary with it.
   int copies;
-  uint32_t born;                      // by number of groups started
-  float typical_score, typical_match; // of its copies
-  float sum[CODEWORD_BITS];
-  float power; // of the noise in the sum, at most
-  bool done;   // it could be repaired, so more copies add nothing
-} Group;
+  uint8_t counters[MAX_COPIES];
+  float varying[MAX_COPIES][VARYING_BITS];
+} CombinedPacket;
 
 struct AtscPsip {
   uint8_t table[MAX_SECTION]; // as far as it has been read, then a guess
@@ -76,12 +92,18 @@ struct AtscPsip {
   int first_bytes;            // of those, from the packet it starts in
   bool complete;
 
-  Pattern first, next;
-  Group first_groups[GROUPS];
-  Group next_groups[LAST_START + 1]; // by the byte that the payload starts at
-  // -1 for the bits that change with the continuity counter, 1 for the others
-  int8_t counter_signs[COUNTERS][CODEWORD_BITS];
-  uint32_t groups_started;
+  CombinedPacket first;               // the packet a table starts in
+  float typical_first[CODEWORD_BITS]; // what to expect of it at any station
+  CombinedPacket next;                // the one with the next part of the table
+  // The length of the part that is still missing, and what to expect of as much
+  // of it as fits into a packet.
+  int next_bytes;
+  float next_prior[PACKET_BITS], next_expected[PACKET_BITS];
+
+  // -1 for the bits that change with the counter, 1 for the others
+  float counter_signs[COUNTERS][VARYING_BITS];
+  float confidence_of[256]; // by weight + 128
+  uint32_t random;
 };
 
 // --- The table ---
@@ -163,35 +185,306 @@ static bool is_consistent(const uint8_t *table, int bytes) {
   return true;
 }
 
-// --- What to look for ---
+// --- What all tables have in common ---
 
 // The first bit is the highest one of the first byte.
 static bool bit_at(const uint8_t *bytes, int bit) {
   return bytes[bit / 8] >> (7 - bit % 8) & 1;
 }
 
-static void expect(Pattern *pattern, int byte, uint8_t value, uint8_t mask) {
-  for (int bit = 0; bit < 8; bit++)
-    if (bit_at(&mask, bit))
-      pattern->bits[byte * 8 + bit] = bit_at(&value, bit) ? 1 : -1;
+// The bits of a byte that are the same for all stations
+typedef struct {
+  uint8_t value, known;
+} CommonByte;
+
+// Of the packet a table starts in: its header and that of the table
+static const CommonByte COMMON_START[SECTION_START + SECTION_HEADER] = {
+    {0x5f, 0xdf},     {0xfb, 0xff}, {0x10, 0xf0},
+    {0x00, 0xff},                           // packet, pointer
+    {TABLE_ID, 0xff}, {0xf0, 0xfc}, {0, 0}, // and length
+    {0, 0},           {0, 0},               // transport stream ID
+    {0xc1, 0xc1},     {0x00, 0xff}, {0x00, 0xff},
+    {0x00, 0xff}, // version, sections
+    {0x00, 0xe0}, // channel count
+};
+// Of a channel, up to its list of streams
+static const CommonByte COMMON_CHANNEL[] = {
+    {0x00, 0xff}, {0x00, 0x80}, {0x00, 0xff}, {0x00, 0x80}, {0x00, 0xff},
+    {0x00, 0x80}, {0x00, 0xff}, {0x00, 0x80}, {0x00, 0xff}, {0x00, 0x80},
+    {0x00, 0xff}, {0x00, 0x80}, {0x00, 0xff}, {0x00, 0x80}, // name
+    {0xf0, 0xfe}, {0x00, 0x03}, {0x00, 0xe0},               // number
+    {0x04, 0xff},                                           // 8-VSB
+    {0x00, 0xff}, {0x00, 0xff}, {0x00, 0xff}, {0x00, 0xff}, // frequency
+    {0, 0},       {0, 0},                                   // stream ID
+    {0x00, 0xff}, {0x00, 0xc0},                             // program number
+    {0x01, 0x33}, {0xc2, 0xfe},                             // digital TV
+    {0x00, 0xf0}, {0, 0},                                   // source ID
+    {0xfc, 0xff},                                           // length, high bits
+};
+// The streams: the first is the picture, the others are sound
+static const CommonByte COMMON_PICTURE[] = {{0x02, 0xe6}, {0xe0, 0xf0},
+                                            {0, 0},       {0x00, 0x90},
+                                            {0x00, 0x90}, {0x00, 0x90}};
+static const CommonByte COMMON_SOUND[] = {{0x81, 0xff}, {0xe0, 0xf0},
+                                          {0, 0},       {0x60, 0xe0},
+                                          {0x60, 0xe0}, {0x60, 0xe0}};
+#define COUNT(array) ((int)(sizeof(array) / sizeof *(array)))
+
+// The whole of a channel that has this many streams; returns its length.
+static int common_channel(int streams, CommonByte *bytes) {
+  int length = COUNT(COMMON_CHANNEL);
+  memcpy(bytes, COMMON_CHANNEL, sizeof COMMON_CHANNEL);
+  const uint8_t list_bytes = (uint8_t)(3 + 6 * streams);
+  const CommonByte list[] = {{(uint8_t)(2 + list_bytes), 0xff},
+                             {0xa1, 0xff},
+                             {list_bytes, 0xff},
+                             {0xe0, 0xf0},
+                             {0, 0},
+                             {(uint8_t)streams, 0xff}};
+  memcpy(bytes + length, list, sizeof list);
+  length += COUNT(list);
+  for (int stream = 0; stream < streams && stream < MOST_STREAMS; stream++) {
+    memcpy(bytes + length, stream ? COMMON_SOUND : COMMON_PICTURE,
+           sizeof COMMON_SOUND);
+    length += COUNT(COMMON_SOUND);
+  }
+  return length;
 }
 
-static void expect_first(Pattern *pattern) {
-  expect(pattern, 0, 0x40 | PSIP_PID >> 8, 0xdf);
-  expect(pattern, 1, PSIP_PID & 0xff, 0xff);
-  expect(pattern, 2, 0x10, 0xf0);
-  expect(pattern, 3, 0, 0xff);
-  const int section = SECTION_START, channel = section + SECTION_HEADER;
-  expect(pattern, section, TABLE_ID, 0xff);
-  expect(pattern, section + 1, 0xf0, 0xfc);
-  expect(pattern, section + 5, 0xc1, 0xc1);
-  for (int k = 6; k < 9; k++) // section, last section and protocol version
-    expect(pattern, section + k, 0, 0xff);
-  for (int k = 0; k < ATSC_NAME_CHARS; k++)
-    expect(pattern, channel + 2 * k, 0, 0xff); // the names are in Latin letters
-  expect(pattern, channel + 14, 0xf0, 0xf0);
-  expect(pattern, channel + 17, 0x04, 0xff); // 8-VSB
-  pattern->trust = 3;                        // they are certain
+// What follows the last channel: an empty list of descriptors, the checksum and
+// filler up to the end of the packet.
+static void common_end(CommonByte rest[PACKET_DATA]) {
+  for (int k = 0; k < PACKET_DATA; k++)
+    rest[k] = (CommonByte){0xff, k < 2 || k >= TABLE_END ? 0xff : 0x00};
+  rest[0].value = 0xfc;
+  rest[1].value = 0x00;
+}
+
+// --- Weighing a packet ---
+
+// A packet as it was received, or as its copies together have it
+typedef struct {
+  float confidence[CODEWORD_BITS];
+  // The evidence that all bytes before each one are ordinary contents of a
+  // packet, and not just random.
+  float background[PACKET_DATA + 1];
+} SoftPacket;
+
+// Packets hold random bytes with a few zeros in between, and filler. How likely
+// it is that one kind of byte follows another, counted at a dozen stations:
+enum { RANDOM, ZEROS, ZERO_FILLER, ONES_FILLER, KINDS };
+static const float NEXT_KIND[KINDS][KINDS] = {{0.978f, 0.016f, 0.002f, 0.004f},
+                                              {0.310f, 0.685f, 0.000f, 0.005f},
+                                              {0.010f, 0.000f, 0.990f, 0.000f},
+                                              {0.010f, 0.000f, 0.000f, 0.990f}};
+
+static void weigh_background(SoftPacket *packet) {
+  float chances[KINDS] = {[RANDOM] = 1};
+  memset(packet->background, 0, sizeof packet->background);
+  for (int byte = PACKET_HEADER; byte < PACKET_DATA; byte++) {
+    float zeros = 1, ones = 1;
+    for (int bit = byte * 8; bit < byte * 8 + 8; bit++) {
+      zeros *= 1 - KNOWN_CONFIDENCE * packet->confidence[bit];
+      ones *= 1 + KNOWN_CONFIDENCE * packet->confidence[bit];
+    }
+    const float fits[KINDS] = {1, zeros, zeros, ones};
+    float next[KINDS] = {0}, sum = 0;
+    for (int kind = 0; kind < KINDS; kind++) {
+      for (int before = 0; before < KINDS; before++)
+        next[kind] += chances[before] * NEXT_KIND[before][kind] * fits[kind];
+      sum += next[kind];
+    }
+    for (int kind = 0; kind < KINDS; kind++)
+      chances[kind] = next[kind] / sum;
+    packet->background[byte + 1] = packet->background[byte] + logf(sum);
+  }
+}
+
+// The evidence that some bytes are what is expected of them, and not just
+// ordinary contents. `expected` starts with the first of them.
+static float match_expected(const SoftPacket *packet, const float *expected,
+                            int from, int to) {
+  enum { ROWS = 16 }; // the product of as many factors never gets too small
+  const float *confidence = packet->confidence + from * 8;
+  float sum = packet->background[from] - packet->background[to];
+  for (int row = 0; row < to - from;) {
+    float product[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    do
+      for (int bit = 0; bit < 8; bit++)
+        product[bit] *= 1 + KNOWN_CONFIDENCE * expected[row * 8 + bit] *
+                                confidence[row * 8 + bit];
+    while (++row < to - from && row % ROWS != 0);
+    for (int bit = 0; bit < 8; bit++)
+      sum += logf(product[bit]);
+  }
+  return sum;
+}
+
+// The same for what all tables have in common, as far as the packet goes.
+static float match_common(const SoftPacket *packet, int byte,
+                          const CommonByte *common, int count) {
+  if (count > PACKET_DATA - byte)
+    count = PACKET_DATA - byte;
+  if (count <= 0)
+    return 0;
+  float sum = packet->background[byte] - packet->background[byte + count];
+  for (int k = 0; k < count; k++) {
+    float product = 1;
+    for (int bit = 0; bit < 8; bit++)
+      if (bit_at(&common[k].known, bit)) {
+        float one = KNOWN_CONFIDENCE * packet->confidence[(byte + k) * 8 + bit];
+        product *= 1 + (bit_at(&common[k].value, bit) ? one : -one);
+      }
+    sum += logf(product);
+  }
+  return sum;
+}
+
+// How a first packet goes on after the start of the table: for each channel the
+// number of its streams, or one of these.
+enum {
+  UNKNOWN = 0,
+  OTHER_CHANNEL = -1, // a channel with more than just a list of streams
+  END = -2            // the end of the table, no channel
+};
+typedef int Layout[MOST_CHANNELS + 1];
+
+// Finds the layout that fits best from this byte on, and the evidence for it.
+static float find_layout(const SoftPacket *packet, int byte, int channels,
+                         Layout layout) {
+  // How common each number of streams is, and everything else
+  static const float share[MOST_STREAMS + 1] = {0.05f, 0.05f, 0.60f, 0.22f,
+                                                0.08f};
+  layout[0] = UNKNOWN;
+  if (byte >= PACKET_DATA || channels == MOST_CHANNELS)
+    return 0;
+  float best = logf(share[0]);
+  if (channels > 0) {
+    CommonByte rest[PACKET_DATA];
+    common_end(rest);
+    float evidence =
+        logf(share[0]) + match_common(packet, byte, rest, PACKET_DATA);
+    if (evidence > best) {
+      best = evidence;
+      layout[0] = END;
+    }
+  }
+  float start =
+      match_common(packet, byte, COMMON_CHANNEL, COUNT(COMMON_CHANNEL));
+  if (logf(share[0]) + start > best) {
+    best = logf(share[0]) + start;
+    layout[0] = OTHER_CHANNEL;
+  }
+  if (start < best)
+    return best;
+  for (int streams = 1; streams <= MOST_STREAMS; streams++) {
+    CommonByte channel[MOST_CHANNEL_BYTES];
+    Layout later = {0};
+    int length = common_channel(streams, channel);
+    float evidence = logf(share[streams]) +
+                     match_common(packet, byte, channel, length) +
+                     find_layout(packet, byte + length, channels + 1, later);
+    if (evidence > best) {
+      best = evidence;
+      layout[0] = streams;
+      memcpy(layout + 1, later, MOST_CHANNELS * sizeof *layout);
+    }
+  }
+  return best;
+}
+
+// --- What to expect ---
+
+static void expect_byte(float *prior, int byte, uint8_t value, uint8_t known,
+                        float confidence) {
+  float evidence = logf((1 + confidence) / (1 - confidence));
+  for (int bit = 0; bit < 8 && byte < PACKET_DATA; bit++)
+    if (bit_at(&known, bit))
+      prior[byte * 8 + bit] = bit_at(&value, bit) ? evidence : -evidence;
+}
+
+static void expect_common(float *prior, int byte, const CommonByte *common,
+                          int count) {
+  for (int k = 0; k < count; k++)
+    expect_byte(prior, byte + k, common[k].value, common[k].known,
+                KNOWN_CONFIDENCE);
+}
+
+// The logarithm of the sum of two numbers, given theirs.
+static float add_logs(float a, float b) {
+  return fmaxf(a, b) + log1pf(expf(-fabsf(a - b)));
+}
+
+// Behind a table there is only filler. The more of the last bytes look like it,
+// the surer it is that all of them are.
+static void expect_filler(float expected[PACKET_BITS]) {
+  enum { FROM = PACKET_HEADER + 1 };
+  // The evidence that the filler starts at each byte, and not that there is
+  // none
+  float starts[PACKET_DATA], fits = 0, any_start = 0;
+  for (int byte = PACKET_DATA - 1; byte >= FROM; byte--) {
+    for (int bit = byte * 8; bit < byte * 8 + 8; bit++)
+      fits += logf(1.000001f + expected[bit]);
+    starts[byte] = logf(NEXT_KIND[RANDOM][ONES_FILLER]) + fits;
+    any_start = add_logs(any_start, starts[byte]);
+  }
+  float chance = 0; // that it has started
+  for (int byte = FROM; byte < PACKET_DATA; byte++) {
+    chance += expf(starts[byte] - any_start);
+    for (int bit = byte * 8; bit < byte * 8 + 8; bit++)
+      expected[bit] += chance * (1 - expected[bit]);
+  }
+}
+
+static void update_expected(CombinedPacket *combined) {
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    combined->expected[bit] =
+        to_confidence(combined->prior[bit] + combined->sum[bit]);
+  expect_filler(combined->expected);
+}
+
+static void clear_combined(CombinedPacket *combined) {
+  memset(combined->sum, 0, sizeof combined->sum);
+  combined->evidence = 0;
+  combined->copies = 0;
+}
+
+// The packet a table starts in, given what the copies say about its layout.
+// Returns the evidence that they are the start of a table at all.
+static float expect_first(AtscPsip *psip) {
+  CombinedPacket *first = &psip->first;
+  int byte = COUNT(COMMON_START);
+  Layout layout = {OTHER_CHANNEL};
+  float evidence = 0;
+  if (first->copies > 0) {
+    SoftPacket together;
+    for (int bit = 0; bit < CODEWORD_BITS; bit++)
+      together.confidence[bit] = to_confidence(first->sum[bit]);
+    weigh_background(&together);
+    evidence =
+        match_expected(&together, psip->typical_first + SECTION_START * 8,
+                       SECTION_START, byte) +
+        find_layout(&together, byte, 0, layout);
+  }
+
+  memset(first->prior, 0, sizeof first->prior);
+  expect_common(first->prior, 0, COMMON_START, COUNT(COMMON_START));
+  for (int index = 0; layout[index] != UNKNOWN; index++) {
+    CommonByte common[PACKET_DATA];
+    int length = PACKET_DATA;
+    if (layout[index] == END) {
+      common_end(common);
+    } else if (layout[index] == OTHER_CHANNEL) {
+      memcpy(common, COMMON_CHANNEL, sizeof COMMON_CHANNEL);
+      length = COUNT(COMMON_CHANNEL);
+    } else {
+      length = common_channel(layout[index], common);
+    }
+    expect_common(first->prior, byte, common, length);
+    byte += length;
+  }
+  update_expected(first);
+  return evidence;
 }
 
 // How long the next of the remaining channels should be. If they can share what
@@ -229,45 +522,61 @@ static int guess_rest(uint8_t *table, int known_bytes) {
   return offset;
 }
 
+// What should follow in the table.
 static void expect_next(AtscPsip *psip) {
-  Pattern *pattern = &psip->next;
-  memset(pattern, 0, sizeof *pattern);
-  memset(psip->next_groups, 0, sizeof psip->next_groups);
+  clear_combined(&psip->next);
+  psip->next.start = 0;
+  psip->next_bytes = 0;
+  memset(psip->next_prior, 0, sizeof psip->next_prior);
   if (psip->complete || psip->table_bytes < SECTION_HEADER)
     return;
+  int length = section_length(psip->table);
   int end = guess_rest(psip->table, psip->table_bytes);
-  if (end > section_length(psip->table) - TABLE_END)
-    end = section_length(psip->table) - TABLE_END;
-
-  for (int byte = 0; byte < PACKET_DATA && psip->table_bytes + byte < end;
-       byte++)
-    expect(pattern, byte, psip->table[psip->table_bytes + byte], 0xff);
-  pattern->trust = 0.5f; // about nine in ten are right
+  if (end > length - TABLE_END)
+    end = length - TABLE_END;
+  psip->next_bytes = length - psip->table_bytes;
+  for (int byte = psip->table_bytes; byte < end; byte++)
+    expect_byte(psip->next_prior, byte - psip->table_bytes, psip->table[byte],
+                0xff, GUESS_CONFIDENCE);
+  for (int bit = 0; bit < PACKET_BITS; bit++)
+    psip->next_expected[bit] = to_confidence(psip->next_prior[bit]);
 }
 
-// How much bits look like the pattern, in standard deviations. The zeros and
-// the ones both have to, and count for the same: empty packets have most of the
-// zeros right too.
-static float score(const Pattern *pattern, const int8_t *bits, int count) {
-  int zeros = 0, zeros_sum = 0, ones = 0, ones_sum = 0, power = 0;
-  for (int bit = 0; bit < count; bit++) {
-    int expected = pattern->bits[bit], value = bits[bit];
-    zeros += expected < 0;
-    zeros_sum -= expected < 0 ? value : 0;
-    ones += expected > 0;
-    ones_sum += expected > 0 ? value : 0;
-    power += expected ? value * value : 0;
+// The rest of the table comes right after the header of a packet, or after a
+// pointer to where the next section starts. Some stations put filler in front,
+// though they should not; then it goes on until the end of the packet.
+static bool is_after_pointer(const AtscPsip *psip, int start) {
+  return start == PACKET_HEADER + 1 && start + psip->next_bytes < PACKET_DATA;
+}
+
+static bool can_start_at(const AtscPsip *psip, int start) {
+  return start == PACKET_HEADER || is_after_pointer(psip, start) ||
+         start + psip->next_bytes >= PACKET_DATA;
+}
+
+// The packet in which the rest of the table starts at this byte.
+static void expect_next_at(const AtscPsip *psip, int start,
+                           float prior[CODEWORD_BITS]) {
+  bool pointer = is_after_pointer(psip, start);
+  bool filler = start > PACKET_HEADER && !pointer;
+  memset(prior, 0, CODEWORD_BITS * sizeof *prior);
+  expect_byte(prior, 0, pointer ? 0x5f : 0x1f, 0xdf, KNOWN_CONFIDENCE);
+  expect_byte(prior, 1, 0xfb, 0xff, KNOWN_CONFIDENCE);
+  expect_byte(prior, 2, filler ? 0x30 : 0x10, 0xf0, KNOWN_CONFIDENCE);
+  if (pointer)
+    expect_byte(prior, 3, (uint8_t)psip->next_bytes, 0xff, KNOWN_CONFIDENCE);
+  if (filler) { // its length, some flags and only ones
+    expect_byte(prior, 3, (uint8_t)(start - 4), 0xff, KNOWN_CONFIDENCE);
+    expect_byte(prior, 4, 0x00, 0xff, GUESS_CONFIDENCE);
+    for (int byte = 5; byte < start; byte++)
+      expect_byte(prior, byte, 0xff, 0xff, FILLER_CONFIDENCE);
   }
-  if (zeros == 0 || ones == 0)
-    return 0;
-  float zeros_mean = (float)zeros_sum / (float)zeros;
-  float ones_mean = (float)ones_sum / (float)ones;
-  if (zeros_mean < MIN_BALANCE * ones_mean ||
-      ones_mean < MIN_BALANCE * zeros_mean)
-    return 0;
-  float mean_power = (float)power / (float)(zeros + ones) + 1e-6f;
-  return (zeros_mean + ones_mean) /
-         sqrtf(mean_power * (1.0f / (float)zeros + 1.0f / (float)ones));
+  memcpy(prior + start * 8, psip->next_prior,
+         (size_t)(PACKET_BITS - start * 8) * sizeof *prior);
+  // Behind the table there is only filler, unless another section starts.
+  for (int byte = start + psip->next_bytes; !pointer && byte < PACKET_DATA;
+       byte++)
+    expect_byte(prior, byte, 0xff, 0xff, FILLER_CONFIDENCE);
 }
 
 // --- Intact packets ---
@@ -353,212 +662,239 @@ void atsc_psip_packet(AtscReceiver *receiver,
 
 // --- Damaged packets ---
 
-// Correlation of a copy with the group. Leaves out the start: other tables have
-// much of that in common.
-static float correlate(const Group *group, const int8_t bits[CODEWORD_BITS]) {
-  const float count = PACKET_BITS - COMMON_BITS;
-  float group_total = 0, group_energy = 0;
-  float copy_total = 0, copy_energy = 0, product = 0;
-  for (int bit = COMMON_BITS; bit < PACKET_BITS; bit++) {
-    float sum = group->sum[bit], value = bits[bit];
-    group_total += sum;
-    group_energy += sum * sum;
-    copy_total += value;
-    copy_energy += value * value;
-    product += sum * value;
-  }
-  product -= group_total * copy_total / count;
-  group_energy -= group_total * group_total / count;
-  copy_energy -= copy_total * copy_total / count;
-  return product / sqrtf(fmaxf(group_energy * copy_energy, 1e-6f));
+static int varying_bit(int index) {
+  return index < COUNTER_BITS ? PACKET_HEADER * 8 - COUNTER_BITS + index
+                              : PACKET_BITS + index - COUNTER_BITS;
 }
 
-// Each copy has another continuity counter, and so another parity too. But the
-// code is linear: a certain change of the counter always flips the same bits.
+// The code is linear: a certain change of the counter always flips the same
+// bits of the parity.
 static void init_counter_signs(AtscPsip *psip) {
   for (int counter = 0; counter < COUNTERS; counter++) {
-    uint8_t change[SEGMENT_BYTES] = {[2] = (uint8_t)counter};
+    uint8_t change[SEGMENT_BYTES] = {[PACKET_HEADER - 1] = (uint8_t)counter};
     atsc_rs_parity(change, change + PACKET_DATA);
-    for (int bit = 0; bit < CODEWORD_BITS; bit++)
-      psip->counter_signs[counter][bit] = bit_at(change, bit) ? -1 : 1;
+    for (int k = 0; k < VARYING_BITS; k++)
+      psip->counter_signs[counter][k] = bit_at(change, varying_bit(k)) ? -1 : 1;
   }
 }
 
-// The change of the counter that makes a copy fit the group best.
-static const int8_t *match_counter(const AtscPsip *psip, const Group *group,
-                                   const int8_t bits[CODEWORD_BITS]) {
-  const int8_t *best = psip->counter_signs[0];
-  float most = -INFINITY;
+static void init_confidences(AtscPsip *psip) {
+  for (int weight = -128; weight < 128; weight++)
+    psip->confidence_of[weight + 128] =
+        to_confidence((float)weight / WEIGHT_SCALE);
+}
+
+// The evidence that a packet is another copy, whatever its counter is.
+static float match_copy(const AtscPsip *psip, const CombinedPacket *combined,
+                        const SoftPacket *packet) {
+  float sum = 0;
   for (int counter = 0; counter < COUNTERS; counter++) {
-    const int8_t *signs = psip->counter_signs[counter];
-    float product = 0;
-    for (int bit = 0; bit < CODEWORD_BITS; bit++)
-      product += group->sum[bit] * (float)(bits[bit] * signs[bit]);
-    if (product > most) {
-      most = product;
-      best = signs;
-    }
+    float evidence = 0;
+    for (int k = 0; k < VARYING_BITS; k++)
+      evidence +=
+          logf(1 + KNOWN_CONFIDENCE * combined->expected[varying_bit(k)] *
+                       psip->counter_signs[counter][k] *
+                       packet->confidence[varying_bit(k)]);
+    sum = counter == 0 ? evidence : add_logs(sum, evidence);
   }
-  return best;
+  return sum - logf(COUNTERS) +
+         match_expected(packet, combined->expected, 0, PACKET_DATA);
 }
 
-// Chase decoding: try the most doubtful bits both ways, until the code can
-// repair what else is wrong.
-static bool repair(const Group *group, uint8_t codeword[SEGMENT_BYTES]) {
-  uint8_t received[SEGMENT_BYTES] = {0};
-  float sureness[CODEWORD_BITS];
-  const Pattern *pattern = group->pattern;
-  const int first_bit = group->start * 8;
-  float trust = pattern->trust * sqrtf(group->power);
-  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
-    float value = group->sum[bit];
-    if (bit >= first_bit && bit < PACKET_BITS)
-      value += trust * pattern->bits[bit - first_bit];
-    received[bit / 8] |= (uint8_t)((value > 0) << (7 - bit % 8));
-    sureness[bit] = fabsf(value);
+// The evidence that a table starts in a packet, of whatever station.
+static float match_first(const AtscPsip *psip, const SoftPacket *packet) {
+  const int channels = COUNT(COMMON_START);
+  float evidence = match_expected(packet, psip->typical_first, 0, channels);
+  // Most packets need no closer look.
+  if (evidence + match_expected(packet, psip->typical_first + channels * 8,
+                                channels, channels + COUNT(COMMON_CHANNEL)) <
+      0)
+    return 0;
+  Layout layout;
+  return evidence + find_layout(packet, channels, 0, layout);
+}
+
+static float chance_of_copy(float evidence) {
+  return 1 / (1 + expf(fminf(-evidence, 80)) / COPY_RATE);
+}
+
+// Goes over all copies a few times, giving each the counter with which it
+// agrees best with the others. Returns how well they all agree in the end.
+static float settle_counters(const AtscPsip *psip,
+                             const CombinedPacket *combined,
+                             uint8_t counters[MAX_COPIES], int rounds,
+                             float sum[VARYING_BITS]) {
+  memset(sum, 0, VARYING_BITS * sizeof *sum);
+  for (int copy = 0; copy < combined->copies; copy++)
+    for (int k = 0; k < VARYING_BITS; k++)
+      sum[k] +=
+          psip->counter_signs[counters[copy]][k] * combined->varying[copy][k];
+  for (int turn = 0; turn < rounds * combined->copies; turn++) {
+    int copy = turn % combined->copies;
+    const float *evidence = combined->varying[copy];
+    const float *signs = psip->counter_signs[counters[copy]];
+    float match[VARYING_BITS], most = -INFINITY;
+    for (int k = 0; k < VARYING_BITS; k++) {
+      sum[k] -= signs[k] * evidence[k];
+      match[k] = evidence[k] * to_confidence(sum[k]);
+    }
+    for (int counter = 0; counter < COUNTERS; counter++) {
+      float total = 0;
+      for (int k = 0; k < VARYING_BITS; k++)
+        total += psip->counter_signs[counter][k] * match[k];
+      if (total > most) {
+        most = total;
+        counters[copy] = (uint8_t)counter;
+      }
+    }
+    signs = psip->counter_signs[counters[copy]];
+    for (int k = 0; k < VARYING_BITS; k++)
+      sum[k] += signs[k] * evidence[k];
   }
-  int doubtful[DOUBTFUL];
-  for (int k = 0; k < DOUBTFUL; k++) {
+  float agreement = 0;
+  for (int k = 0; k < VARYING_BITS; k++)
+    agreement += add_logs(sum[k] / 2, -sum[k] / 2);
+  return agreement;
+}
+
+// Every copy that comes in tells more about the counters of the others too.
+// Going on from the last solution can lead nowhere, so also try a random one.
+static void revise_counters(AtscPsip *psip, CombinedPacket *combined) {
+  float sum[VARYING_BITS], new_sum[VARYING_BITS];
+  uint8_t counters[MAX_COPIES];
+  for (int copy = 0; copy < combined->copies; copy++) {
+    psip->random = psip->random * 1664525 + 1013904223;
+    counters[copy] = (uint8_t)(psip->random >> (32 - COUNTER_BITS));
+  }
+  float agreement = settle_counters(psip, combined, combined->counters, 1, sum);
+  if (settle_counters(psip, combined, counters, SETTLING_ROUNDS, new_sum) >
+      agreement) {
+    memcpy(combined->counters, counters, (size_t)combined->copies);
+    memcpy(sum, new_sum, sizeof sum);
+  }
+  for (int k = 0; k < VARYING_BITS; k++)
+    combined->sum[varying_bit(k)] = sum[k];
+}
+
+static void add_copy(AtscPsip *psip, CombinedPacket *combined,
+                     const int8_t weights[CODEWORD_BITS], float evidence) {
+  const float scale = chance_of_copy(evidence) / WEIGHT_SCALE;
+  combined->evidence += evidence;
+  for (int bit = 0; bit < PACKET_BITS; bit++)
+    combined->sum[bit] += scale * (float)weights[bit];
+  if (combined->copies == MAX_COPIES) { // forget the oldest
+    size_t rest = (size_t)--combined->copies;
+    memmove(combined->counters, combined->counters + 1, rest);
+    memmove(combined->varying, combined->varying + 1,
+            rest * sizeof combined->varying[0]);
+  }
+  int copy = combined->copies++;
+  combined->counters[copy] = 0;
+  for (int k = 0; k < VARYING_BITS; k++)
+    combined->varying[copy][k] = scale * (float)weights[varying_bit(k)];
+  revise_counters(psip, combined);
+}
+
+// Once in a while the code turns a wrong sum into some other codeword. A real
+// repair changes few bits, most of them doubtful anyway; that one changes many.
+static bool is_plausible(const CombinedPacket *combined,
+                         const uint8_t codeword[SEGMENT_BYTES]) {
+  float all = 0, changed = 0;
+  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+    float expected = combined->expected[bit];
+    all += fabsf(expected);
+    if (bit_at(codeword, bit) != (expected > 0))
+      changed += fabsf(expected);
+  }
+  return changed <= MOST_CHANGED * all / CODEWORD_BITS;
+}
+
+// Chase decoding: try the least reliable bits both ways, until the code can
+// repair what else is wrong.
+static bool repair(const CombinedPacket *combined,
+                   uint8_t codeword[SEGMENT_BYTES]) {
+  uint8_t received[SEGMENT_BYTES] = {0};
+  float reliability[CODEWORD_BITS];
+  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+    float expected = combined->expected[bit];
+    received[bit / 8] |= (uint8_t)((expected > 0) << (7 - bit % 8));
+    reliability[bit] = fabsf(expected);
+  }
+  int doubtful[CHASE_BITS];
+  for (int k = 0; k < CHASE_BITS; k++) {
     int least = 0;
     for (int bit = 0; bit < CODEWORD_BITS; bit++)
-      if (sureness[bit] < sureness[least])
+      if (reliability[bit] < reliability[least])
         least = bit;
     doubtful[k] = least;
-    sureness[least] = INFINITY;
+    reliability[least] = INFINITY;
   }
-  for (int flips = 0; flips < 1 << DOUBTFUL; flips++) {
+  for (int flips = 0; flips < 1 << CHASE_BITS; flips++) {
     memcpy(codeword, received, SEGMENT_BYTES);
-    for (int k = 0; k < DOUBTFUL; k++)
+    for (int k = 0; k < CHASE_BITS; k++)
       if (flips >> k & 1)
         codeword[doubtful[k] / 8] ^= (uint8_t)(0x80 >> doubtful[k] % 8);
-    if (atsc_rs_decode(codeword) >= 0)
+    if (atsc_rs_decode(codeword) >= 0 && is_plausible(combined, codeword))
       return true;
   }
   return false;
 }
 
-static void start_group(Group *group, const Pattern *pattern, int start,
-                        float copy_score) {
-  *group =
-      (Group){.pattern = pattern, .start = start, .typical_score = copy_score};
-}
-
-static float mean_power(const int8_t *bits, int count) {
-  int power = 0;
-  for (int bit = 0; bit < count; bit++)
-    power += bits[bit] * bits[bit];
-  return (float)power / (float)count;
-}
-
-// Moves what is typical a bit towards the latest value.
-static void follow(float *typical, float latest) {
-  *typical += (latest - *typical) / 8;
-}
-
-// Returns true once the sum has turned into an intact packet.
-static bool add_copy(const AtscPsip *psip, Group *group,
-                     const int8_t bits[CODEWORD_BITS], float copy_score,
-                     uint8_t codeword[SEGMENT_BYTES]) {
-  const int8_t *signs = match_counter(psip, group, bits);
-  for (int bit = 0; bit < CODEWORD_BITS; bit++)
-    group->sum[bit] += (float)(bits[bit] * signs[bit]);
-  group->power += mean_power(bits, CODEWORD_BITS);
-  group->copies++;
-  follow(&group->typical_score, copy_score);
-  if (group->copies == 1 || group->done)
-    return false;
-  group->done = repair(group, codeword);
-  return group->done;
-}
-
-static bool are_alike(float one_score, float other_score) {
-  return one_score >= MIN_ALIKE * other_score &&
-         other_score >= MIN_ALIKE * one_score;
-}
-
-// A group can be of some other packet that starts much like the table. Then it
-// has expected bits wrong, and a real copy is told apart by having those right.
-static bool belongs(const Group *group, const int8_t bits[CODEWORD_BITS]) {
-  const Pattern *pattern = group->pattern;
-  float sure = MIN_SURE * sqrtf(group->power);
-  int right = 0;
-  for (int bit = 0; bit < PACKET_BITS; bit++)
-    if (group->sum[bit] * pattern->bits[bit] < -sure)
-      right += pattern->bits[bit] * bits[bit];
-  return right <= 0;
-}
-
-// The group that a copy of a first packet belongs to, or else a new one in
-// place of the one that is missed least.
-static Group *find_group(AtscPsip *psip, const int8_t bits[CODEWORD_BITS],
-                         float copy_score) {
-  Group *best = NULL, *least = psip->first_groups;
-  float best_match = MIN_MATCH;
-  for (int index = 0; index < GROUPS; index++) {
-    Group *group = &psip->first_groups[index];
-    if (group->copies < least->copies ||
-        (group->copies == least->copies && group->born < least->born))
-      least = group;
-    if (group->copies == 0 || !are_alike(copy_score, group->typical_score))
-      continue;
-    float match = correlate(group, bits);
-    if (match > best_match && match > group->typical_match / 2 &&
-        belongs(group, bits)) {
-      best_match = match;
-      best = group;
-    }
-  }
-  if (best) {
-    if (best->copies == 1)
-      best->typical_match = best_match;
-    follow(&best->typical_match, best_match);
-    return best;
-  }
-  start_group(least, &psip->first, 0, copy_score);
-  least->born = ++psip->groups_started;
-  return least;
-}
-
-static void look_for_first(AtscReceiver *receiver,
-                           const int8_t bits[CODEWORD_BITS]) {
+// Returns whether a table starts in this packet.
+static bool look_for_first(AtscReceiver *receiver,
+                           const int8_t weights[CODEWORD_BITS],
+                           const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
+  CombinedPacket *first = &psip->first;
+  float copy = first->copies > 0 ? match_copy(psip, first, packet) : 0;
+  float other = match_first(psip, packet); // or the start of another table
+  float evidence = fmaxf(copy, other);
+  if (chance_of_copy(evidence) < MIN_CHANCE)
+    return false;
+  if (other > copy) { // the one with more evidence stays
+    first->evidence -= other;
+    if (first->evidence > 0)
+      return true;
+    clear_combined(first);
+  }
+  add_copy(psip, first, weights, evidence);
+  bool is_table = expect_first(psip) >= 0;
   uint8_t codeword[SEGMENT_BYTES];
-  float copy_score = score(&psip->first, bits, PACKET_BITS);
-  if (copy_score < MIN_FIRST_SCORE)
-    return;
-  Group *group = find_group(psip, bits, copy_score);
-  if (add_copy(psip, group, bits, copy_score, codeword))
+  bool repaired = repair(first, codeword);
+  if (repaired || !is_table) { // look out for a new one
+    clear_combined(first);
+    expect_first(psip);
+  }
+  if (repaired)
     atsc_psip_packet(receiver, codeword);
+  return true;
 }
 
-// A quick look, that rules out most of the places to try.
-static bool is_promising(const Pattern *pattern, const int8_t *bits, int count,
-                         float power) {
-  int sum = 0;
-  for (int bit = 0; bit < count; bit++)
-    sum += pattern->bits[bit] * bits[bit];
-  return (float)sum >= MIN_MOVED_SCORE / 2 * sqrtf(power * (float)count);
-}
-
-// Where the next bytes of the table seem to start in a packet, or 0. Some
-// stations put filler before them, though they should not. Then these bytes go
-// on until the end of the packet.
-static int find_start(const AtscPsip *psip, const int8_t bits[CODEWORD_BITS],
-                      float *best_score) {
-  const Pattern *pattern = &psip->next;
-  *best_score = score(pattern, bits + HEADER_BITS, PACKET_BITS - HEADER_BITS);
-  int best_start = *best_score >= MIN_NEXT_SCORE ? PACKET_HEADER : 0;
-
-  int left = section_length(psip->table) - psip->table_bytes;
-  float power = mean_power(bits, PACKET_BITS);
-  for (int start = PACKET_HEADER + 1; start <= LAST_START; start++) {
-    const int8_t *payload = bits + start * 8;
-    int count = PACKET_BITS - start * 8;
-    if (count > left * 8 || !is_promising(pattern, payload, count, power))
+// Where in this packet the rest of the table most likely starts, or 0 if it
+// does not, and the evidence for it.
+static int find_start(const AtscPsip *psip, const SoftPacket *packet,
+                      float *best_evidence) {
+  enum { QUICK_BYTES = 32 };
+  const CombinedPacket *next = &psip->next;
+  int best_start = 0;
+  *best_evidence = 0;
+  for (int start = PACKET_HEADER; start <= LAST_START; start++) {
+    if (!can_start_at(psip, start) ||
+        match_expected(packet, psip->next_expected, start,
+                       start + QUICK_BYTES) < 0)
       continue;
-    float moved_score = score(pattern, payload, count);
-    if (moved_score >= MIN_MOVED_SCORE && moved_score > *best_score) {
-      *best_score = moved_score;
+    float evidence = start == PACKET_HEADER ? 0 : logf(FILLER_IN_FRONT);
+    if (start == next->start) {
+      evidence += match_copy(psip, next, packet);
+    } else {
+      float expected[CODEWORD_BITS];
+      expect_next_at(psip, start, expected);
+      for (int bit = 0; bit < CODEWORD_BITS; bit++)
+        expected[bit] = to_confidence(expected[bit]);
+      evidence += match_expected(packet, expected, 0, PACKET_DATA);
+    }
+    if (evidence > *best_evidence) {
+      *best_evidence = evidence;
       best_start = start;
     }
   }
@@ -566,42 +902,49 @@ static int find_start(const AtscPsip *psip, const int8_t bits[CODEWORD_BITS],
 }
 
 static void look_for_next(AtscReceiver *receiver,
-                          const int8_t bits[CODEWORD_BITS]) {
+                          const int8_t weights[CODEWORD_BITS],
+                          const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
-  if (psip->complete || psip->table_bytes < SECTION_HEADER)
+  CombinedPacket *next = &psip->next;
+  float evidence;
+  int start = find_start(psip, packet, &evidence);
+  if (chance_of_copy(evidence) < MIN_CHANCE)
     return;
-  float copy_score;
-  int start = find_start(psip, bits, &copy_score);
-  if (start == 0)
-    return;
-  Group *group = &psip->next_groups[start];
-  if (!are_alike(copy_score, group->typical_score)) {
-    if (copy_score < group->typical_score)
+  if (start != next->start) { // the one with more evidence stays
+    next->evidence -= evidence;
+    if (next->evidence > 0)
       return;
-    // This is a much better match: the copies so far were of something else.
-    start_group(group, &psip->next, start, copy_score);
+    clear_combined(next);
+    next->start = start;
+    expect_next_at(psip, start, next->prior);
   }
+  add_copy(psip, next, weights, evidence);
+  update_expected(next);
   uint8_t codeword[SEGMENT_BYTES];
-  if (!add_copy(psip, group, bits, copy_score, codeword))
+  if (!repair(next, codeword))
     return;
   int table_bytes = psip->table_bytes;
+  bool is_last =
+      table_bytes + PACKET_DATA - start >= section_length(psip->table);
   atsc_psip_packet(receiver, codeword);
   if (psip->table_bytes != table_bytes)
     return;
-  bool is_last =
-      table_bytes + PACKET_DATA - start >= section_length(psip->table);
-  if (is_last && payload_start(codeword) == start) {
+  if (is_last && payload_start(codeword) == start)
     psip->table_bytes = 0; // the table must have changed
-    memset(psip->first_groups, 0, sizeof psip->first_groups);
-  } else {
-    memset(group, 0, sizeof *group); // it was some other packet
-  }
+  expect_next(psip);
 }
 
 void atsc_psip_damaged_packet(AtscReceiver *receiver,
-                              const int8_t bits[CODEWORD_BITS]) {
-  look_for_first(receiver, bits);
-  look_for_next(receiver, bits);
+                              const int8_t weights[CODEWORD_BITS]) {
+  const AtscPsip *psip = receiver->psip;
+  SoftPacket packet;
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    packet.confidence[bit] = psip->confidence_of[weights[bit] + 128];
+  // The counter tells nothing by itself.
+  memset(packet.confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
+  weigh_background(&packet);
+  if (!look_for_first(receiver, weights, &packet) && psip->next_bytes > 0)
+    look_for_next(receiver, weights, &packet);
 }
 
 // --- Lifecycle ---
@@ -610,8 +953,10 @@ AtscPsip *atsc_psip_create(void) {
   AtscPsip *psip = calloc(1, sizeof *psip);
   if (!psip)
     return NULL;
-  expect_first(&psip->first);
+  init_confidences(psip);
   init_counter_signs(psip);
+  expect_first(psip);
+  memcpy(psip->typical_first, psip->first.expected, sizeof psip->typical_first);
   return psip;
 }
 
