@@ -71,7 +71,8 @@ const char *atsc_rate_error(double sample_rate);
  * @brief Starts the receiver threads.
  * @param sample_rate Input rate in Hz; no need to resample beforehand.
  * @param output Receives the transport stream. Packets that could not be
- * corrected are included, with their transport_error_indicator set.
+ * corrected are included, with their transport_error_indicator set, except
+ * while the signal is too weak (ATSC_STATE_WEAK).
  * @param user Passed to output.
  * @return NULL on an unusable rate or lack of memory.
  */

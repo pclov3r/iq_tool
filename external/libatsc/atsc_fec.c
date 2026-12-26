@@ -53,7 +53,7 @@ struct AtscFec {
 
   uint8_t batch[BATCH_BYTES];
   size_t batched;
-  bool started; // stay quiet until the first good packet
+  bool started; // stay quiet until the first good packet after a lock
 
   int checked, checked_bad; // packets since the last check
 };
@@ -215,7 +215,8 @@ static void output_packet(AtscReceiver *receiver, int64_t index) {
   check_strength(receiver, good);
   if (good)
     fec->started = true;
-  if (!fec->started)
+  // A stream of nothing but errors is of no use.
+  if (!good && (!fec->started || atomic_load(&receiver->stats.too_weak)))
     return;
 
   const uint8_t *randomizer = atsc_tables.randomizer[index % FIELD_SEGMENTS];
@@ -326,6 +327,7 @@ void *atsc_fec_run(void *arg) {
         flush(receiver);
         fec->checked = fec->checked_bad = 0;
         atomic_store(&receiver->stats.too_weak, false);
+        fec->started = false;
       }
       fec->noise = fmaxf(input->noise, MIN_NOISE);
       add_segment(receiver, input->soft);
