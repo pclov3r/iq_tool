@@ -99,6 +99,7 @@ struct AtscPsip {
   // of it as fits into a packet.
   int next_bytes;
   float next_prior[PACKET_BITS], next_expected[PACKET_BITS];
+  int finished_copies; // those that first and next no longer count
 
   // -1 for the bits that change with the counter, 1 for the others
   float counter_signs[COUNTERS][VARYING_BITS];
@@ -463,12 +464,11 @@ static bool expect_first(AtscPsip *psip) {
     weigh_background(&together);
     // Other tables can look much the same, except for their address and ID.
     const int id_end = SECTION_START + 1;
-    float evidence = match_expected(&together, psip->typical_first, 0, id_end);
-    is_table = evidence >= 0;
-    evidence += match_expected(&together, psip->typical_first + id_end * 8,
-                               id_end, byte) +
-                find_layout(&together, byte, 0, layout);
-    is_table = is_table && evidence >= 0;
+    float id = match_expected(&together, psip->typical_first, 0, id_end);
+    float contents = match_expected(&together, psip->typical_first + id_end * 8,
+                                    id_end, byte) +
+                     find_layout(&together, byte, 0, layout);
+    is_table = id >= 0 && id + contents >= 0;
   }
 
   memset(first->prior, 0, sizeof first->prior);
@@ -528,6 +528,7 @@ static int guess_rest(uint8_t *table, int known_bytes) {
 
 // What should follow in the table.
 static void expect_next(AtscPsip *psip) {
+  psip->finished_copies += psip->next.copies;
   clear_combined(&psip->next);
   psip->next.start = 0;
   psip->next_bytes = 0;
@@ -619,6 +620,8 @@ static void start_table(AtscReceiver *receiver, const uint8_t *bytes,
   if (known > 0 && (psip->complete || count == psip->first_bytes) &&
       memcmp(bytes, psip->table, (size_t)known) == 0)
     return;
+  if (known > 0)
+    psip->finished_copies = 0; // those were of another table
   psip->table_bytes = 0;
   extend_table(receiver, bytes, count);
   psip->first_bytes = count;
@@ -787,6 +790,7 @@ static void add_copy(AtscPsip *psip, CombinedPacket *combined,
   for (int bit = 0; bit < PACKET_BITS; bit++)
     combined->sum[bit] += scale * (float)weights[bit];
   if (combined->copies == MAX_COPIES) { // forget the oldest
+    psip->finished_copies++;
     size_t rest = (size_t)--combined->copies;
     memmove(combined->counters, combined->counters + 1, rest);
     memmove(combined->varying, combined->varying + 1,
@@ -865,6 +869,8 @@ static bool look_for_first(AtscReceiver *receiver,
   bool is_table = expect_first(psip);
   uint8_t codeword[SEGMENT_BYTES];
   bool repaired = repair(first, codeword);
+  if (repaired)
+    psip->finished_copies += first->copies;
   if (repaired || !is_table) { // look out for a new one
     clear_combined(first);
     expect_first(psip);
@@ -905,7 +911,8 @@ static int find_start(const AtscPsip *psip, const SoftPacket *packet,
   return best_start;
 }
 
-static void look_for_next(AtscReceiver *receiver,
+// Returns whether the next part of the table is in this packet.
+static bool look_for_next(AtscReceiver *receiver,
                           const int8_t weights[CODEWORD_BITS],
                           const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
@@ -913,11 +920,11 @@ static void look_for_next(AtscReceiver *receiver,
   float evidence;
   int start = find_start(psip, packet, &evidence);
   if (chance_of_copy(evidence) < MIN_CHANCE)
-    return;
+    return false;
   if (start != next->start) { // the one with more evidence stays
     next->evidence -= evidence;
     if (next->evidence > 0)
-      return;
+      return true;
     clear_combined(next);
     next->start = start;
     expect_next_at(psip, start, next->prior);
@@ -926,16 +933,70 @@ static void look_for_next(AtscReceiver *receiver,
   update_expected(next);
   uint8_t codeword[SEGMENT_BYTES];
   if (!repair(next, codeword))
-    return;
+    return true;
   int table_bytes = psip->table_bytes;
   bool is_last =
       table_bytes + PACKET_DATA - start >= section_length(psip->table);
   atsc_psip_packet(receiver, codeword);
   if (psip->table_bytes != table_bytes)
-    return;
+    return true;
   if (is_last && payload_start(codeword) == start)
     psip->table_bytes = 0; // the table must have changed
   expect_next(psip);
+  return true;
+}
+
+// The length of a table that has only been seen in damaged copies: the average
+// of all that are possible.
+static float expected_length(const CombinedPacket *first) {
+  const int field = (SECTION_START + 1) * 8 + 4; // see section_length()
+  float length = 0;
+  for (int bit = field; bit < field + 12; bit++)
+    length = 2 * length + (1 + first->expected[bit]) / 2;
+  return 3 + length;
+}
+
+// How much the copies add to what was expected of a packet without them.
+static float learned_share(const CombinedPacket *combined) {
+  if (combined->copies == 0)
+    return 0;
+  float learned = 0, unknown = 0;
+  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+    float before = fabsf(to_confidence(combined->prior[bit]));
+    learned += fabsf(combined->expected[bit]) - before;
+    unknown += 1 - before;
+  }
+  return fmaxf(learned, 0) / unknown;
+}
+
+// How much of the whole table is known: what has been read, and a share of the
+// part that comes next.
+static float table_confidence(const AtscPsip *psip) {
+  if (psip->next_bytes == 0) {
+    float length = expected_length(&psip->first);
+    float part = fminf(length, PACKET_DATA - SECTION_START);
+    return learned_share(&psip->first) * part / length;
+  }
+  int length = psip->table_bytes + psip->next_bytes;
+  int start = psip->next.copies > 0 ? psip->next.start : PACKET_HEADER;
+  float part = fminf((float)psip->next_bytes, (float)(PACKET_DATA - start));
+  return ((float)psip->table_bytes + learned_share(&psip->next) * part) /
+         (float)length;
+}
+
+static void report_progress(AtscReceiver *receiver) {
+  const AtscPsip *psip = receiver->psip;
+  AtscStats *stats = &receiver->stats;
+  int copies = psip->finished_copies + psip->first.copies + psip->next.copies;
+  float confidence = table_confidence(psip);
+  // More copies do not make it less sure, even if they show that the table is
+  // longer than it seemed.
+  bool same_table =
+      psip->finished_copies > 0 || copies >= atomic_load(&stats->psip_copies);
+  if (same_table)
+    confidence = fmaxf(confidence, atomic_load(&stats->psip_confidence));
+  atomic_store(&stats->psip_copies, copies);
+  atomic_store(&stats->psip_confidence, confidence);
 }
 
 void atsc_psip_damaged_packet(AtscReceiver *receiver,
@@ -947,8 +1008,9 @@ void atsc_psip_damaged_packet(AtscReceiver *receiver,
   // The counter tells nothing by itself.
   memset(packet.confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
   weigh_background(&packet);
-  if (!look_for_first(receiver, weights, &packet) && psip->next_bytes > 0)
-    look_for_next(receiver, weights, &packet);
+  if (look_for_first(receiver, weights, &packet) ||
+      (psip->next_bytes > 0 && look_for_next(receiver, weights, &packet)))
+    report_progress(receiver);
 }
 
 // --- Lifecycle ---

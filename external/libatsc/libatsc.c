@@ -128,6 +128,8 @@ void atsc_get_status(AtscReceiver *receiver, AtscStatus *status) {
       .decoded_bits = atomic_load(&stats->decoded_bits),
       .corrected_bits = atomic_load(&stats->corrected_bits),
       .relocks = atomic_load(&stats->relocks),
+      .psip_copies = atomic_load(&stats->psip_copies),
+      .psip_confidence = atomic_load(&stats->psip_confidence),
   };
   pthread_mutex_lock(&receiver->station_lock);
   status->station = receiver->station;

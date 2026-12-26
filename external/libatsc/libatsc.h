@@ -61,6 +61,9 @@ typedef struct {
   uint64_t decoded_bits;      ///< In packets that came out right
   uint64_t corrected_bits;    ///< Of those, wrong before error correction
   uint64_t relocks;           ///< Times decoding was lost after having locked
+  // On a weak signal, until all channels are decoded
+  int psip_copies;       ///< Damaged copies of the channel data, found so far
+  float psip_confidence; ///< How much of that data is known, from 0 to 1
   AtscStation station;
 } AtscStatus;
 

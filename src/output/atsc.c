@@ -191,6 +191,22 @@ static void report_ber(AtscOutputContext *data, double ber) {
            data->ber_sum / data->ber_count, data->ber_min, data->ber_max);
 }
 
+static void report_packets(const AtscStatus *status, const AtscStatus *last) {
+  log_info("ATSC: Packets: %" PRIu64 " good, %" PRIu64 " corrected, %" PRIu64
+           " bad",
+           status->good_packets - last->good_packets,
+           status->corrected_packets - last->corrected_packets,
+           status->bad_packets - last->bad_packets);
+}
+
+// How far the channel names are, until all of them are known.
+static void report_psip(const AtscStatus *status) {
+  const AtscStation *station = &status->station;
+  if (station->channel_count == 0 || station->missing_channels > 0)
+    log_info("ATSC: PSIP copies: %d, confidence: %.0f%%", status->psip_copies,
+             100 * status->psip_confidence);
+}
+
 static void add_power(AtscOutputContext *data, const float complex *samples,
                       size_t count) {
   double sum = 0;
@@ -225,17 +241,17 @@ static void report_status(AtscOutputContext *data) {
              utility_calculate_dbfs(
                  (float)(data->power_sum / (double)data->power_count)));
     log_info("ATSC: MER: %.1f dB", status.mer_db);
-    report_ber(data,
-               bit_error_ratio(
-                   status.corrected_bits - data->last_status.corrected_bits,
-                   status.decoded_bits - data->last_status.decoded_bits));
+    if (status.state == ATSC_STATE_LOCKED)
+      report_ber(data,
+                 bit_error_ratio(
+                     status.corrected_bits - data->last_status.corrected_bits,
+                     status.decoded_bits - data->last_status.decoded_bits));
     log_info("ATSC: Carrier: %+.0f Hz, clock: %+.1f ppm", status.carrier_hz,
              status.clock_ppm);
-    log_info("ATSC: Packets: %" PRIu64 " good, %" PRIu64 " corrected, %" PRIu64
-             " bad",
-             status.good_packets - data->last_status.good_packets,
-             status.corrected_packets - data->last_status.corrected_packets,
-             status.bad_packets - data->last_status.bad_packets);
+    if (status.state == ATSC_STATE_LOCKED)
+      report_packets(&status, &data->last_status);
+    else
+      report_psip(&status);
   }
   if (!measured) {
     data->ber_sum = 0;
