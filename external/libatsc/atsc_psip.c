@@ -450,21 +450,25 @@ static void clear_combined(CombinedPacket *combined) {
 }
 
 // The packet a table starts in, given what the copies say about its layout.
-// Returns the evidence that they are the start of a table at all.
-static float expect_first(AtscPsip *psip) {
+// Returns false if they do not look like the start of a table at all.
+static bool expect_first(AtscPsip *psip) {
   CombinedPacket *first = &psip->first;
   int byte = COUNT(COMMON_START);
   Layout layout = {OTHER_CHANNEL};
-  float evidence = 0;
+  bool is_table = true;
   if (first->copies > 0) {
     SoftPacket together;
     for (int bit = 0; bit < CODEWORD_BITS; bit++)
       together.confidence[bit] = to_confidence(first->sum[bit]);
     weigh_background(&together);
-    evidence =
-        match_expected(&together, psip->typical_first + SECTION_START * 8,
-                       SECTION_START, byte) +
-        find_layout(&together, byte, 0, layout);
+    // Other tables can look much the same, except for their address and ID.
+    const int id_end = SECTION_START + 1;
+    float evidence = match_expected(&together, psip->typical_first, 0, id_end);
+    is_table = evidence >= 0;
+    evidence += match_expected(&together, psip->typical_first + id_end * 8,
+                               id_end, byte) +
+                find_layout(&together, byte, 0, layout);
+    is_table = is_table && evidence >= 0;
   }
 
   memset(first->prior, 0, sizeof first->prior);
@@ -484,7 +488,7 @@ static float expect_first(AtscPsip *psip) {
     byte += length;
   }
   update_expected(first);
-  return evidence;
+  return is_table;
 }
 
 // How long the next of the remaining channels should be. If they can share what
@@ -858,7 +862,7 @@ static bool look_for_first(AtscReceiver *receiver,
     clear_combined(first);
   }
   add_copy(psip, first, weights, evidence);
-  bool is_table = expect_first(psip) >= 0;
+  bool is_table = expect_first(psip);
   uint8_t codeword[SEGMENT_BYTES];
   bool repaired = repair(first, codeword);
   if (repaired || !is_table) { // look out for a new one
