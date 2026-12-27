@@ -326,7 +326,9 @@ void *atsc_fec_run(void *arg) {
       if (input->restart) {
         flush(receiver);
         fec->checked = fec->checked_bad = 0;
-        atomic_store(&receiver->stats.too_weak, false);
+        // Until it is known
+        atomic_store(&receiver->stats.too_weak,
+                     atomic_load(&receiver->stats.likely_weak));
         fec->started = false;
       }
       fec->noise = fmaxf(input->noise, MIN_NOISE);

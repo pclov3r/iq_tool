@@ -47,6 +47,7 @@ enum {
 
 // d(early - late)/d(timing) of the +5 -5 -5 +5 segment sync, per symbol.
 #define TIMING_SLOPE 26.7f
+#define MIN_SYNC_SHARE 0.1f // of the usual level, on a very weak signal
 
 // Segment sync is judged on averaged segments, every CHECK_SEGMENTS.
 enum {
@@ -224,15 +225,18 @@ static void shift_boundary(AtscFrontEnd *front_end, int shift) {
   front_end->segment_count = 0;
 }
 
+static float correlate_segment_sync(const float *mean, int n) {
+  return mean[n] - mean[(n + 1) % SEGMENT_SYMBOLS] -
+         mean[(n + 2) % SEGMENT_SYMBOLS] + mean[(n + 3) % SEGMENT_SYMBOLS];
+}
+
 static void locate_sync(const float *mean, int *best, float *best_value,
                         float *at_zero, float *rms) {
   float sum = 0;
   *best = 0;
   *best_value = -1e9f;
   for (int n = 0; n < SEGMENT_SYMBOLS; n++) {
-    float correlation = mean[n] - mean[(n + 1) % SEGMENT_SYMBOLS] -
-                        mean[(n + 2) % SEGMENT_SYMBOLS] +
-                        mean[(n + 3) % SEGMENT_SYMBOLS];
+    float correlation = correlate_segment_sync(mean, n);
     if (n == 0)
       *at_zero = correlation;
     if (correlation > *best_value)
@@ -250,6 +254,12 @@ static void steer_timing(AtscFrontEnd *front_end) {
   if (front_end->weak && front_end->late_count < WEAK_STEER_SEGMENTS)
     return;
   float late = front_end->late_sum / (float)front_end->late_count;
+  if (front_end->weak) {
+    // The noise takes up most of the level, so the sync is smaller than usual.
+    float share = correlate_segment_sync(front_end->segment_mean, 0) /
+                  (4 * ATSC_SYNC_LEVEL);
+    late /= fmaxf(share, MIN_SYNC_SHARE);
+  }
   late = fminf(fmaxf(late, -0.5f), 0.5f);
   front_end->late_sum = 0;
   front_end->late_count = 0;
@@ -321,6 +331,7 @@ static void finish_segment(AtscFrontEnd *front_end) {
                (front_end->weak ? WEAK_PULL_IN_SEGMENTS : PULL_IN_SEGMENTS)) {
       front_end->sync_state = SYNC_TRACK;
       front_end->segment_count = 0;
+      atomic_store(&front_end->receiver->stats.likely_weak, front_end->weak);
       atomic_store(&front_end->receiver->stats.front_locked, true);
     }
     break;

@@ -160,6 +160,7 @@ typedef struct {
 // Written by the stages, read by atsc_get_status().
 typedef struct {
   atomic_bool front_locked, field_locked, too_weak;
+  atomic_bool likely_weak; // the segment sync was hard to find
   _Atomic float carrier_hz, clock_ppm, mer_db;
   atomic_uint_least64_t good_packets, corrected_packets, bad_packets;
   atomic_uint_least64_t decoded_bits, corrected_bits, relocks;
