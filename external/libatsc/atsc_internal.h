@@ -83,6 +83,11 @@ void atsc_tables_init(void);
 // Reed-Solomon (207,187): corrects up to 10 bytes in place. Returns the number
 // of corrected bits, or -1 if the codeword is uncorrectable.
 int atsc_rs_decode(uint8_t codeword[SEGMENT_BYTES]);
+// Finds the codeword that fits best, given the evidence for each bit: how much
+// likelier it is a 1 than a 0, as a logarithm. Nearly always finds one, whether
+// it is right or not.
+void atsc_rs_decode_soft(const float evidence[CODEWORD_BITS],
+                         uint8_t codeword[SEGMENT_BYTES]);
 void atsc_rs_parity(const uint8_t data[PACKET_DATA],
                     uint8_t parity[PARITY_BYTES]);
 void atsc_rs_init(void); // builds its tables; atsc_tables_init() calls this
@@ -143,19 +148,35 @@ typedef struct {
   float complex iq[IQ_BLOCK];
 } IqBlock;
 
+// Fields, about 2 minutes. After a longer dropout it is not sure any more how
+// many were missed, as the clocks differ. The length of a gap in the input is
+// not known either, so that counts as longer.
+enum { LONGEST_DROPOUT = 5000 };
+
 // front end -> equalizer: one segment, one complex sample per symbol, carrier
 // removed (pilot was at DC and has been subtracted), segment sync at index 0.
 typedef struct {
   bool restart; // not contiguous with the previous segment
+  double time;  // when it came, in fields
   float i[SEGMENT_SYMBOLS], q[SEGMENT_SYMBOLS];
 } SymbolSegment;
 
 // equalizer -> FEC: soft symbols of one data segment, without its sync.
 typedef struct {
   bool restart; // first data segment after (re)acquiring field sync
+  double time;  // when it came, in fields
   float soft[SEGMENT_DATA];
   float noise; // its power
 } SoftSegment;
+
+// error correction -> station data: a packet that may hold some
+typedef struct {
+  bool intact;
+  uint8_t bytes[PACKET_DATA]; // of an intact one
+  // And of a damaged one, see atsc_psip_send_damaged()
+  int64_t number;
+  int8_t weights[CODEWORD_BITS];
+} PsipPacket;
 
 // Written by the stages, read by atsc_get_status().
 typedef struct {
@@ -173,7 +194,7 @@ typedef struct AtscEqualizer AtscEqualizer;
 typedef struct AtscFec AtscFec;
 typedef struct AtscPsip AtscPsip;
 
-enum { ATSC_STAGES = 5 };
+enum { ATSC_STAGES = 6 };
 
 struct AtscReceiver {
   double sample_rate;
@@ -182,7 +203,7 @@ struct AtscReceiver {
   AtscStats stats;
   atomic_bool stop; // the output refused data, or the receiver is going away
 
-  AtscQueue iq, symbols, soft;
+  AtscQueue iq, symbols, soft, packets;
   AtscFrontEnd *front_end;
   AtscEqualizer *equalizer;
   AtscFec *fec;
@@ -212,30 +233,47 @@ AtscFec *atsc_fec_create(void);
 void atsc_fec_destroy(AtscFec *fec);
 void *atsc_fec_run(void *receiver);
 
-// Used by the FEC thread. Packets come without their sync byte.
 AtscPsip *atsc_psip_create(void);
 void atsc_psip_destroy(AtscPsip *psip);
-void atsc_psip_packet(AtscReceiver *receiver,
-                      const uint8_t packet[PACKET_DATA]);
-// All of the codeword, with the randomizer taken out of the parity too. Bits as
-// from atsc_trellis_weigh(), first bit first. The packets are numbered from 0
-// after each gap.
-void atsc_psip_damaged_packet(AtscReceiver *receiver, int64_t number,
-                              const int8_t bits[CODEWORD_BITS]);
+void *atsc_psip_run(void *receiver);
+// Used by the FEC thread to hand over a packet, without its sync byte
+void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]);
+// The same for one that could not be corrected: all of the codeword, with the
+// randomizer taken out of the parity too. Weights as from atsc_trellis_weigh(),
+// but the first bit first. The packets are numbered, also those that are
+// missing after a dropout. After a gap in the input they start again from 0.
+void atsc_psip_send_damaged(AtscReceiver *receiver, int64_t number,
+                            const int8_t weights[CODEWORD_BITS]);
 
 // --- Tables in the transport stream ---
 
 enum {
   PACKET_HEADER = 3, // the sync byte is not included
-  COUNTER_BITS = 4,  // of the continuity counter, at the end of the header
+  PACKET_BITS = PACKET_DATA * 8,
+  COUNTER_BITS = 4, // of the continuity counter, at the end of the header
   COUNTERS = 1 << COUNTER_BITS,
+  // The bits that vary from copy to copy: the counter, and with it the parity.
+  VARYING_BITS = COUNTER_BITS + PARITY_BYTES * 8,
+
   SECTION_START = PACKET_HEADER + 1, // in a packet that starts with a table
   LENGTH_BYTE = SECTION_START + 2,
   CHECKSUM_BYTES = 4, // at the end of a table
+
   // The program association table
   PROGRAM_LIST_START = SECTION_START + 8,
-  PROGRAM_BYTES = 4, // for each one in the list
-  MOST_PROGRAMS = 16 // to expect
+  PROGRAM_BYTES = 4,  // for each one in the list
+  MOST_PROGRAMS = 16, // to expect
+
+  // The virtual channel table
+  CHANNEL_TABLE_ID = 0xc8, // the one for terrestrial stations
+  MAX_SECTION = 1024,
+  SECTION_HEADER = 10, // bytes before the first channel
+  CHANNEL_BYTES = 32,  // of each channel, before its descriptors
+  TABLE_END = 6,       // bytes after the last channel, mostly the checksum
+  MOST_STREAMS = 4,    // of a channel, to expect
+  STREAM_LIST_START = 5,
+  STREAM_BYTES = 6, // for each one in the list
+  MOST_STREAM_LIST = STREAM_LIST_START + MOST_STREAMS * STREAM_BYTES
 };
 
 // The bits of a byte that are the same for all stations
@@ -244,11 +282,23 @@ typedef struct {
 } CommonByte;
 // Of the packet with the program association table, up to its list of programs
 extern const CommonByte atsc_program_table_start[PROGRAM_LIST_START];
+// Of the first packet of a channel table, up to the first channel
+extern const CommonByte
+    atsc_channel_table_start[SECTION_START + SECTION_HEADER];
+// Of a channel, up to the length of its descriptors
+extern const CommonByte atsc_channel_start[CHANNEL_BYTES - 1];
+// The descriptor with the list of this many streams; returns its length.
+int atsc_common_streams(int streams, CommonByte bytes[MOST_STREAM_LIST]);
 
-// Its length field: the number of bytes that come after it
+// The length field of the program association table: the number of bytes that
+// come after it
 static inline uint8_t program_table_length(int programs) {
   return (uint8_t)(PROGRAM_LIST_START - LENGTH_BYTE - 1 +
                    programs * PROGRAM_BYTES + CHECKSUM_BYTES);
+}
+
+static inline int section_length(const uint8_t *section) {
+  return 3 + ((section[1] & 0x0f) << 8 | section[2]);
 }
 
 uint32_t atsc_crc32(const uint8_t *bytes, int count);
@@ -258,16 +308,67 @@ static inline bool bit_at(const uint8_t *bytes, int bit) {
   return bytes[bit / 8] >> (7 - bit % 8) & 1;
 }
 
+// Which bit of the codeword each of the varying bits is
+static inline int varying_bit(int index) {
+  return index < COUNTER_BITS ? PACKET_HEADER * 8 - COUNTER_BITS + index
+                              : PACKET_BITS + index - COUNTER_BITS;
+}
+// The code is linear: a certain change of the counter always flips the same
+// varying bits. This has -1 for those and 1 for the others.
+void atsc_init_counter_signs(float signs[COUNTERS][VARYING_BITS]);
+
+// --- Evidence ---
+
+// Evidence is always the logarithm of how much likelier one thing is than
+// another, so that of independent observations adds up. For a bit it is about a
+// 1 instead of a 0. The confidence in a bit says the same on a scale from -1,
+// surely a 0, to 1, surely a 1.
+static inline float to_confidence(float evidence) {
+  return tanhf(evidence / 2);
+}
+static inline float to_evidence(float confidence) {
+  return logf((1 + confidence) / (1 - confidence));
+}
+// In what all tables have in common: there are always exceptions.
+#define KNOWN_CONFIDENCE 0.97f
+
+// The logarithm of the sum of two numbers, given theirs.
+static inline float add_logs(float a, float b) {
+  return fmaxf(a, b) + log1pf(expf(-fabsf(a - b)));
+}
+
+// The evidence that all bytes before each one are ordinary contents of a
+// packet, and not just random. Some packets hold nothing but filler.
+void atsc_weigh_background(const float confidence[CODEWORD_BITS],
+                           float filler_share,
+                           float background[PACKET_DATA + 1]);
+
 // --- Station ID from the weakest signals ---
 
 typedef struct AtscIdReader AtscIdReader;
 AtscIdReader *atsc_id_reader_create(void);
 void atsc_id_reader_destroy(AtscIdReader *reader);
 // Takes the confidence in each bit of a packet, from -1 for a 0 to 1 for a 1.
-// The packets are numbered from 0 after each gap. Returns true once it has read
-// the program association table.
+// The packets are numbered as for atsc_psip_send_damaged(). Returns true once
+// it has read the program association table.
 bool atsc_id_reader_add(AtscIdReader *reader, int64_t packet,
                         const float confidence[CODEWORD_BITS],
                         uint8_t table[PACKET_DATA]);
+
+// --- Channels from the weakest signals ---
+
+typedef struct AtscChannelReader AtscChannelReader;
+AtscChannelReader *atsc_channel_reader_create(void);
+void atsc_channel_reader_destroy(AtscChannelReader *reader);
+// Takes the packets as the station ID reader does. The ID of the station helps
+// if it is known, otherwise it is -1. Returns true once it has read the virtual
+// channel table.
+bool atsc_channel_reader_add(AtscChannelReader *reader, int64_t packet,
+                             const float confidence[CODEWORD_BITS],
+                             int stream_id, uint8_t section[MAX_SECTION]);
+// The packets it has added up so far, and how much of the table is known.
+// Returns false as long as it is not sure to have found any.
+bool atsc_channel_reader_progress(const AtscChannelReader *reader, int *copies,
+                                  float *confidence);
 
 #endif

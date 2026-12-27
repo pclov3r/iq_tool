@@ -3,8 +3,8 @@
  * @brief Decoder for ATSC's Reed-Solomon (207,187) code.
  *
  * This is the general purpose decoder of Phil Karn's libfec with the parameters
- * of this code filled in and the support for erasures left out, plus an
- * encoder.
+ * of this code filled in and the support for erasures left out, plus an encoder
+ * and a decoder for soft bits.
  */
 
 /*
@@ -31,6 +31,8 @@
  */
 
 #include "atsc_internal.h"
+#include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum {
@@ -47,6 +49,26 @@ static uint8_t index_of[BLOCK_LENGTH + 1];
 // Code generator in index form, highest power first, without the leading 1. Its
 // roots are alpha**0 and up.
 static uint8_t generator[PARITY_BYTES];
+
+enum {
+  CHECKS = PARITY_BYTES * 8, // one for each parity bit
+  WORDS = (CODEWORD_BITS + 63) / 64
+};
+// In every codeword, each check has an even count of ones among its bits.
+typedef uint64_t BitSet[WORDS];
+static BitSet parity_checks[CHECKS];
+
+static void init_parity_checks(void) {
+  for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+    uint8_t codeword[SEGMENT_BYTES] = {0};
+    codeword[bit / 8] = (uint8_t)(0x80 >> bit % 8);
+    if (bit < PACKET_DATA * 8)
+      atsc_rs_parity(codeword, codeword + PACKET_DATA);
+    for (int check = 0; check < CHECKS; check++)
+      if (bit_at(codeword, PACKET_DATA * 8 + check))
+        parity_checks[check][bit / 64] |= UINT64_C(1) << bit % 64;
+  }
+}
 
 void atsc_rs_init(void) {
   index_of[0] = INDEX_OF_ZERO;
@@ -68,6 +90,7 @@ void atsc_rs_init(void) {
             alpha_to[(index_of[product[k - 1]] + root) % BLOCK_LENGTH];
   for (int k = 0; k < PARITY_BYTES; k++)
     generator[k] = index_of[product[k + 1]];
+  init_parity_checks();
 }
 
 // x modulo BLOCK_LENGTH, without a slow divide
@@ -274,4 +297,140 @@ int atsc_rs_decode(uint8_t codeword[SEGMENT_BYTES]) {
     corrected_bits += __builtin_popcount(correction[j]);
   }
   return corrected_bits;
+}
+
+// --- Soft bits ---
+
+enum {
+  FREE_BITS = CODEWORD_BITS - CHECKS,
+  PAIRED_BITS = 160 // the least sure ones of the free bits
+};
+// The checks, solved for the least sure bits: each check has one of its own
+// that is in no other check. The others are free: they decide those.
+typedef struct {
+  BitSet checks[CHECKS];
+  int decided[CHECKS];
+  int free_bits[FREE_BITS]; // the least sure first
+} SolvedChecks;
+
+typedef struct {
+  float certainty;
+  int bit;
+} RankedBit;
+
+static int compare_certainty(const void *a, const void *b) {
+  float first = ((const RankedBit *)a)->certainty,
+        second = ((const RankedBit *)b)->certainty;
+  return (first > second) - (first < second);
+}
+
+static inline bool has_bit(const BitSet set, int bit) {
+  return set[bit / 64] >> bit % 64 & 1;
+}
+
+static inline void flip(BitSet set, int bit) {
+  set[bit / 64] ^= UINT64_C(1) << bit % 64;
+}
+
+static inline void add_set(BitSet set, const BitSet other) {
+  for (int word = 0; word < WORDS; word++)
+    set[word] ^= other[word];
+}
+
+static void solve_checks(const float evidence[CODEWORD_BITS],
+                         SolvedChecks *solved) {
+  RankedBit ranked[CODEWORD_BITS];
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    ranked[bit] = (RankedBit){fabsf(evidence[bit]), bit};
+  qsort(ranked, CODEWORD_BITS, sizeof *ranked, compare_certainty);
+  memcpy(solved->checks, parity_checks, sizeof solved->checks);
+  int done = 0, free_count = 0;
+  for (int rank = 0; rank < CODEWORD_BITS; rank++) {
+    const int bit = ranked[rank].bit;
+    int check = done;
+    while (check < CHECKS && !has_bit(solved->checks[check], bit))
+      check++;
+    if (check == CHECKS) {
+      solved->free_bits[free_count++] = bit;
+      continue;
+    }
+    if (check != done) { // swaps them
+      add_set(solved->checks[done], solved->checks[check]);
+      add_set(solved->checks[check], solved->checks[done]);
+      add_set(solved->checks[done], solved->checks[check]);
+    }
+    for (int other = 0; other < CHECKS; other++)
+      if (other != done && has_bit(solved->checks[other], bit))
+        add_set(solved->checks[other], solved->checks[done]);
+    solved->decided[done++] = bit;
+  }
+}
+
+// Ordered statistics decoding: takes the free bits as they are most likely, and
+// the others as those decide. Then tries what is better with any one of the
+// free bits flipped, or two, one of which is among the least sure.
+void atsc_rs_decode_soft(const float evidence[CODEWORD_BITS],
+                         uint8_t codeword[SEGMENT_BYTES]) {
+  SolvedChecks solved;
+  solve_checks(evidence, &solved);
+  BitSet bits = {0};
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    if (evidence[bit] > 0)
+      flip(bits, bit);
+  // The evidence that speaks against flipping each decided bit
+  float flip_costs[CHECKS];
+  for (int check = 0; check < CHECKS; check++) {
+    const int bit = solved.decided[check];
+    int ones = 0;
+    for (int word = 0; word < WORDS; word++)
+      ones ^= __builtin_parityll(solved.checks[check][word] & bits[word]);
+    flip_costs[check] = fabsf(evidence[bit]);
+    if (ones) {
+      flip(bits, bit);
+      flip_costs[check] = -flip_costs[check];
+    }
+  }
+
+  // Flipping a free bit also flips those that it decides.
+  float paired[PAIRED_BITS][CHECKS], costs[FREE_BITS], best = 0;
+  int flipped[2] = {-1, -1};
+  for (int first = 0; first < FREE_BITS; first++) {
+    float decided[CHECKS];
+    costs[first] = fabsf(evidence[solved.free_bits[first]]);
+    for (int check = 0; check < CHECKS; check++) {
+      decided[check] = has_bit(solved.checks[check], solved.free_bits[first])
+                           ? flip_costs[check]
+                           : 0;
+      costs[first] += decided[check];
+    }
+    if (costs[first] < best) {
+      best = costs[first];
+      flipped[0] = first;
+      flipped[1] = -1;
+    }
+    for (int second = 0; second < first && second < PAIRED_BITS; second++) {
+      // Bits that both decide stay as they are.
+      float cost = costs[first] + costs[second];
+      for (int check = 0; check < CHECKS; check++)
+        cost -= decided[check] != 0 ? 2 * paired[second][check] : 0;
+      if (cost < best) {
+        best = cost;
+        flipped[0] = first;
+        flipped[1] = second;
+      }
+    }
+    if (first < PAIRED_BITS)
+      memcpy(paired[first], decided, sizeof decided);
+  }
+  for (int k = 0; k < 2 && flipped[k] >= 0; k++) {
+    const int bit = solved.free_bits[flipped[k]];
+    flip(bits, bit);
+    for (int check = 0; check < CHECKS; check++)
+      if (has_bit(solved.checks[check], bit))
+        flip(bits, solved.decided[check]);
+  }
+  memset(codeword, 0, SEGMENT_BYTES);
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    if (has_bit(bits, bit))
+      codeword[bit / 8] |= (uint8_t)(0x80 >> bit % 8);
 }

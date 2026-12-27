@@ -39,6 +39,7 @@ typedef struct {
   bool final;    // the later passes have nothing to add
   bool weak;     // because too many decisions are wrong
   int segment;   // -1 = field sync, else 0..311
+  double time;   // when it came, in fields
 } SegmentInfo;
 
 // From one pass to the next: one segment, once its decisions have settled.
@@ -139,6 +140,7 @@ typedef struct {
   int buffered; // segments in the window: 0, 1 (look-ahead only) or 2
   bool synced;
   int segment; // -1 = field sync, else 0..311
+  double time; // of the latest segment, in fields
   int field;
   int sync_misses;
   int retrain_wait, fields_to_wait;
@@ -465,13 +467,14 @@ static inline bool all_known(const AtscFilter *filter, int segment, int first) {
 static void send_previous(FirstPass *pass) {
   const int from = HISTORY - SEGMENT_SYMBOLS;
   DecidedSegment *output = atsc_queue_begin_write(pass->decided);
-  output->info = (SegmentInfo){
-      .restart = pass->processed == 1,
-      .trained = pass->trained,
-      .cautious = pass->cautious > 0,
-      .final = pass->strong || pass->weak,
-      .weak = pass->weak,
-      .segment = pass->segment < 0 ? FIELD_SEGMENTS - 1 : pass->segment - 1};
+  output->info = (SegmentInfo){.restart = pass->processed == 1,
+                               .trained = pass->trained,
+                               .cautious = pass->cautious > 0,
+                               .final = pass->strong || pass->weak,
+                               .weak = pass->weak,
+                               .segment = pass->segment < 0 ? FIELD_SEGMENTS - 1
+                                                            : pass->segment - 1,
+                               .time = pass->time};
   memcpy(output->i, pass->window.i + from, sizeof output->i);
   memcpy(output->q, pass->window.q + from, sizeof output->q);
   memcpy(output->decided, pass->window.decided + from, sizeof output->decided);
@@ -728,6 +731,7 @@ void *atsc_equalizer_run_first(void *arg) {
       memset(&pass->window, 0, sizeof pass->window);
       memset(pass->output, 0, sizeof pass->output);
     }
+    pass->time = input->time;
     advance(pass, input);
     atsc_queue_end_read(&receiver->symbols);
 
@@ -802,6 +806,7 @@ static void send_soft(AtscReceiver *receiver) {
   SoftSegment *output = atsc_queue_begin_write(&receiver->soft);
   output->noise = noise_power(refiner);
   output->restart = equalizer->restart;
+  output->time = refiner->info.time;
   equalizer->restart = false;
   for (int k = 0; k < SEGMENT_DATA; k++)
     output->soft[k] = refiner->equalized[SEGMENT_SYNC + k] * scale;

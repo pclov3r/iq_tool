@@ -13,6 +13,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "atsc_internal.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,8 +39,10 @@ enum { NOT_DECODED = -1 };
 #define MIN_NOISE 0.1f // no signal is trusted more than at a MER of 23 dB
 
 struct AtscFec {
-  int64_t segments; // since field sync was acquired
-  int64_t end;      // how many of them are real, not padding
+  int64_t first_packet; // the number of the first one since then
+  double time;          // when the last segment came, in fields
+  int64_t segments;     // since field sync was acquired
+  int64_t end;          // how many of them are real, not padding
   float soft[RING_GROUPS][TRELLIS_PERIOD][TRELLIS_CODERS];
   uint8_t bytes[RING_BYTES];        // still interleaved
   bool known[RING_BYTES];           // part of a corrected packet
@@ -189,7 +192,7 @@ static void salvage_packet(AtscReceiver *receiver, int64_t packet) {
       bits[byte * 8 + 7 - bit] =
           (int8_t)(randomizer[byte] >> bit & 1 ? -weights[bit] : weights[bit]);
   }
-  atsc_psip_damaged_packet(receiver, packet, bits);
+  atsc_psip_send_damaged(receiver, fec->first_packet + packet, bits);
 }
 
 // Too weak: hardly any packet comes out right.
@@ -225,7 +228,7 @@ static void output_packet(AtscReceiver *receiver, int64_t index) {
   for (int k = 0; k < PACKET_DATA; k++)
     packet[k + 1] = fec->bytes[packet_byte(index, k)] ^ randomizer[k];
   if (good)
-    atsc_psip_packet(receiver, packet + 1);
+    atsc_psip_send(receiver, packet + 1);
   else
     packet[1] |= 0x80; // transport_error_indicator
   fec->batched += ATSC_TS_PACKET_BYTES;
@@ -316,6 +319,16 @@ static void flush(AtscReceiver *receiver) {
     fec->last_run[pass] = -RING_GROUPS;
 }
 
+// The number of the first packet after a dropout, as if those in between had
+// come too.
+static int64_t next_first_packet(const AtscFec *fec, double time) {
+  double missed = time - fec->time;
+  if (missed > LONGEST_DROPOUT)
+    return 0;
+  double fields = (double)fec->end / FIELD_SEGMENTS + missed;
+  return fec->first_packet + FIELD_SEGMENTS * (int64_t)lrint(fields);
+}
+
 void *atsc_fec_run(void *arg) {
   AtscReceiver *receiver = arg;
   AtscFec *fec = receiver->fec;
@@ -324,13 +337,16 @@ void *atsc_fec_run(void *arg) {
     // Once stopped, only keep the queue moving so the other stages can end.
     if (!atomic_load(&receiver->stop)) {
       if (input->restart) {
+        int64_t first_packet = next_first_packet(fec, input->time);
         flush(receiver);
+        fec->first_packet = first_packet;
         fec->checked = fec->checked_bad = 0;
         // Until it is known
         atomic_store(&receiver->stats.too_weak,
                      atomic_load(&receiver->stats.likely_weak));
         fec->started = false;
       }
+      fec->time = input->time;
       fec->noise = fmaxf(input->noise, MIN_NOISE);
       add_segment(receiver, input->soft);
     }
@@ -339,5 +355,6 @@ void *atsc_fec_run(void *arg) {
   if (!atomic_load(&receiver->stop))
     flush(receiver);
   deliver(receiver);
+  atsc_queue_close(&receiver->packets);
   return NULL;
 }

@@ -123,6 +123,7 @@ endif()
 if(WITH_ATSC)
     set(LIBATSC_SOURCES
         external/libatsc/atsc_channel.c
+        external/libatsc/atsc_channel_reader.c
         external/libatsc/atsc_equalizer.c
         external/libatsc/atsc_fec.c
         external/libatsc/atsc_filter.c

@@ -24,9 +24,12 @@ const char *atsc_rate_error(double sample_rate) {
 }
 
 static bool start_threads(AtscReceiver *receiver) {
-  void *(*const stages[ATSC_STAGES])(void *) = {
-      atsc_frontend_run, atsc_equalizer_run_first, atsc_equalizer_run_second,
-      atsc_equalizer_run_third, atsc_fec_run};
+  void *(*const stages[ATSC_STAGES])(void *) = {atsc_frontend_run,
+                                                atsc_equalizer_run_first,
+                                                atsc_equalizer_run_second,
+                                                atsc_equalizer_run_third,
+                                                atsc_fec_run,
+                                                atsc_psip_run};
   for (int i = 0; i < ATSC_STAGES; i++) {
     if (pthread_create(&receiver->threads[i], NULL, stages[i], receiver) != 0)
       return false;
@@ -53,6 +56,7 @@ AtscReceiver *atsc_create(double sample_rate, AtscOutputFn output, void *user) {
   if (!atsc_queue_init(&receiver->iq, 64, 1, sizeof(IqBlock)) ||
       !atsc_queue_init(&receiver->symbols, 512, 16, sizeof(SymbolSegment)) ||
       !atsc_queue_init(&receiver->soft, 512, 32, sizeof(SoftSegment)) ||
+      !atsc_queue_init(&receiver->packets, 1024, 1, sizeof(PsipPacket)) ||
       !(receiver->front_end = atsc_frontend_create(receiver)) ||
       !(receiver->equalizer = atsc_equalizer_create(receiver)) ||
       !(receiver->fec = atsc_fec_create()) ||
@@ -165,5 +169,6 @@ void atsc_destroy(AtscReceiver *receiver) {
   atsc_queue_free(&receiver->iq);
   atsc_queue_free(&receiver->symbols);
   atsc_queue_free(&receiver->soft);
+  atsc_queue_free(&receiver->packets);
   free(receiver);
 }

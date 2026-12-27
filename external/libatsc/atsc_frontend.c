@@ -99,6 +99,11 @@ struct AtscFrontEnd {
   float power, mean_i, mean_q;
   int64_t level_count;
 
+  // time, in fields
+  double fields_per_sample;
+  double block_end;
+  double time; // of the chunk being processed
+
   // symbol timing: next output instant, in input samples
   double next_symbol, nominal_step, clock_error;
 
@@ -279,6 +284,7 @@ static void steer_timing(AtscFrontEnd *front_end) {
 static void output_segment(AtscFrontEnd *front_end) {
   SymbolSegment *output = atsc_queue_begin_write(&front_end->receiver->symbols);
   output->restart = front_end->restart;
+  output->time = front_end->time;
   memcpy(output->i, front_end->segment_i, sizeof output->i);
   memcpy(output->q, front_end->segment_q, sizeof output->q);
   atsc_queue_end_write(&front_end->receiver->symbols);
@@ -518,11 +524,14 @@ static double pilot_hz(const AtscFrontEnd *front_end) {
 static void process_samples(AtscFrontEnd *front_end, const float complex *input,
                             int count) {
   for (int start = 0; start + front_end->chunk <= count;
-       start += front_end->chunk)
+       start += front_end->chunk) {
+    front_end->time =
+        front_end->block_end - (count - start) * front_end->fields_per_sample;
     if (!process_chunk(front_end, input + start)) {
       restart_acquisition(front_end);
       return;
     }
+  }
   atomic_store(&front_end->receiver->stats.carrier_hz,
                (float)(pilot_hz(front_end) + ATSC_PILOT_OFFSET));
 }
@@ -573,6 +582,8 @@ AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
   front_end->receiver = receiver;
   front_end->restart = true;
   front_end->nominal_step = sample_rate / ATSC_SYMBOL_RATE;
+  front_end->fields_per_sample =
+      ATSC_SYMBOL_RATE / SEGMENT_SYMBOLS / (FIELD_SEGMENTS + 1) / sample_rate;
   front_end->chunk = BASE_CHUNK;
   front_end->fft_size = BASE_FFT_SIZE;
   for (double rate = sample_rate;
@@ -637,8 +648,11 @@ void *atsc_frontend_run(void *arg) {
   AtscFrontEnd *front_end = receiver->front_end;
   IqBlock *block;
   while ((block = atsc_queue_begin_read(&receiver->iq))) {
-    if (block->restart)
+    if (block->restart) {
       restart_acquisition(front_end);
+      front_end->block_end += LONGEST_DROPOUT + 1;
+    }
+    front_end->block_end += block->count * front_end->fields_per_sample;
     blank_noise(block->iq, block->count);
     if (front_end->pilot_found) {
       atsc_notch_run(front_end->notch, block->iq, block->count,
