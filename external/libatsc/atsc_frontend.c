@@ -1,9 +1,10 @@
 /**
  * @file atsc_frontend.c
- * @brief Pilot acquisition, carrier PLL, matched filter, symbol timing and
- * segment sync.
+ * @brief Noise blanker, pilot acquisition, carrier PLL, matched filter, symbol
+ * timing and segment sync.
  *
- *   IQ -> NCO (pilot to DC) -> polyphase RRC filter, sampled once per symbol
+ *   IQ -> noise blanker -> NCO (pilot to DC)
+ *      -> polyphase RRC filter, sampled once per symbol
  *      -> level control -> pilot removal -> segment sync
  *
  * The polyphase filter is matched filter, resampler and timing interpolator in
@@ -34,6 +35,7 @@ enum {
   MAX_SYMBOLS = 256 // symbols one chunk can produce
 };
 
+#define NOISE_BLANKER_RATIO 12.0f // times the average power
 #define PILOT_SEARCH_HZ 200e3
 #define PILOT_MIN_RATIO 12.0f   // pilot bin over the median bin
 #define PLL_BANDWIDTH_HZ 1500.0 // with a clean pilot
@@ -498,6 +500,25 @@ static void acquire(AtscFrontEnd *front_end, const IqBlock *block) {
   }
 }
 
+// The noise blanker. Arcing power lines and the like make thousands of pulses a
+// second, each about as long as a symbol. They would make the decoder very sure
+// of wrong bits, while silence tells it nothing.
+static void blank_noise(float complex *samples, int count) {
+  float power = 0;
+  for (int n = 0; n < count; n++)
+    power += crealf(samples[n] * conjf(samples[n]));
+  const float limit = NOISE_BLANKER_RATIO * power / (float)count;
+  bool after_pulse = false;
+  for (int n = 0; n < count; n++) {
+    bool is_pulse = crealf(samples[n] * conjf(samples[n])) > limit;
+    if (is_pulse && n > 0)
+      samples[n - 1] = 0;
+    if (is_pulse || after_pulse)
+      samples[n] = 0;
+    after_pulse = is_pulse;
+  }
+}
+
 // --- Lifecycle ---
 
 AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
@@ -574,6 +595,7 @@ void *atsc_frontend_run(void *arg) {
   while ((block = atsc_queue_begin_read(&receiver->iq))) {
     if (block->restart)
       restart_acquisition(front_end);
+    blank_noise(block->iq, block->count);
     if (front_end->pilot_found) {
       atsc_notch_run(front_end->notch, block->iq, block->count,
                      pilot_hz(front_end));
