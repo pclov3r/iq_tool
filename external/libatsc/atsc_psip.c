@@ -54,7 +54,8 @@ enum {
 
   MAX_COPIES = 512,
   SETTLING_ROUNDS = 8,
-  CHASE_BITS = 8 // to try both ways
+  CHASE_BITS = 8,         // to try both ways
+  CONTENT_CHASE_BITS = 20 // the same, where the parity is not clear
 };
 // In what all tables have in common, in guesses from the channel before, and in
 // filler, which is always the same: any less adds up over a hundred bytes
@@ -65,6 +66,8 @@ enum {
 #define FILLER_IN_FRONT 1e-3f // share of the copies
 #define MIN_CHANCE 0.05f      // of being a copy, to be worth adding
 #define MOST_CHANGED 20.0f    // bits of average confidence, by a repair
+#define ACCEPTED_FIT 50.0f    // of all copies to a codeword; by chance up to 30
+#define REJECTED_FIT -5.0f    // of the first copies, not worth trying the rest
 
 // Evidence is always the logarithm of how much likelier one thing is than
 // another, so that of independent observations adds up. For a bit it is about a
@@ -79,10 +82,10 @@ typedef struct {
   float expected[CODEWORD_BITS]; // the confidence that follows from both
   float evidence;                // that they are copies, in all
   int start; // the byte where their part of the table starts
-  // The latest copies: the counter each seems to have, and its evidence for the
-  // bits that vary with it.
+  // The latest copies: how likely each has which counter, and its evidence for
+  // the bits that vary with it.
   int copies;
-  uint8_t counters[MAX_COPIES];
+  float counter_chances[MAX_COPIES][COUNTERS];
   float varying[MAX_COPIES][VARYING_BITS];
 } CombinedPacket;
 
@@ -416,6 +419,9 @@ static float add_logs(float a, float b) {
   return fmaxf(a, b) + log1pf(expf(-fabsf(a - b)));
 }
 
+// log(cosh(value)), for values of any size
+static float log_cosh(float value) { return add_logs(value, -value) - logf(2); }
+
 // Behind a table there is only filler. The more of the last bytes look like it,
 // the surer it is that all of them are.
 static void expect_filler(float expected[PACKET_BITS]) {
@@ -725,58 +731,84 @@ static float chance_of_copy(float evidence) {
   return 1 / (1 + expf(fminf(-evidence, 80)) / COPY_RATE);
 }
 
-// Goes over all copies a few times, giving each the counter with which it
-// agrees best with the others. Returns how well they all agree in the end.
+// Adds the evidence of one copy, as far as its counter is known. The factor is
+// -1 to take it out again.
+static void add_varying(const AtscPsip *psip, const float chances[COUNTERS],
+                        const float evidence[VARYING_BITS], float factor,
+                        float sum[VARYING_BITS]) {
+  float signs[VARYING_BITS] = {0};
+  for (int counter = 0; counter < COUNTERS; counter++)
+    for (int k = 0; k < VARYING_BITS; k++)
+      signs[k] += chances[counter] * psip->counter_signs[counter][k];
+  for (int k = 0; k < VARYING_BITS; k++)
+    sum[k] += factor * signs[k] * evidence[k];
+}
+
+// How likely a copy has which counter, given the sum of the others. Returns the
+// evidence that it is a copy at all, but for a part that the sum does not
+// change.
+static float weigh_counters(const AtscPsip *psip,
+                            const float evidence[VARYING_BITS],
+                            const float sum[VARYING_BITS],
+                            float chances[COUNTERS]) {
+  float match[VARYING_BITS], fits[COUNTERS], best_fit = -INFINITY;
+  for (int k = 0; k < VARYING_BITS; k++)
+    match[k] = evidence[k] * to_confidence(sum[k]) / 2;
+  for (int counter = 0; counter < COUNTERS; counter++) {
+    fits[counter] = 0;
+    for (int k = 0; k < VARYING_BITS; k++)
+      fits[counter] += psip->counter_signs[counter][k] * match[k];
+    best_fit = fmaxf(best_fit, fits[counter]);
+  }
+  float total = 0;
+  for (int counter = 0; counter < COUNTERS; counter++)
+    total += chances[counter] = expf(fits[counter] - best_fit);
+  for (int counter = 0; counter < COUNTERS; counter++)
+    chances[counter] /= total;
+  return best_fit + logf(total / COUNTERS);
+}
+
+// Goes over all copies a few times, weighing the counters of each by how well
+// they agree with the others. Returns the evidence for the outcome: how well
+// the copies agree, and how little had to be assumed for that.
 static float settle_counters(const AtscPsip *psip,
                              const CombinedPacket *combined,
-                             uint8_t counters[MAX_COPIES], int rounds,
+                             float chances[MAX_COPIES][COUNTERS], int rounds,
                              float sum[VARYING_BITS]) {
   memset(sum, 0, VARYING_BITS * sizeof *sum);
   for (int copy = 0; copy < combined->copies; copy++)
-    for (int k = 0; k < VARYING_BITS; k++)
-      sum[k] +=
-          psip->counter_signs[counters[copy]][k] * combined->varying[copy][k];
+    add_varying(psip, chances[copy], combined->varying[copy], 1, sum);
   for (int turn = 0; turn < rounds * combined->copies; turn++) {
     int copy = turn % combined->copies;
-    const float *evidence = combined->varying[copy];
-    const float *signs = psip->counter_signs[counters[copy]];
-    float match[VARYING_BITS], most = -INFINITY;
-    for (int k = 0; k < VARYING_BITS; k++) {
-      sum[k] -= signs[k] * evidence[k];
-      match[k] = evidence[k] * to_confidence(sum[k]);
-    }
-    for (int counter = 0; counter < COUNTERS; counter++) {
-      float total = 0;
-      for (int k = 0; k < VARYING_BITS; k++)
-        total += psip->counter_signs[counter][k] * match[k];
-      if (total > most) {
-        most = total;
-        counters[copy] = (uint8_t)counter;
-      }
-    }
-    signs = psip->counter_signs[counters[copy]];
-    for (int k = 0; k < VARYING_BITS; k++)
-      sum[k] += signs[k] * evidence[k];
+    add_varying(psip, chances[copy], combined->varying[copy], -1, sum);
+    weigh_counters(psip, combined->varying[copy], sum, chances[copy]);
+    add_varying(psip, chances[copy], combined->varying[copy], 1, sum);
   }
-  float agreement = 0;
+  float evidence = 0;
   for (int k = 0; k < VARYING_BITS; k++)
-    agreement += add_logs(sum[k] / 2, -sum[k] / 2);
-  return agreement;
+    evidence += log_cosh(sum[k] / 2);
+  for (int copy = 0; copy < combined->copies; copy++)
+    for (int counter = 0; counter < COUNTERS; counter++)
+      evidence -= chances[copy][counter] *
+                  logf(COUNTERS * chances[copy][counter] + 1e-20f); // not of 0
+  return evidence;
 }
 
 // Every copy that comes in tells more about the counters of the others too.
 // Going on from the last solution can lead nowhere, so also try a random one.
 static void revise_counters(AtscPsip *psip, CombinedPacket *combined) {
   float sum[VARYING_BITS], new_sum[VARYING_BITS];
-  uint8_t counters[MAX_COPIES];
+  float chances[MAX_COPIES][COUNTERS] = {{0}};
   for (int copy = 0; copy < combined->copies; copy++) {
     psip->random = psip->random * 1664525 + 1013904223;
-    counters[copy] = (uint8_t)(psip->random >> (32 - COUNTER_BITS));
+    chances[copy][psip->random >> (32 - COUNTER_BITS)] = 1;
   }
-  float agreement = settle_counters(psip, combined, combined->counters, 1, sum);
-  if (settle_counters(psip, combined, counters, SETTLING_ROUNDS, new_sum) >
-      agreement) {
-    memcpy(combined->counters, counters, (size_t)combined->copies);
+  float evidence =
+      settle_counters(psip, combined, combined->counter_chances, 1, sum);
+  if (settle_counters(psip, combined, chances, SETTLING_ROUNDS, new_sum) >
+      evidence) {
+    memcpy(combined->counter_chances, chances,
+           (size_t)combined->copies * sizeof chances[0]);
     memcpy(sum, new_sum, sizeof sum);
   }
   for (int k = 0; k < VARYING_BITS; k++)
@@ -792,12 +824,14 @@ static void add_copy(AtscPsip *psip, CombinedPacket *combined,
   if (combined->copies == MAX_COPIES) { // forget the oldest
     psip->finished_copies++;
     size_t rest = (size_t)--combined->copies;
-    memmove(combined->counters, combined->counters + 1, rest);
+    memmove(combined->counter_chances, combined->counter_chances + 1,
+            rest * sizeof combined->counter_chances[0]);
     memmove(combined->varying, combined->varying + 1,
             rest * sizeof combined->varying[0]);
   }
   int copy = combined->copies++;
-  combined->counters[copy] = 0;
+  for (int counter = 0; counter < COUNTERS; counter++)
+    combined->counter_chances[copy][counter] = 1.0f / COUNTERS;
   for (int k = 0; k < VARYING_BITS; k++)
     combined->varying[copy][k] = scale * (float)weights[varying_bit(k)];
   revise_counters(psip, combined);
@@ -817,35 +851,137 @@ static bool is_plausible(const CombinedPacket *combined,
   return changed <= MOST_CHANGED * all / CODEWORD_BITS;
 }
 
-// Chase decoding: try the least reliable bits both ways, until the code can
-// repair what else is wrong.
-static bool repair(const CombinedPacket *combined,
-                   uint8_t codeword[SEGMENT_BYTES]) {
-  uint8_t received[SEGMENT_BYTES] = {0};
+// Fills the codeword with the most likely value of each bit, and finds the
+// least sure of those in a range.
+static void decide_bits(const CombinedPacket *combined, int from, int to,
+                        uint8_t codeword[SEGMENT_BYTES], int doubtful[],
+                        int doubtful_count) {
   float reliability[CODEWORD_BITS];
+  memset(codeword, 0, SEGMENT_BYTES);
   for (int bit = 0; bit < CODEWORD_BITS; bit++) {
     float expected = combined->expected[bit];
-    received[bit / 8] |= (uint8_t)((expected > 0) << (7 - bit % 8));
+    codeword[bit / 8] |= (uint8_t)((expected > 0) << (7 - bit % 8));
     reliability[bit] = fabsf(expected);
   }
-  int doubtful[CHASE_BITS];
-  for (int k = 0; k < CHASE_BITS; k++) {
-    int least = 0;
-    for (int bit = 0; bit < CODEWORD_BITS; bit++)
+  for (int k = 0; k < doubtful_count; k++) {
+    int least = from;
+    for (int bit = from; bit < to; bit++)
       if (reliability[bit] < reliability[least])
         least = bit;
     doubtful[k] = least;
     reliability[least] = INFINITY;
   }
-  for (int flips = 0; flips < 1 << CHASE_BITS; flips++) {
+}
+
+static void flip_bit(uint8_t *bytes, int bit) {
+  bytes[bit / 8] ^= (uint8_t)(0x80 >> bit % 8);
+}
+
+// Flips those of the doubtful bits that are set in `flips`.
+static void flip_doubtful(uint8_t *bytes, const int doubtful[],
+                          uint32_t flips) {
+  for (int k = 0; flips >> k; k++)
+    if (flips >> k & 1)
+      flip_bit(bytes, doubtful[k]);
+}
+
+// Chase decoding: try the least reliable bits both ways, until the code can
+// repair what else is wrong.
+static bool repair_by_parity(const CombinedPacket *combined,
+                             uint8_t codeword[SEGMENT_BYTES]) {
+  uint8_t received[SEGMENT_BYTES];
+  int doubtful[CHASE_BITS];
+  decide_bits(combined, 0, CODEWORD_BITS, received, doubtful, CHASE_BITS);
+  for (uint32_t flips = 0; flips < 1u << CHASE_BITS; flips++) {
     memcpy(codeword, received, SEGMENT_BYTES);
-    for (int k = 0; k < CHASE_BITS; k++)
-      if (flips >> k & 1)
-        codeword[doubtful[k] / 8] ^= (uint8_t)(0x80 >> doubtful[k] % 8);
+    flip_doubtful(codeword, doubtful, flips);
     if (atsc_rs_decode(codeword) >= 0 && is_plausible(combined, codeword))
       return true;
   }
   return false;
+}
+
+// Whether all copies together fit this codeword, whatever their counters are.
+// `baseline` is the part of their evidence that weigh_counters() leaves out.
+static bool fits_copies(const AtscPsip *psip, const CombinedPacket *combined,
+                        const uint8_t codeword[SEGMENT_BYTES],
+                        const float baseline[MAX_COPIES]) {
+  float expected[VARYING_BITS], chances[COUNTERS], evidence = 0;
+  for (int k = 0; k < VARYING_BITS; k++)
+    expected[k] = bit_at(codeword, varying_bit(k)) ? 100 : -100;
+  for (int copy = 0; copy < combined->copies; copy++) {
+    evidence +=
+        weigh_counters(psip, combined->varying[copy], expected, chances) -
+        baseline[copy];
+    if (evidence < REJECTED_FIT) // nearly all give up here
+      return false;
+  }
+  return evidence >= ACCEPTED_FIT;
+}
+
+// The parity bits that are the same with any counter, one after another
+static uint32_t fixed_parity_bits(const AtscPsip *psip,
+                                  const uint8_t parity[PARITY_BYTES]) {
+  uint32_t bits = 0;
+  for (int k = COUNTER_BITS; k < VARYING_BITS; k++) {
+    bool fixed = true;
+    for (int counter = 0; counter < COUNTERS; counter++)
+      fixed = fixed && psip->counter_signs[counter][k] > 0;
+    if (fixed)
+      bits = bits << 1 | bit_at(parity, k - COUNTER_BITS);
+  }
+  return bits;
+}
+
+// On the weakest signals the contents are nearly right long before the counters
+// of the copies are clear, and with them the parity. But the parity follows
+// from the contents: so try their least reliable bits both ways, until it fits
+// the copies. Its fixed bits rule out most tries at once.
+static bool repair_by_copies(const AtscPsip *psip,
+                             const CombinedPacket *combined,
+                             uint8_t codeword[SEGMENT_BYTES]) {
+  uint8_t received[SEGMENT_BYTES], parity[PARITY_BYTES];
+  int doubtful[CONTENT_CHASE_BITS];
+  decide_bits(combined, PACKET_HEADER * 8, PACKET_BITS, received, doubtful,
+              CONTENT_CHASE_BITS);
+  received[PACKET_HEADER - 1] &= 0xf0; // any counter will do
+  atsc_rs_parity(received, parity);
+  uint32_t mismatch = fixed_parity_bits(psip, received + PACKET_DATA) ^
+                      fixed_parity_bits(psip, parity);
+  uint32_t change[CONTENT_CHASE_BITS]; // of the fixed bits, by each flip
+  for (int k = 0; k < CONTENT_CHASE_BITS; k++) {
+    uint8_t flipped[PACKET_DATA] = {0};
+    flip_bit(flipped, doubtful[k]);
+    atsc_rs_parity(flipped, parity);
+    change[k] = fixed_parity_bits(psip, parity);
+  }
+  float baseline[MAX_COPIES] = {0};
+  for (int copy = 0; copy < combined->copies; copy++)
+    for (int k = 0; k < VARYING_BITS; k++)
+      baseline[copy] += log_cosh(combined->varying[copy][k] / 2);
+  uint32_t flips = 0;
+  for (uint32_t turn = 1;; turn++) {
+    if (mismatch == 0) {
+      memcpy(codeword, received, PACKET_DATA);
+      flip_doubtful(codeword, doubtful, flips);
+      atsc_rs_parity(codeword, codeword + PACKET_DATA);
+      if (fits_copies(psip, combined, codeword, baseline))
+        return true;
+    }
+    if (turn == 1u << CONTENT_CHASE_BITS)
+      return false;
+    int to_flip = 0; // a Gray code: each try differs from the last by one bit
+    while (!(turn >> to_flip & 1))
+      to_flip++;
+    flips ^= 1u << to_flip;
+    mismatch ^= change[to_flip];
+  }
+}
+
+static bool repair(const AtscPsip *psip, const CombinedPacket *combined,
+                   uint8_t codeword[SEGMENT_BYTES]) {
+  return repair_by_parity(combined, codeword) ||
+         repair_by_copies(psip, combined, codeword);
 }
 
 // Returns whether a table starts in this packet.
@@ -868,7 +1004,7 @@ static bool look_for_first(AtscReceiver *receiver,
   add_copy(psip, first, weights, evidence);
   bool is_table = expect_first(psip);
   uint8_t codeword[SEGMENT_BYTES];
-  bool repaired = repair(first, codeword);
+  bool repaired = repair(psip, first, codeword);
   if (repaired)
     psip->finished_copies += first->copies;
   if (repaired || !is_table) { // look out for a new one
@@ -932,7 +1068,7 @@ static bool look_for_next(AtscReceiver *receiver,
   add_copy(psip, next, weights, evidence);
   update_expected(next);
   uint8_t codeword[SEGMENT_BYTES];
-  if (!repair(next, codeword))
+  if (!repair(psip, next, codeword))
     return true;
   int table_bytes = psip->table_bytes;
   bool is_last =
