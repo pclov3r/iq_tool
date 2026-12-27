@@ -51,9 +51,17 @@ enum {
 // Segment sync is judged on averaged segments, every CHECK_SEGMENTS.
 enum {
   CHECK_SEGMENTS = 8,
-  SEARCH_SEGMENTS = 16,  // averaged before the first decision
+  SEARCH_SEGMENTS = 16,  // before the first decision
   PULL_IN_SEGMENTS = 96, // for the timing loop to settle
-  MISPLACED_CHECKS = 16  // failed in a row before giving up
+  MISPLACED_CHECKS = 16, // failed in a row before giving up
+  SEARCH_AVERAGE = 8,
+  AVERAGE = 16,
+  // If the search takes longer than usual, the signal is very weak.
+  USUAL_SEARCH_SEGMENTS = 128,
+  LONGEST_SEARCH_SEGMENTS = 768, // then start over, as the clocks drift apart
+  WEAK_AVERAGE = 512,
+  WEAK_STEER_SEGMENTS = 64, // between corrections of the timing
+  WEAK_PULL_IN_SEGMENTS = 40 * WEAK_STEER_SEGMENTS
 };
 
 typedef enum { SYNC_SEARCH, SYNC_PULL_IN, SYNC_TRACK } SyncState;
@@ -96,6 +104,9 @@ struct AtscFrontEnd {
   // segment sync
   SyncState sync_state;
   int segment_count, segment_position, symbols_to_skip, misplaced_checks;
+  bool weak;      // average everything for longer
+  float late_sum; // in symbols, over `late_count` segments
+  int late_count;
   bool restart;
   float segment_i[SEGMENT_SYMBOLS], segment_q[SEGMENT_SYMBOLS];
   float segment_mean[SEGMENT_SYMBOLS];
@@ -233,12 +244,23 @@ static void locate_sync(const float *mean, int *best, float *best_value,
 
 static void steer_timing(AtscFrontEnd *front_end) {
   const float *sync = front_end->segment_i;
-  float late =
+  front_end->late_sum +=
       (sync[2] + sync[3] - sync[0] - sync[1]) / TIMING_SLOPE; // symbols
+  front_end->late_count++;
+  if (front_end->weak && front_end->late_count < WEAK_STEER_SEGMENTS)
+    return;
+  float late = front_end->late_sum / (float)front_end->late_count;
   late = fminf(fmaxf(late, -0.5f), 0.5f);
+  front_end->late_sum = 0;
+  front_end->late_count = 0;
+
   bool pull_in = front_end->sync_state == SYNC_PULL_IN;
   double phase_gain = pull_in ? 0.12 : 0.02,
          frequency_gain = pull_in ? 4e-3 : 1e-4;
+  if (front_end->weak) { // rarely, but by an average
+    phase_gain = 0.15;
+    frequency_gain = 6e-3 / WEAK_STEER_SEGMENTS;
+  }
   front_end->clock_error -= frequency_gain * late / SEGMENT_SYMBOLS;
   front_end->clock_error = fmin(fmax(front_end->clock_error, -300e-6), 300e-6);
   front_end->next_symbol -= phase_gain * late * front_end->nominal_step;
@@ -254,8 +276,13 @@ static void output_segment(AtscFrontEnd *front_end) {
 }
 
 static void finish_segment(AtscFrontEnd *front_end) {
-  const float rate =
-      front_end->sync_state == SYNC_SEARCH ? 1.0f / 8 : 1.0f / 16;
+  int average = front_end->weak ? WEAK_AVERAGE : AVERAGE; // in segments
+  if (front_end->sync_state == SYNC_SEARCH) {
+    // While the carrier still settles, only the latest. Then all from there on.
+    int settled = front_end->segment_count - USUAL_SEARCH_SEGMENTS;
+    average = settled < 0 ? SEARCH_AVERAGE : settled + 1;
+  }
+  const float rate = 1.0f / (float)average;
   for (int n = 0; n < SEGMENT_SYMBOLS; n++)
     front_end->segment_mean[n] +=
         rate * (front_end->segment_i[n] - front_end->segment_mean[n]);
@@ -276,8 +303,13 @@ static void finish_segment(AtscFrontEnd *front_end) {
   switch (front_end->sync_state) {
   case SYNC_SEARCH:
     if (front_end->segment_count >= SEARCH_SEGMENTS && peak > 5.0f * rms) {
+      front_end->weak = front_end->segment_count > USUAL_SEARCH_SEGMENTS;
+      front_end->late_sum = 0;
+      front_end->late_count = 0;
       front_end->sync_state = SYNC_PULL_IN;
       shift_boundary(front_end, best);
+    } else if (front_end->segment_count >= LONGEST_SEARCH_SEGMENTS) {
+      front_end->segment_count = 0;
     }
     break;
   case SYNC_PULL_IN:
@@ -285,7 +317,8 @@ static void finish_segment(AtscFrontEnd *front_end) {
       lose_segment_sync(front_end);
     } else if (best != 0 && peak > 1.2f * here) {
       shift_boundary(front_end, best);
-    } else if (front_end->segment_count >= PULL_IN_SEGMENTS) {
+    } else if (front_end->segment_count >=
+               (front_end->weak ? WEAK_PULL_IN_SEGMENTS : PULL_IN_SEGMENTS)) {
       front_end->sync_state = SYNC_TRACK;
       front_end->segment_count = 0;
       atomic_store(&front_end->receiver->stats.front_locked, true);

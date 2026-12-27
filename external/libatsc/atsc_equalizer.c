@@ -82,7 +82,7 @@ _Static_assert(HISTORY >= MAX_TAPS + ADAPT_DELAY + ADAPT_BLOCK &&
                "HISTORY too short for MAX_TAPS");
 
 // Normalised correlation that counts as a field sync.
-#define MIN_SYNC_CORRELATION 0.30f
+#define MIN_SYNC_CORRELATION 0.24f
 #define RETRAIN_MER_DB 10.0f
 // Training takes about as long as a field. Where it does not help, wait twice
 // as long each time before trying again, up to this many fields.
@@ -272,14 +272,19 @@ static inline void decode_symbol(FirstPass *pass, Block *block, int coder,
 // --- Field sync and training ---
 
 // Correlate the unequalized segment with the fixed part of the field sync.
-static float field_sync_correlation(const FirstPass *pass, int *field) {
-  const float *received = pass->window.i + HISTORY,
-              *reference = atsc_tables.field_sync[0];
-  const int fixed = SEGMENT_SYNC + SYNC_PN511, middle = fixed + SYNC_PN63;
-  float correlation = dot_product(received, reference, fixed),
-        energy = dot_product(received, received, fixed);
-  *field = dot_product(received + middle, reference + middle, SYNC_PN63) < 0;
-  return correlation / (ATSC_SYNC_LEVEL * sqrtf((float)fixed * energy) + 1e-9f);
+static float correlate_sync(const float *received) {
+  const float *reference = atsc_tables.field_sync[0];
+  const int fixed = SEGMENT_SYNC + SYNC_PN511;
+  float energy = dot_product(received, received, fixed);
+  return dot_product(received, reference, fixed) /
+         (ATSC_SYNC_LEVEL * sqrtf((float)fixed * energy) + 1e-9f);
+}
+
+// One part has the other sign in every second field.
+static int identify_field(const float *received) {
+  const int middle = SEGMENT_SYNC + SYNC_PN511 + SYNC_PN63;
+  return dot_product(received + middle, atsc_tables.field_sync[0] + middle,
+                     SYNC_PN63) < 0;
 }
 
 // Use the known symbols of the field sync as its decisions.
@@ -384,8 +389,9 @@ static void miss_sync(FirstPass *pass, int most_misses) {
 }
 
 static void check_field_sync(FirstPass *pass) {
-  int field;
-  bool found = field_sync_correlation(pass, &field) >= MIN_SYNC_CORRELATION;
+  const float *received = pass->window.i + HISTORY;
+  const int field = identify_field(received);
+  bool found = correlate_sync(received) >= MIN_SYNC_CORRELATION;
   if (!pass->synced) {
     if (found)
       acquire_sync(pass, field);
@@ -399,7 +405,9 @@ static void check_field_sync(FirstPass *pass) {
   pass->weak = train_weak(pass);
   if (pass->weak) {
     decide_field_sync(pass, pass->field);
-    if (found)
+    // Where a single one drowns in the noise, the average still tells.
+    const float *average = pass->averages[pass->field].i + SYNC_BEFORE;
+    if (found || correlate_sync(average) >= MIN_SYNC_CORRELATION)
       pass->sync_misses = 0;
     else
       miss_sync(pass, MOST_WEAK_SYNC_MISSES);
