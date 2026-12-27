@@ -169,7 +169,7 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
   static const uint8_t zeros[SEGMENT_BYTES];
   if (memcmp(codeword, zeros, sizeof zeros) == 0)
     return false;
-  atomic_fetch_add(&receiver->stats.decoded_bits, SEGMENT_BYTES * 8);
+  atomic_fetch_add(&receiver->stats.decoded_bits, CODEWORD_BITS);
   atomic_fetch_add(&receiver->stats.corrected_bits, (unsigned)fixed);
   for (int k = 0; k < SEGMENT_BYTES; k++) {
     fec->bytes[places[k]] = codeword[k];
@@ -182,14 +182,14 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
 static void salvage_packet(AtscReceiver *receiver, int64_t packet) {
   AtscFec *fec = receiver->fec;
   const uint8_t *randomizer = atsc_tables.randomizer[packet % FIELD_SEGMENTS];
-  int8_t bits[SEGMENT_BYTES * 8];
+  int8_t bits[CODEWORD_BITS];
   for (int byte = 0; byte < SEGMENT_BYTES; byte++) {
     const int8_t *weights = fec->weights[packet_byte(packet, byte)];
     for (int bit = 0; bit < 8; bit++)
       bits[byte * 8 + 7 - bit] =
           (int8_t)(randomizer[byte] >> bit & 1 ? -weights[bit] : weights[bit]);
   }
-  atsc_psip_damaged_packet(receiver, bits);
+  atsc_psip_damaged_packet(receiver, packet, bits);
 }
 
 // Too weak: hardly any packet comes out right.

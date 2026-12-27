@@ -127,6 +127,7 @@ if(WITH_ATSC)
         external/libatsc/atsc_fec.c
         external/libatsc/atsc_filter.c
         external/libatsc/atsc_frontend.c
+        external/libatsc/atsc_id_reader.c
         external/libatsc/atsc_notch.c
         external/libatsc/atsc_psip.c
         external/libatsc/atsc_queue.c

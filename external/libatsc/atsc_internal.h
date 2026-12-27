@@ -34,6 +34,7 @@ enum {
   PACKET_DATA = ATSC_TS_PACKET_BYTES - 1, // the 0x47 sync byte is not sent
   PARITY_BYTES = 20,
   SEGMENT_BYTES = PACKET_DATA + PARITY_BYTES, // RS codeword of one segment
+  CODEWORD_BITS = SEGMENT_BYTES * 8,
   FIELD_SEGMENTS = 312, // data segments per field (field sync not included)
 
   // Field sync segment: segment sync, one PN511, three PN63, then fields that
@@ -216,8 +217,56 @@ void atsc_psip_destroy(AtscPsip *psip);
 void atsc_psip_packet(AtscReceiver *receiver,
                       const uint8_t packet[PACKET_DATA]);
 // All of the codeword, with the randomizer taken out of the parity too. Bits as
-// from atsc_trellis_weigh(), first bit first.
-void atsc_psip_damaged_packet(AtscReceiver *receiver,
-                              const int8_t bits[SEGMENT_BYTES * 8]);
+// from atsc_trellis_weigh(), first bit first. The packets are numbered from 0
+// after each gap.
+void atsc_psip_damaged_packet(AtscReceiver *receiver, int64_t number,
+                              const int8_t bits[CODEWORD_BITS]);
+
+// --- Tables in the transport stream ---
+
+enum {
+  PACKET_HEADER = 3, // the sync byte is not included
+  COUNTER_BITS = 4,  // of the continuity counter, at the end of the header
+  COUNTERS = 1 << COUNTER_BITS,
+  SECTION_START = PACKET_HEADER + 1, // in a packet that starts with a table
+  LENGTH_BYTE = SECTION_START + 2,
+  CHECKSUM_BYTES = 4, // at the end of a table
+  // The program association table
+  PROGRAM_LIST_START = SECTION_START + 8,
+  PROGRAM_BYTES = 4, // for each one in the list
+  MOST_PROGRAMS = 16 // to expect
+};
+
+// The bits of a byte that are the same for all stations
+typedef struct {
+  uint8_t value, known;
+} CommonByte;
+// Of the packet with the program association table, up to its list of programs
+extern const CommonByte atsc_program_table_start[PROGRAM_LIST_START];
+
+// Its length field: the number of bytes that come after it
+static inline uint8_t program_table_length(int programs) {
+  return (uint8_t)(PROGRAM_LIST_START - LENGTH_BYTE - 1 +
+                   programs * PROGRAM_BYTES + CHECKSUM_BYTES);
+}
+
+uint32_t atsc_crc32(const uint8_t *bytes, int count);
+
+// The first bit is the highest one of the first byte.
+static inline bool bit_at(const uint8_t *bytes, int bit) {
+  return bytes[bit / 8] >> (7 - bit % 8) & 1;
+}
+
+// --- Station ID from the weakest signals ---
+
+typedef struct AtscIdReader AtscIdReader;
+AtscIdReader *atsc_id_reader_create(void);
+void atsc_id_reader_destroy(AtscIdReader *reader);
+// Takes the confidence in each bit of a packet, from -1 for a 0 to 1 for a 1.
+// The packets are numbered from 0 after each gap. Returns true once it has read
+// the program association table.
+bool atsc_id_reader_add(AtscIdReader *reader, int64_t packet,
+                        const float confidence[CODEWORD_BITS],
+                        uint8_t table[PACKET_DATA]);
 
 #endif
