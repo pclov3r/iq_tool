@@ -62,12 +62,13 @@ enum {
 #define KNOWN_CONFIDENCE 0.97f
 #define GUESS_CONFIDENCE 0.80f
 #define FILLER_CONFIDENCE 0.999f
-#define COPY_RATE 2.5e-4f     // share of all packets
-#define FILLER_IN_FRONT 1e-3f // share of the copies
-#define MIN_CHANCE 0.05f      // of being a copy, to be worth adding
-#define MOST_CHANGED 20.0f    // bits of average confidence, by a repair
-#define ACCEPTED_FIT 50.0f    // of all copies to a codeword; by chance up to 30
-#define REJECTED_FIT -5.0f    // of the first copies, not worth trying the rest
+#define COPY_RATE 2.5e-4f       // share of all packets
+#define FILLER_IN_FRONT 1e-3f   // share of the copies
+#define MIN_CHANCE 0.05f        // of being a copy, to be worth adding
+#define MIN_NOISE_MARGIN -20.0f // with less, the copies are only noise
+#define MOST_CHANGED 20.0f      // bits of average confidence, by a repair
+#define ACCEPTED_FIT 50.0f // of all copies to a codeword; by chance up to 30
+#define REJECTED_FIT -5.0f // of the first copies, not worth trying the rest
 
 // Evidence is always the logarithm of how much likelier one thing is than
 // another, so that of independent observations adds up. For a bit it is about a
@@ -81,7 +82,8 @@ typedef struct {
   float sum[CODEWORD_BITS];      // and from the copies
   float expected[CODEWORD_BITS]; // the confidence that follows from both
   float evidence;                // that they are copies, in all
-  int start; // the byte where their part of the table starts
+  float noise_margin; // of the copies: their evidence, given their rate
+  int start;          // the byte where their part of the table starts
   // The latest copies: how likely each has which counter, and its evidence for
   // the bits that vary with it.
   int copies;
@@ -453,6 +455,7 @@ static void update_expected(CombinedPacket *combined) {
 static void clear_combined(CombinedPacket *combined) {
   memset(combined->sum, 0, sizeof combined->sum);
   combined->evidence = 0;
+  combined->noise_margin = 0;
   combined->copies = 0;
 }
 
@@ -990,7 +993,19 @@ static bool look_for_first(AtscReceiver *receiver,
                            const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
   CombinedPacket *first = &psip->first;
-  float copy = first->copies > 0 ? match_copy(psip, first, packet) : 0;
+  float copy = 0;
+  if (first->copies > 0) {
+    copy = match_copy(psip, first, packet);
+    first->noise_margin += logf(1 + COPY_RATE * (expf(fminf(copy, 80)) - 1));
+    // Noise that looks like a table attracts more of the same, but not as often
+    // or as clearly as copies come: then start again.
+    if (first->noise_margin < MIN_NOISE_MARGIN) {
+      psip->finished_copies += first->copies;
+      clear_combined(first);
+      expect_first(psip);
+      return false;
+    }
+  }
   float other = match_first(psip, packet); // or the start of another table
   float evidence = fmaxf(copy, other);
   if (chance_of_copy(evidence) < MIN_CHANCE)
