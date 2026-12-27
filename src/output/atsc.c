@@ -129,7 +129,8 @@ static bool buffer_packets(const uint8_t *packets, size_t bytes, void *user) {
 
 static bool is_same_station(const AtscStation *station,
                             const AtscStation *other) {
-  return station->transport_stream_id == other->transport_stream_id &&
+  return station->id_known == other->id_known &&
+         station->transport_stream_id == other->transport_stream_id &&
          station->channel_count == other->channel_count &&
          station->missing_channels == other->missing_channels &&
          memcmp(station->channels, other->channels, sizeof other->channels) ==
@@ -158,12 +159,12 @@ static void report_station(AtscOutputContext *data, const AtscStation *station,
     data->unchanged_time = now;
 
   bool due;
-  if (changed) { // on a good signal the missing channels follow at once
-    bool complete = station->missing_channels == 0;
+  if (changed) { // on a good signal what is missing follows at once
+    bool complete =
+        station->channel_count > 0 && station->missing_channels == 0;
     due = complete || now - data->unchanged_time >= STATION_WAIT_SEC;
   } else {
-    bool known = station->channel_count + station->missing_channels > 0;
-    due = known && measured &&
+    due = station->id_known && measured &&
           now - data->last_station_time >= STATION_INTERVAL_SEC;
   }
   if (due) {

@@ -20,6 +20,10 @@
  * channels of a station differ in little more than their names. So this works
  * even where the noise is stronger than the signal.
  *
+ * The ID of the station is also in the program association table, which comes
+ * about four times as often and fits into one packet. So that is read too, and
+ * what the copies of one table say about the ID counts for both.
+ *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #include "atsc_internal.h"
@@ -29,16 +33,20 @@
 
 enum {
   PSIP_PID = 0x1ffb,
-  TABLE_ID = 0xc8, // terrestrial virtual channel table
+  CHANNEL_TABLE_ID = 0xc8, // terrestrial virtual channel table
+  PROGRAM_TABLE_PID = 0,
+  PROGRAM_TABLE_ID = 0, // program association table
   MAX_SECTION = 1024,
   SECTION_HEADER = 10, // bytes before the first channel
   CHANNEL_BYTES = 32,  // of each channel, before its descriptors
   TABLE_END = 6,       // bytes after the last channel, mostly the checksum
+  CHECKSUM_BYTES = 4,
 
   PACKET_BITS = PACKET_DATA * 8,
   CODEWORD_BITS = SEGMENT_BYTES * 8,
-  PACKET_HEADER = 3,                 // the sync byte is not included
-  SECTION_START = PACKET_HEADER + 1, // in a packet that starts with a table
+  PACKET_HEADER = 3,                   // the sync byte is not included
+  SECTION_START = PACKET_HEADER + 1,   // in a packet that starts with a table
+  STREAM_ID_START = SECTION_START + 3, // in the first packet of either table
   LAST_START = PACKET_DATA - 40, // of a payload that is not too short to tell
 
   // The bits that vary from copy to copy: the continuity counter, at the end of
@@ -52,6 +60,8 @@ enum {
   MOST_STREAMS = 4,  // of a channel
   MOST_CHANNEL_BYTES = CHANNEL_BYTES + 5 + 6 * MOST_STREAMS,
 
+  MOST_PROGRAMS = 16, // in the program association table
+
   MAX_COPIES = 512,
   SETTLING_ROUNDS = 8,
   CHASE_BITS = 8,         // to try both ways
@@ -62,11 +72,13 @@ enum {
 #define KNOWN_CONFIDENCE 0.97f
 #define GUESS_CONFIDENCE 0.80f
 #define FILLER_CONFIDENCE 0.999f
-#define COPY_RATE 2.5e-4f       // share of all packets
-#define FILLER_IN_FRONT 1e-3f   // share of the copies
-#define MIN_CHANCE 0.05f        // of being a copy, to be worth adding
-#define MIN_NOISE_MARGIN -20.0f // with less, the copies are only noise
-#define MOST_CHANGED 20.0f      // bits of average confidence, by a repair
+#define COPY_RATE 2.5e-4f        // share of all packets
+#define PROGRAM_TABLE_RATE 8e-4f // the same for the program association table
+#define FILLER_IN_FRONT 1e-3f    // share of the copies
+#define MIN_CHANCE 0.05f         // of being a copy, to be worth adding
+#define MIN_NOISE_MARGIN -20.0f  // with less, the copies are only noise
+#define MOST_CHANGED 20.0f       // bits of average confidence, by a repair
+#define MAX_WRONG_BITS 4.0f      // bits, besides those that are tried both ways
 #define ACCEPTED_FIT 50.0f // of all copies to a codeword; by chance up to 30
 #define REJECTED_FIT -5.0f // of the first copies, not worth trying the rest
 
@@ -106,9 +118,15 @@ struct AtscPsip {
   float next_prior[PACKET_BITS], next_expected[PACKET_BITS];
   int finished_copies; // those that first and next no longer count
 
+  // The packet with the program association table, for the stream ID that is
+  // also in the channel table. Its checksum tells if it is right, so the
+  // counters do not matter and it counts no copies.
+  CombinedPacket program_table;
+
   // -1 for the bits that change with the counter, 1 for the others
   float counter_signs[COUNTERS][VARYING_BITS];
-  float confidence_of[256]; // by weight + 128
+  bool is_fixed[VARYING_BITS]; // those that are 1 with any counter
+  float confidence_of[256];    // by weight + 128
   uint32_t random;
 };
 
@@ -116,6 +134,10 @@ struct AtscPsip {
 
 static int section_length(const uint8_t *section) {
   return 3 + ((section[1] & 0x0f) << 8 | section[2]);
+}
+
+static uint16_t stream_id(const uint8_t *section) {
+  return (uint16_t)(section[3] << 8 | section[4]);
 }
 
 static int channel_length(const uint8_t *channel) {
@@ -128,8 +150,9 @@ static int channel_count(const uint8_t *section) {
 
 // Reads channels until the end of the section, or of what there is of it.
 static AtscStation read_station(const uint8_t *section, int bytes) {
-  AtscStation station = {.missing_channels = channel_count(section)};
-  station.transport_stream_id = (uint16_t)(section[3] << 8 | section[4]);
+  AtscStation station = {.id_known = true,
+                         .transport_stream_id = stream_id(section),
+                         .missing_channels = channel_count(section)};
   int offset = SECTION_HEADER;
   while (station.missing_channels > 0 && offset + CHANNEL_BYTES <= bytes &&
          station.channel_count < ATSC_MAX_CHANNELS) {
@@ -205,11 +228,18 @@ typedef struct {
 
 // Of the packet a table starts in: its header and that of the table
 static const CommonByte COMMON_START[SECTION_START + SECTION_HEADER] = {
-    {0x5f, 0xdf},     {0xfb, 0xff}, {0x10, 0xf0},
-    {0x00, 0xff},                           // packet, pointer
-    {TABLE_ID, 0xff}, {0xf0, 0xfc}, {0, 0}, // and length
-    {0, 0},           {0, 0},               // transport stream ID
-    {0xc1, 0xc1},     {0x00, 0xff}, {0x00, 0xff},
+    {0x5f, 0xdf},
+    {0xfb, 0xff},
+    {0x10, 0xf0},
+    {0x00, 0xff}, // packet, pointer
+    {CHANNEL_TABLE_ID, 0xff},
+    {0xf0, 0xfc},
+    {0, 0}, // and length
+    {0, 0},
+    {0, 0}, // transport stream ID
+    {0xc1, 0xc1},
+    {0x00, 0xff},
+    {0x00, 0xff},
     {0x00, 0xff}, // version, sections
     {0x00, 0xe0}, // channel count
 };
@@ -234,6 +264,16 @@ static const CommonByte COMMON_PICTURE[] = {{0x02, 0xe6}, {0xe0, 0xf0},
 static const CommonByte COMMON_SOUND[] = {{0x81, 0xff}, {0xe0, 0xf0},
                                           {0, 0},       {0x60, 0xe0},
                                           {0x60, 0xe0}, {0x60, 0xe0}};
+// Of the packet with the program association table, up to its list of programs
+static const CommonByte COMMON_PROGRAM_TABLE[SECTION_START + 8] = {
+    {0x40, 0xdf}, {0x00, 0xff}, {0x10, 0xf0}, {0x00, 0xff}, // packet, pointer
+    {0x00, 0xff}, {0xb0, 0xfc}, {0, 0},                     // table, length
+    {0, 0},       {0, 0},                                   // stream ID
+    {0xc1, 0xc1}, {0x00, 0xff}, {0x00, 0xff},               // version, sections
+};
+// Of each program in it: its number, and the address of its own table
+static const CommonByte COMMON_PROGRAM[] = {
+    {0x00, 0xff}, {0x00, 0xe0}, {0xe0, 0xff}, {0x00, 0x0f}};
 #define COUNT(array) ((int)(sizeof(array) / sizeof *(array)))
 
 // The whole of a channel that has this many streams; returns its length.
@@ -285,7 +325,9 @@ static const float NEXT_KIND[KINDS][KINDS] = {{0.978f, 0.016f, 0.002f, 0.004f},
                                               {0.010f, 0.000f, 0.000f, 0.990f}};
 
 static void weigh_background(SoftPacket *packet) {
-  float chances[KINDS] = {[RANDOM] = 1};
+  // Many packets hold nothing but filler.
+  float chances[KINDS] = {
+      [RANDOM] = 0.6f, [ZERO_FILLER] = 0.1f, [ONES_FILLER] = 0.3f};
   memset(packet->background, 0, sizeof packet->background);
   for (int byte = PACKET_HEADER; byte < PACKET_DATA; byte++) {
     float zeros = 1, ones = 1;
@@ -399,6 +441,33 @@ static float find_layout(const SoftPacket *packet, int byte, int channels,
   return best;
 }
 
+// The length field of a program association table with this many programs
+static CommonByte program_table_length(int programs) {
+  return (CommonByte){(uint8_t)(5 + 4 * programs + CHECKSUM_BYTES), 0xff};
+}
+
+// Finds how many programs the table most likely has, and the evidence for it.
+static float find_program_count(const SoftPacket *packet, int *programs) {
+  float filler[PACKET_DATA + 1] = {0}; // the evidence for it from each byte on
+  for (int byte = PACKET_DATA - 1; byte > COUNT(COMMON_PROGRAM_TABLE); byte--)
+    filler[byte] = filler[byte + 1] +
+                   match_common(packet, byte, &(CommonByte){0xff, 0xff}, 1);
+  float best = -INFINITY, list = 0;
+  int end = COUNT(COMMON_PROGRAM_TABLE);
+  for (int count = 1; count <= MOST_PROGRAMS; count++) {
+    const CommonByte length = program_table_length(count);
+    list += match_common(packet, end, COMMON_PROGRAM, COUNT(COMMON_PROGRAM));
+    end += COUNT(COMMON_PROGRAM);
+    float evidence = match_common(packet, SECTION_START + 2, &length, 1) +
+                     list + filler[end + CHECKSUM_BYTES];
+    if (evidence > best) {
+      best = evidence;
+      *programs = count;
+    }
+  }
+  return best - logf(MOST_PROGRAMS);
+}
+
 // --- What to expect ---
 
 static void expect_byte(float *prior, int byte, uint8_t value, uint8_t known,
@@ -459,6 +528,56 @@ static void clear_combined(CombinedPacket *combined) {
   combined->copies = 0;
 }
 
+// The ID of the stream is at the same place in both tables, so what the copies
+// of one say about it also counts for the other.
+static void share_stream_id(CombinedPacket *combined,
+                            const CombinedPacket *other) {
+  for (int bit = STREAM_ID_START * 8; bit < (STREAM_ID_START + 2) * 8; bit++)
+    combined->prior[bit] = other->sum[bit];
+}
+
+// What all copies together look like
+static SoftPacket to_soft_packet(const CombinedPacket *combined) {
+  SoftPacket packet;
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    packet.confidence[bit] = to_confidence(combined->sum[bit]);
+  weigh_background(&packet);
+  return packet;
+}
+
+// The packet with the program association table, given what the copies say
+// about its length. Returns false if they do not look like one at all.
+static bool expect_program_table(AtscPsip *psip) {
+  CombinedPacket *combined = &psip->program_table;
+  const int list = COUNT(COMMON_PROGRAM_TABLE);
+  int programs = 0;
+  bool is_table = true;
+  if (combined->evidence > 0) {
+    SoftPacket packet = to_soft_packet(combined);
+    // Other tables can look much the same, except for their address and ID.
+    const int id_end = SECTION_START + 1;
+    float id = match_common(&packet, 0, COMMON_PROGRAM_TABLE, id_end);
+    float contents =
+        match_common(&packet, id_end, COMMON_PROGRAM_TABLE + id_end,
+                     list - id_end) +
+        find_program_count(&packet, &programs);
+    is_table = id >= 0 && id + contents >= 0;
+  }
+
+  memset(combined->prior, 0, sizeof combined->prior);
+  expect_common(combined->prior, 0, COMMON_PROGRAM_TABLE, list);
+  share_stream_id(combined, &psip->first);
+  if (programs > 0) {
+    const CommonByte length = program_table_length(programs);
+    expect_common(combined->prior, SECTION_START + 2, &length, 1);
+    for (int index = 0; index < programs; index++)
+      expect_common(combined->prior, list + index * COUNT(COMMON_PROGRAM),
+                    COMMON_PROGRAM, COUNT(COMMON_PROGRAM));
+  }
+  update_expected(combined);
+  return is_table;
+}
+
 // The packet a table starts in, given what the copies say about its layout.
 // Returns false if they do not look like the start of a table at all.
 static bool expect_first(AtscPsip *psip) {
@@ -467,21 +586,19 @@ static bool expect_first(AtscPsip *psip) {
   Layout layout = {OTHER_CHANNEL};
   bool is_table = true;
   if (first->copies > 0) {
-    SoftPacket together;
-    for (int bit = 0; bit < CODEWORD_BITS; bit++)
-      together.confidence[bit] = to_confidence(first->sum[bit]);
-    weigh_background(&together);
+    SoftPacket packet = to_soft_packet(first);
     // Other tables can look much the same, except for their address and ID.
     const int id_end = SECTION_START + 1;
-    float id = match_expected(&together, psip->typical_first, 0, id_end);
-    float contents = match_expected(&together, psip->typical_first + id_end * 8,
+    float id = match_expected(&packet, psip->typical_first, 0, id_end);
+    float contents = match_expected(&packet, psip->typical_first + id_end * 8,
                                     id_end, byte) +
-                     find_layout(&together, byte, 0, layout);
+                     find_layout(&packet, byte, 0, layout);
     is_table = id >= 0 && id + contents >= 0;
   }
 
   memset(first->prior, 0, sizeof first->prior);
   expect_common(first->prior, 0, COMMON_START, COUNT(COMMON_START));
+  share_stream_id(first, &psip->program_table);
   for (int index = 0; layout[index] != UNKNOWN; index++) {
     CommonByte common[PACKET_DATA];
     int length = PACKET_DATA;
@@ -595,6 +712,37 @@ static void expect_next_at(const AtscPsip *psip, int start,
 
 // --- Intact packets ---
 
+static void set_station(AtscReceiver *receiver, AtscStation station) {
+  pthread_mutex_lock(&receiver->station_lock);
+  receiver->station = station;
+  pthread_mutex_unlock(&receiver->station_lock);
+}
+
+// Whether a whole table starts and ends in this packet, so that its checksum
+// can tell if it is right.
+static bool holds_whole_table(const uint8_t packet[PACKET_DATA]) {
+  return packet[0] & 0x40 && (packet[2] & 0x30) == 0x10 &&
+         packet[PACKET_HEADER] == 0 &&
+         SECTION_START + section_length(packet + SECTION_START) <= PACKET_DATA;
+}
+
+static bool has_checksum(const uint8_t *section) {
+  return crc32_mpeg(section, section_length(section)) == 0;
+}
+
+// From the program association table. The channels come with the ID too, but
+// not as often.
+static void read_stream_id(AtscReceiver *receiver,
+                           const uint8_t packet[PACKET_DATA]) {
+  const uint8_t *section = packet + SECTION_START;
+  if (receiver->station.id_known || !holds_whole_table(packet) ||
+      section[0] != PROGRAM_TABLE_ID || !has_checksum(section))
+    return;
+  set_station(receiver,
+              (AtscStation){.id_known = true,
+                            .transport_stream_id = stream_id(section)});
+}
+
 // Puts the next bytes of the table in place, if that is what they are.
 static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
                          int count) {
@@ -615,10 +763,7 @@ static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
 
   if (total < SECTION_HEADER)
     return;
-  AtscStation station = read_station(psip->table, total);
-  pthread_mutex_lock(&receiver->station_lock);
-  receiver->station = station;
-  pthread_mutex_unlock(&receiver->station_lock);
+  set_station(receiver, read_station(psip->table, total));
 }
 
 // A repeat of the same table leaves what has been read of it alone.
@@ -643,7 +788,10 @@ static int payload_start(const uint8_t packet[PACKET_DATA]) {
 
 void atsc_psip_packet(AtscReceiver *receiver,
                       const uint8_t packet[PACKET_DATA]) {
-  if (((packet[0] & 0x1f) << 8 | packet[1]) != PSIP_PID || !(packet[2] & 0x10))
+  int address = (packet[0] & 0x1f) << 8 | packet[1];
+  if (address == PROGRAM_TABLE_PID)
+    read_stream_id(receiver, packet);
+  if (address != PSIP_PID || !(packet[2] & 0x10))
     return;
   int position = payload_start(packet);
   if (position >= PACKET_DATA)
@@ -670,7 +818,7 @@ void atsc_psip_packet(AtscReceiver *receiver,
     count = PACKET_DATA - next_section;
     if (count >= 3 && count > section_length(section))
       count = section_length(section);
-    if (section[0] == TABLE_ID && is_consistent(section, count))
+    if (section[0] == CHANNEL_TABLE_ID && is_consistent(section, count))
       start_table(receiver, section, count);
     next_section += count;
   }
@@ -691,6 +839,12 @@ static void init_counter_signs(AtscPsip *psip) {
     atsc_rs_parity(change, change + PACKET_DATA);
     for (int k = 0; k < VARYING_BITS; k++)
       psip->counter_signs[counter][k] = bit_at(change, varying_bit(k)) ? -1 : 1;
+  }
+  for (int k = 0; k < VARYING_BITS; k++) {
+    psip->is_fixed[k] = true;
+    for (int counter = 0; counter < COUNTERS; counter++)
+      if (psip->counter_signs[counter][k] < 0)
+        psip->is_fixed[k] = false;
   }
 }
 
@@ -730,8 +884,30 @@ static float match_first(const AtscPsip *psip, const SoftPacket *packet) {
   return evidence + find_layout(packet, channels, 0, layout);
 }
 
-static float chance_of_copy(float evidence) {
-  return 1 / (1 + expf(fminf(-evidence, 80)) / COPY_RATE);
+// The evidence that the program association table is in a packet.
+static float match_program_table(const SoftPacket *packet) {
+  int programs;
+  float evidence = match_common(packet, 0, COMMON_PROGRAM_TABLE,
+                                COUNT(COMMON_PROGRAM_TABLE));
+  return evidence < 0 ? 0 : evidence + find_program_count(packet, &programs);
+}
+
+static float chance_of_copy(float evidence, float rate) {
+  return 1 / (1 + expf(fminf(-evidence, 80)) / rate);
+}
+
+// Noise that looks like a table attracts more of the same, but not as often or
+// as clearly as copies come. Every packet tells a little more about that.
+static bool is_noise(CombinedPacket *combined, float evidence, float rate) {
+  combined->noise_margin += logf(1 + rate * (expf(fminf(evidence, 80)) - 1));
+  return combined->noise_margin < MIN_NOISE_MARGIN;
+}
+
+// If a packet is more like the first copy of something else, the one with more
+// evidence stays. Returns whether that is what has been collected so far.
+static bool outweighs(CombinedPacket *combined, float other) {
+  combined->evidence -= other;
+  return combined->evidence > 0;
 }
 
 // Adds the evidence of one copy, as far as its counter is known. The factor is
@@ -818,12 +994,23 @@ static void revise_counters(AtscPsip *psip, CombinedPacket *combined) {
     combined->sum[varying_bit(k)] = sum[k];
 }
 
-static void add_copy(AtscPsip *psip, CombinedPacket *combined,
-                     const int8_t weights[CODEWORD_BITS], float evidence) {
-  const float scale = chance_of_copy(evidence) / WEIGHT_SCALE;
+// Adds what is the same in every copy: the contents, and the parity bits that
+// no counter changes.
+static void add_contents(const AtscPsip *psip, CombinedPacket *combined,
+                         const int8_t weights[CODEWORD_BITS], float evidence,
+                         float scale) {
   combined->evidence += evidence;
   for (int bit = 0; bit < PACKET_BITS; bit++)
     combined->sum[bit] += scale * (float)weights[bit];
+  for (int k = 0; k < VARYING_BITS; k++)
+    if (psip->is_fixed[k])
+      combined->sum[varying_bit(k)] += scale * (float)weights[varying_bit(k)];
+}
+
+static void add_copy(AtscPsip *psip, CombinedPacket *combined,
+                     const int8_t weights[CODEWORD_BITS], float evidence) {
+  const float scale = chance_of_copy(evidence, COPY_RATE) / WEIGHT_SCALE;
+  add_contents(psip, combined, weights, evidence, scale);
   if (combined->copies == MAX_COPIES) { // forget the oldest
     psip->finished_copies++;
     size_t rest = (size_t)--combined->copies;
@@ -927,10 +1114,7 @@ static uint32_t fixed_parity_bits(const AtscPsip *psip,
                                   const uint8_t parity[PARITY_BYTES]) {
   uint32_t bits = 0;
   for (int k = COUNTER_BITS; k < VARYING_BITS; k++) {
-    bool fixed = true;
-    for (int counter = 0; counter < COUNTERS; counter++)
-      fixed = fixed && psip->counter_signs[counter][k] > 0;
-    if (fixed)
+    if (psip->is_fixed[k])
       bits = bits << 1 | bit_at(parity, k - COUNTER_BITS);
   }
   return bits;
@@ -939,14 +1123,22 @@ static uint32_t fixed_parity_bits(const AtscPsip *psip,
 // On the weakest signals the contents are nearly right long before the counters
 // of the copies are clear, and with them the parity. But the parity follows
 // from the contents: so try their least reliable bits both ways, until it fits
-// the copies. Its fixed bits rule out most tries at once.
-static bool repair_by_copies(const AtscPsip *psip,
-                             const CombinedPacket *combined,
-                             uint8_t codeword[SEGMENT_BYTES]) {
+// the copies or, for a table that ends in the same packet, its checksum is
+// right. The fixed bits of the parity rule out most tries at once.
+static bool repair_by_contents(const AtscPsip *psip,
+                               const CombinedPacket *combined,
+                               uint8_t codeword[SEGMENT_BYTES]) {
   uint8_t received[SEGMENT_BYTES], parity[PARITY_BYTES];
   int doubtful[CONTENT_CHASE_BITS];
   decide_bits(combined, PACKET_HEADER * 8, PACKET_BITS, received, doubtful,
               CONTENT_CHASE_BITS);
+  float expected_errors = 0; // among the other bits
+  for (int bit = PACKET_HEADER * 8; bit < PACKET_BITS; bit++)
+    expected_errors += (1 - fabsf(combined->expected[bit])) / 2;
+  for (int k = 0; k < CONTENT_CHASE_BITS; k++)
+    expected_errors -= (1 - fabsf(combined->expected[doubtful[k]])) / 2;
+  if (expected_errors > MAX_WRONG_BITS)
+    return false;
   received[PACKET_HEADER - 1] &= 0xf0; // any counter will do
   atsc_rs_parity(received, parity);
   uint32_t mismatch = fixed_parity_bits(psip, received + PACKET_DATA) ^
@@ -968,7 +1160,9 @@ static bool repair_by_copies(const AtscPsip *psip,
       memcpy(codeword, received, PACKET_DATA);
       flip_doubtful(codeword, doubtful, flips);
       atsc_rs_parity(codeword, codeword + PACKET_DATA);
-      if (fits_copies(psip, combined, codeword, baseline))
+      if (holds_whole_table(codeword)
+              ? has_checksum(codeword + SECTION_START)
+              : fits_copies(psip, combined, codeword, baseline))
         return true;
     }
     if (turn == 1u << CONTENT_CHASE_BITS)
@@ -984,7 +1178,49 @@ static bool repair_by_copies(const AtscPsip *psip,
 static bool repair(const AtscPsip *psip, const CombinedPacket *combined,
                    uint8_t codeword[SEGMENT_BYTES]) {
   return repair_by_parity(combined, codeword) ||
-         repair_by_copies(psip, combined, codeword);
+         repair_by_contents(psip, combined, codeword);
+}
+
+// Returns whether the program association table is in this packet.
+static bool look_for_program_table(AtscReceiver *receiver,
+                                   const int8_t weights[CODEWORD_BITS],
+                                   const SoftPacket *packet) {
+  AtscPsip *psip = receiver->psip;
+  CombinedPacket *program_table = &psip->program_table;
+  float copy = 0;
+  if (program_table->evidence > 0) {
+    copy = match_copy(psip, program_table, packet);
+    if (is_noise(program_table, copy, PROGRAM_TABLE_RATE)) {
+      clear_combined(program_table);
+      expect_program_table(psip);
+      return false;
+    }
+  }
+  float other = match_program_table(packet);
+  float evidence = fmaxf(copy, other);
+  float chance = chance_of_copy(evidence, PROGRAM_TABLE_RATE);
+  if (chance < MIN_CHANCE)
+    return false;
+  if (other > copy) {
+    if (outweighs(program_table, other))
+      return true;
+    clear_combined(program_table);
+  }
+  add_contents(psip, program_table, weights, evidence, chance / WEIGHT_SCALE);
+  bool is_table = expect_program_table(psip);
+  uint8_t codeword[SEGMENT_BYTES];
+  bool repaired = repair_by_contents(psip, program_table, codeword);
+  if (repaired)
+    atsc_psip_packet(receiver, codeword);
+  if (repaired || !is_table) {
+    clear_combined(program_table);
+    expect_program_table(psip);
+  }
+  if (receiver->station.id_known) // which helps to read the channels
+    for (int byte = STREAM_ID_START; byte < STREAM_ID_START + 2; byte++)
+      expect_byte(program_table->sum, byte, codeword[byte], 0xff,
+                  KNOWN_CONFIDENCE);
+  return true;
 }
 
 // Returns whether a table starts in this packet.
@@ -996,10 +1232,7 @@ static bool look_for_first(AtscReceiver *receiver,
   float copy = 0;
   if (first->copies > 0) {
     copy = match_copy(psip, first, packet);
-    first->noise_margin += logf(1 + COPY_RATE * (expf(fminf(copy, 80)) - 1));
-    // Noise that looks like a table attracts more of the same, but not as often
-    // or as clearly as copies come: then start again.
-    if (first->noise_margin < MIN_NOISE_MARGIN) {
+    if (is_noise(first, copy, COPY_RATE)) {
       psip->finished_copies += first->copies;
       clear_combined(first);
       expect_first(psip);
@@ -1008,11 +1241,10 @@ static bool look_for_first(AtscReceiver *receiver,
   }
   float other = match_first(psip, packet); // or the start of another table
   float evidence = fmaxf(copy, other);
-  if (chance_of_copy(evidence) < MIN_CHANCE)
+  if (chance_of_copy(evidence, COPY_RATE) < MIN_CHANCE)
     return false;
-  if (other > copy) { // the one with more evidence stays
-    first->evidence -= other;
-    if (first->evidence > 0)
+  if (other > copy) {
+    if (outweighs(first, other))
       return true;
     clear_combined(first);
   }
@@ -1070,11 +1302,10 @@ static bool look_for_next(AtscReceiver *receiver,
   CombinedPacket *next = &psip->next;
   float evidence;
   int start = find_start(psip, packet, &evidence);
-  if (chance_of_copy(evidence) < MIN_CHANCE)
+  if (chance_of_copy(evidence, COPY_RATE) < MIN_CHANCE)
     return false;
-  if (start != next->start) { // the one with more evidence stays
-    next->evidence -= evidence;
-    if (next->evidence > 0)
+  if (start != next->start) {
+    if (outweighs(next, evidence))
       return true;
     clear_combined(next);
     next->start = start;
@@ -1159,6 +1390,9 @@ void atsc_psip_damaged_packet(AtscReceiver *receiver,
   // The counter tells nothing by itself.
   memset(packet.confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
   weigh_background(&packet);
+  if (!receiver->station.id_known &&
+      look_for_program_table(receiver, weights, &packet))
+    return;
   if (look_for_first(receiver, weights, &packet) ||
       (psip->next_bytes > 0 && look_for_next(receiver, weights, &packet)))
     report_progress(receiver);
@@ -1174,6 +1408,7 @@ AtscPsip *atsc_psip_create(void) {
   init_counter_signs(psip);
   expect_first(psip);
   memcpy(psip->typical_first, psip->first.expected, sizeof psip->typical_first);
+  expect_program_table(psip);
   return psip;
 }
 

@@ -42,6 +42,7 @@ typedef struct {
 /// What the station says about itself. All zeros at first; on a weak signal the
 /// channels come in one group after another.
 typedef struct {
+  bool id_known; ///< On a weak signal, long before any channel
   /// Tells stations apart, though small ones may leave it at 0 or 1.
   uint16_t transport_stream_id;
   int channel_count;    ///< Decoded so far
