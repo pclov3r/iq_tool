@@ -75,12 +75,13 @@ enum {
 #define COPY_RATE 2.5e-4f        // share of all packets
 #define PROGRAM_TABLE_RATE 8e-4f // the same for the program association table
 #define FILLER_IN_FRONT 1e-3f    // share of the copies
+#define STREAM_ID_HINT 4.0f      // most evidence for it from the other table
 #define MIN_CHANCE 0.05f         // of being a copy, to be worth adding
 #define MIN_NOISE_MARGIN -20.0f  // with less, the copies are only noise
 #define MOST_CHANGED 20.0f       // bits of average confidence, by a repair
 #define MAX_WRONG_BITS 4.0f      // bits, besides those that are tried both ways
-#define ACCEPTED_FIT 50.0f // of all copies to a codeword; by chance up to 30
-#define REJECTED_FIT -5.0f // of the first copies, not worth trying the rest
+#define ACCEPTED_FIT 100.0f // of all copies to a codeword; by chance up to 58
+#define REJECTED_FIT -5.0f  // of the first copies, not worth trying the rest
 
 // Evidence is always the logarithm of how much likelier one thing is than
 // another, so that of independent observations adds up. For a bit it is about a
@@ -529,11 +530,13 @@ static void clear_combined(CombinedPacket *combined) {
 }
 
 // The ID of the stream is at the same place in both tables, so what the copies
-// of one say about it also counts for the other.
+// of one say about it also counts for the other. But only as a hint, as some
+// stations have a different ID in each.
 static void share_stream_id(CombinedPacket *combined,
                             const CombinedPacket *other) {
   for (int bit = STREAM_ID_START * 8; bit < (STREAM_ID_START + 2) * 8; bit++)
-    combined->prior[bit] = other->sum[bit];
+    combined->prior[bit] =
+        fminf(fmaxf(other->sum[bit], -STREAM_ID_HINT), STREAM_ID_HINT);
 }
 
 // What all copies together look like
