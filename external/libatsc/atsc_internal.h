@@ -107,6 +107,7 @@ typedef struct {
   // Cost of the low bit of the dibit being 0 or 1: large for the value that is
   // known to be wrong, otherwise 0.
   float bias[TRELLIS_WINDOW][2][TRELLIS_CODERS];
+  float noise[TRELLIS_WINDOW]; // its power, for atsc_trellis_weigh()
   uint8_t dibits[TRELLIS_PERIOD][TRELLIS_CODERS]; // result
   float levels[TRELLIS_PERIOD][TRELLIS_CODERS];   // the same as symbols
   // Result of atsc_trellis_weigh(): both bits of each dibit, low bit first. The
@@ -120,10 +121,9 @@ typedef struct {
   float before[TRELLIS_WINDOW + 1][2][4][TRELLIS_CODERS];
 } TrellisWork;
 void atsc_trellis_decode(TrellisWork *work);
-// The same symbols again, for how sure each bit is. Ignores the bias. `noise`
-// is the power of the noise in them.
+// The same symbols again, for how sure each bit is. Ignores the bias.
 #define WEIGHT_SCALE 32.0f
-void atsc_trellis_weigh(TrellisWork *work, float noise);
+void atsc_trellis_weigh(TrellisWork *work);
 
 // --- Removal of narrow interference ---
 

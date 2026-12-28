@@ -542,6 +542,10 @@ enum {
   MER_FIELDS = 16      // and of the MER: 0.4 s
 };
 #define MAX_NOISE 0.2f // 7 dB MER; beyond that the estimate means little
+// A jump of the strength from one field to the next: as a share of it, and in
+// standard deviations
+#define LARGE_JUMP 0.2f
+#define CLEAR_JUMP 5.0f
 
 // Equalizes again, with the settled decisions of the pass before.
 typedef struct {
@@ -788,11 +792,18 @@ static float noise_power(const Refiner *refiner) {
 static void measure_mer(AtscReceiver *receiver, Refiner *refiner) {
   const float *output = refiner->equalized;
   const float *known = refiner->window.decided + HISTORY;
-  float level = dot_product(output, known, SYNC_KNOWN) /
-                dot_product(known, known, SYNC_KNOWN);
-  float power = dot_product(output, output, SYNC_KNOWN) / SYNC_KNOWN;
-  const float rate = refiner->sync_power > 0 ? 1.0f / MER_FIELDS : 1.0f;
-  refiner->sync_level += rate * (level - refiner->sync_level);
+  const float energy = dot_product(known, known, SYNC_KNOWN);
+  const float level = dot_product(output, known, SYNC_KNOWN) / energy;
+  const float power = dot_product(output, output, SYNC_KNOWN) / SYNC_KNOWN;
+  const float noise = power - level * level * energy / SYNC_KNOWN;
+  const float change = level - refiner->sync_level;
+  // Once the strength has jumped, the fields before no longer count.
+  const bool has_jumped =
+      fabsf(change) > LARGE_JUMP * refiner->sync_level &&
+      change * change * energy > CLEAR_JUMP * CLEAR_JUMP * noise;
+  const bool is_first = refiner->sync_power == 0;
+  const float rate = is_first || has_jumped ? 1.0f : 1.0f / MER_FIELDS;
+  refiner->sync_level += rate * change;
   refiner->sync_power += rate * (power - refiner->sync_power);
   atomic_store(&receiver->stats.mer_db,
                decibels(ATSC_DATA_POWER / noise_power(refiner)));
@@ -804,12 +815,15 @@ static void send_soft(AtscReceiver *receiver) {
   float scale = refiner->info.weak ? 1.0f / fmaxf(refiner->sync_level, 0.01f)
                                    : output_scale(refiner);
   SoftSegment *output = atsc_queue_begin_write(&receiver->soft);
-  output->noise = noise_power(refiner);
   output->restart = equalizer->restart;
   output->time = refiner->info.time;
   equalizer->restart = false;
   for (int k = 0; k < SEGMENT_DATA; k++)
     output->soft[k] = refiner->equalized[SEGMENT_SYNC + k] * scale;
+  // Noise can change quickly: that of power lines comes in 120 bursts a second.
+  output->noise =
+      dot_product(output->soft, output->soft, SEGMENT_DATA) / SEGMENT_DATA -
+      ATSC_DATA_POWER;
   atsc_queue_end_write(&receiver->soft);
 }
 

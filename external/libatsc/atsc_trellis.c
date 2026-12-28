@@ -113,9 +113,9 @@ static inline int8_t to_weight(float one, float zero) {
 }
 
 // How likely each level is, next to the likeliest one.
-static void compare_levels(TrellisWork *work, float noise) {
-  const float per_noise = -0.5f / noise;
+static void compare_levels(TrellisWork *work) {
   for (int symbol = 0; symbol < TRELLIS_WINDOW; symbol++) {
+    const float per_noise = -0.5f / work->noise[symbol];
     float(*likely)[4][TRELLIS_CODERS] = work->likely[symbol];
     float most[TRELLIS_CODERS];
     EACH_CODER most[coder] = -INFINITY;
@@ -146,8 +146,8 @@ static inline void divide_by_sum(float values[][TRELLIS_CODERS], int count) {
 // How likely each bit is a 1, given everything before and after it: the sum
 // over all paths through the trellis instead of just the best ones, as at a low
 // SNR many are about as good.
-void atsc_trellis_weigh(TrellisWork *work, float noise) {
-  compare_levels(work, noise);
+void atsc_trellis_weigh(TrellisWork *work) {
+  compare_levels(work);
 
   for (int z2 = 0; z2 < 2; z2++)
     for (int state = 0; state < 4; state++)

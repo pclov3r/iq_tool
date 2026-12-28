@@ -36,7 +36,7 @@ _Static_assert(RING_GROUPS > GROUPS_BEHIND * PASSES + 2, "ring too short");
 
 enum { NOT_DECODED = -1 };
 #define KNOWN_BIT_COST 1e6f
-#define MIN_NOISE 0.1f // no signal is trusted more than at a MER of 23 dB
+#define MIN_NOISE 1.0f // no signal is trusted more than at a MER of 13 dB
 
 struct AtscFec {
   int64_t first_packet; // the number of the first one since then
@@ -44,14 +44,14 @@ struct AtscFec {
   int64_t segments;     // since field sync was acquired
   int64_t end;          // how many of them are real, not padding
   float soft[RING_GROUPS][TRELLIS_PERIOD][TRELLIS_CODERS];
-  uint8_t bytes[RING_BYTES];        // still interleaved
-  bool known[RING_BYTES];           // part of a corrected packet
+  float noise[RING_GROUPS][GROUP_SEGMENTS]; // the power of it, by segment
+  uint8_t bytes[RING_BYTES];                // still interleaved
+  bool known[RING_BYTES];                   // part of a corrected packet
   int8_t decoded_in[RING_SEGMENTS]; // by packet: which pass, or NOT_DECODED
   bool damaged[RING_SEGMENTS];      // by packet: it had errors to correct
   int64_t last_run[PASSES];         // latest group each pass has worked on
   int8_t weights[RING_BYTES][8]; // of each bit, lowest first; on weak signals
   int64_t weighed_from;          // the groups since this one have them
-  float noise;                   // power, in the soft symbols
   TrellisWork work;
 
   uint8_t batch[BATCH_BYTES];
@@ -100,12 +100,15 @@ static void decode_group(AtscFec *fec, int64_t group, bool use_known) {
     if (position < 0) {
       memset(work->soft[symbol], 0, sizeof work->soft[symbol]);
       memset(work->bias[symbol], 0, sizeof work->bias[symbol]);
+      work->noise[symbol] = MIN_NOISE;
       continue;
     }
     int64_t from_group = position / TRELLIS_PERIOD;
     int dibit = (int)(position % TRELLIS_PERIOD);
     memcpy(work->soft[symbol], fec->soft[from_group % RING_GROUPS][dibit],
            sizeof work->soft[symbol]);
+    work->noise[symbol] =
+        fec->noise[from_group % RING_GROUPS][dibit / SEGMENT_ROWS];
     for (int coder = 0; use_known && coder < TRELLIS_CODERS; coder++) {
       int shift, byte = dibit_byte(from_group, coder, dibit, &shift);
       float cost = fec->known[byte] ? KNOWN_BIT_COST : 0.0f;
@@ -130,7 +133,7 @@ static void decode_group(AtscFec *fec, int64_t group, bool use_known) {
 }
 
 static void weigh_group(AtscFec *fec, int64_t group) {
-  atsc_trellis_weigh(&fec->work, fec->noise);
+  atsc_trellis_weigh(&fec->work);
   for (int dibit = 0; dibit < TRELLIS_PERIOD; dibit++)
     for (int coder = 0; coder < TRELLIS_CODERS; coder++) {
       int shift, byte = dibit_byte(group, coder, dibit, &shift);
@@ -282,7 +285,8 @@ static void run_pass(AtscReceiver *receiver, int pass, int64_t group) {
   }
 }
 
-static void add_segment(AtscReceiver *receiver, const float *soft) {
+// Without any input it adds an empty one.
+static void add_segment(AtscReceiver *receiver, const SoftSegment *input) {
   AtscFec *fec = receiver->fec;
   int in_group = (int)(fec->segments % GROUP_SEGMENTS);
   int64_t group = fec->segments / GROUP_SEGMENTS;
@@ -291,9 +295,11 @@ static void add_segment(AtscReceiver *receiver, const float *soft) {
   for (int symbol = 0; symbol < SEGMENT_DATA; symbol++)
     target[symbol / TRELLIS_CODERS]
           [trellis_coder(in_group, SEGMENT_SYNC + symbol)] =
-              soft ? soft[symbol] : 0.0f;
+              input ? input->soft[symbol] : 0.0f;
+  fec->noise[group % RING_GROUPS][in_group] =
+      input ? fmaxf(input->noise, MIN_NOISE) : MIN_NOISE;
   fec->segments++;
-  if (soft)
+  if (input)
     fec->end = fec->segments;
   if (in_group < GROUP_SEGMENTS - 1)
     return;
@@ -347,8 +353,7 @@ void *atsc_fec_run(void *arg) {
         fec->started = false;
       }
       fec->time = input->time;
-      fec->noise = fmaxf(input->noise, MIN_NOISE);
-      add_segment(receiver, input->soft);
+      add_segment(receiver, input);
     }
     atsc_queue_end_read(&receiver->soft);
   }
