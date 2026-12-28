@@ -56,6 +56,8 @@ enum {
 #define PROGRAM_TABLE_RATE 8e-4f // the same for the program association table
 #define FILLER_IN_FRONT 1e-3f    // share of the copies
 #define FILLER_SHARE 0.4f        // of the packets, those with nothing else
+#define EMPTY_EVIDENCE 15.0f     // a table of mostly zeros can get up to 8
+#define FOLLOWING_RATE 0.5f      // of the packets right behind the last part
 #define STREAM_ID_HINT 4.0f      // most evidence for it from the other table
 #define MIN_CHANCE 0.05f         // of being a copy, to be worth adding
 #define MIN_NOISE_MARGIN -20.0f  // with less, the copies are only noise
@@ -92,7 +94,9 @@ struct AtscPsip {
   // of it as fits into a packet.
   int next_bytes;
   float next_prior[PACKET_BITS], next_expected[PACKET_BITS];
-  int finished_copies; // those that first and next no longer count
+  float last_part[PACKET_BITS]; // the packet with the part before it
+  int64_t after_last_part;      // number of the packet behind a copy of that
+  int finished_copies;          // those that first and next no longer count
 
   // The packet with the program association table, for the stream ID that is
   // also in the channel table. Its checksum tells if it is right, so the
@@ -221,6 +225,9 @@ const CommonByte atsc_channel_start[CHANNEL_BYTES - 1] = {
     {0x00, 0xf0}, {0, 0},                                   // source ID
     {0xfc, 0xff},                                           // length, high bits
 };
+// The header of a packet with the next part of a table and nothing else
+static const CommonByte NEXT_PART_START[PACKET_HEADER] = {
+    {0x1f, 0xdf}, {0xfb, 0xff}, {0x10, 0xf0}};
 // The streams: the first is the picture, the others are sound
 static const CommonByte COMMON_PICTURE[] = {{0x02, 0xe6}, {0xe0, 0xf0},
                                             {0, 0},       {0x00, 0x90},
@@ -350,6 +357,20 @@ static float match_common(const SoftPacket *packet, int byte,
     sum += logf(product);
   }
   return sum;
+}
+
+// Whether a packet is the same byte all the way, as those of some stations are
+// that hold nothing. They are all alike, so if one of them were taken for a
+// part of the table, the others would seem to be its copies. Zeros and ones do
+// not count, as the background allows for them.
+static bool is_empty(const SoftPacket *packet) {
+  float sum[8] = {0}, expected[PACKET_BITS];
+  for (int bit = PACKET_HEADER * 8; bit < PACKET_BITS; bit++)
+    sum[bit % 8] += packet->confidence[bit];
+  for (int bit = 0; bit < PACKET_BITS; bit++)
+    expected[bit] = sum[bit % 8] > 0 ? 1 : -1;
+  return match_expected(packet, expected, PACKET_HEADER, PACKET_DATA) >
+         EMPTY_EVIDENCE;
 }
 
 // How a first packet goes on after the start of the table: for each channel the
@@ -649,12 +670,13 @@ static void expect_next_at(const AtscPsip *psip, int start,
   bool pointer = is_after_pointer(psip, start);
   bool filler = start > PACKET_HEADER && !pointer;
   memset(prior, 0, CODEWORD_BITS * sizeof *prior);
-  expect_byte(prior, 0, pointer ? 0x5f : 0x1f, 0xdf, KNOWN_CONFIDENCE);
-  expect_byte(prior, 1, 0xfb, 0xff, KNOWN_CONFIDENCE);
-  expect_byte(prior, 2, filler ? 0x30 : 0x10, 0xf0, KNOWN_CONFIDENCE);
-  if (pointer)
+  expect_common(prior, 0, NEXT_PART_START, COUNT(NEXT_PART_START));
+  if (pointer) {
+    expect_byte(prior, 0, 0x5f, 0xdf, KNOWN_CONFIDENCE);
     expect_byte(prior, 3, (uint8_t)psip->next_bytes, 0xff, KNOWN_CONFIDENCE);
+  }
   if (filler) { // its length, some flags and only ones
+    expect_byte(prior, 2, 0x30, 0xf0, KNOWN_CONFIDENCE);
     expect_byte(prior, 3, (uint8_t)(start - 4), 0xff, KNOWN_CONFIDENCE);
     expect_byte(prior, 4, 0x00, 0xff, GUESS_CONFIDENCE);
     for (int byte = 5; byte < start; byte++)
@@ -701,8 +723,8 @@ static void read_stream_id(AtscReceiver *receiver,
                             .transport_stream_id = stream_id(section)});
 }
 
-// Puts the next bytes of the table in place, if that is what they are.
-static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
+// Puts the next bytes of the table in place. Returns whether they fit there.
+static bool extend_table(AtscReceiver *receiver, const uint8_t *bytes,
                          int count) {
   AtscPsip *psip = receiver->psip;
   int total = psip->table_bytes + count;
@@ -714,29 +736,31 @@ static void extend_table(AtscReceiver *receiver, const uint8_t *bytes,
   if (total > length)
     total = length;
   if (total <= psip->table_bytes || !is_consistent(psip->table, total))
-    return;
+    return false;
   psip->table_bytes = total;
   psip->complete = total == length;
   expect_next(psip);
 
-  if (total < SECTION_HEADER)
-    return;
-  set_station(receiver, read_station(psip->table, total));
+  if (total >= SECTION_HEADER)
+    set_station(receiver, read_station(psip->table, total));
+  return true;
 }
 
-// A repeat of the same table leaves what has been read of it alone.
-static void start_table(AtscReceiver *receiver, const uint8_t *bytes,
+// A repeat of the same table leaves what has been read of it alone. Returns
+// whether it was a new one.
+static bool start_table(AtscReceiver *receiver, const uint8_t *bytes,
                         int count) {
   AtscPsip *psip = receiver->psip;
   int known = count < psip->table_bytes ? count : psip->table_bytes;
   if (known > 0 && (psip->complete || count == psip->first_bytes) &&
       memcmp(bytes, psip->table, (size_t)known) == 0)
-    return;
+    return false;
   if (known > 0)
     psip->finished_copies = 0; // those were of another table
   psip->table_bytes = 0;
-  extend_table(receiver, bytes, count);
+  bool fits = extend_table(receiver, bytes, count);
   psip->first_bytes = count;
+  return fits;
 }
 
 static int payload_start(const uint8_t packet[PACKET_DATA]) {
@@ -748,8 +772,18 @@ static int packet_address(const uint8_t packet[PACKET_DATA]) {
   return (packet[0] & 0x1f) << 8 | packet[1];
 }
 
+// What to expect of more copies of a packet that has been read.
+static void expect_last_part(AtscPsip *psip,
+                             const uint8_t packet[PACKET_DATA]) {
+  for (int bit = 0; bit < PACKET_BITS; bit++)
+    psip->last_part[bit] =
+        bit_at(packet, bit) ? KNOWN_CONFIDENCE : -KNOWN_CONFIDENCE;
+  memset(psip->last_part + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
+}
+
 static void read_packet(AtscReceiver *receiver,
                         const uint8_t packet[PACKET_DATA]) {
+  AtscPsip *psip = receiver->psip;
   if (packet_address(packet) == PROGRAM_TABLE_PID)
     read_stream_id(receiver, packet);
   if (packet_address(packet) != PSIP_PID || !(packet[2] & 0x10))
@@ -767,12 +801,12 @@ static void read_packet(AtscReceiver *receiver,
   if (next_section > PACKET_DATA)
     return;
 
-  const AtscPsip *psip = receiver->psip;
   int count = next_section - position;
+  bool is_part = false; // one of the table that was still missing
   bool completes = psip->table_bytes + count == section_length(psip->table);
   if (psip->table_bytes > 0 && !psip->complete &&
       (completes || !section_starts))
-    extend_table(receiver, packet + position, count);
+    is_part = extend_table(receiver, packet + position, count);
   // Then the sections that start in this packet.
   while (next_section < PACKET_DATA && packet[next_section] != 0xff) {
     const uint8_t *section = packet + next_section;
@@ -780,9 +814,11 @@ static void read_packet(AtscReceiver *receiver,
     if (count >= 3 && count > section_length(section))
       count = section_length(section);
     if (section[0] == CHANNEL_TABLE_ID && is_consistent(section, count))
-      start_table(receiver, section, count);
+      is_part |= start_table(receiver, section, count);
     next_section += count;
   }
+  if (is_part)
+    expect_last_part(psip, packet);
 }
 
 // --- Damaged packets ---
@@ -1222,9 +1258,10 @@ static bool look_for_first(AtscReceiver *receiver,
 }
 
 // Where in this packet the rest of the table most likely starts, or 0 if it
-// does not, and the evidence for it.
+// does not, and the evidence for it. If it follows right behind the last part,
+// the address is enough: another table cannot start before this one ends.
 static int find_start(const AtscPsip *psip, const SoftPacket *packet,
-                      float *best_evidence) {
+                      bool follows, float *best_evidence) {
   enum { QUICK_BYTES = 32 };
   const CombinedPacket *next = &psip->next;
   int best_start = 0;
@@ -1249,17 +1286,32 @@ static int find_start(const AtscPsip *psip, const SoftPacket *packet,
       best_start = start;
     }
   }
+  if (!follows)
+    return best_start;
+  float address =
+      match_common(packet, 0, NEXT_PART_START, COUNT(NEXT_PART_START));
+  if (best_start == 0 || address > *best_evidence) {
+    *best_evidence = address;
+    best_start = PACKET_HEADER;
+  }
+  *best_evidence += logf(FOLLOWING_RATE / COPY_RATE);
   return best_start;
+}
+
+// Whether this is another copy of the packet with the last part that was read
+static bool is_last_part(const AtscPsip *psip, const SoftPacket *packet) {
+  float evidence = match_expected(packet, psip->last_part, 0, PACKET_DATA);
+  return chance_of_copy(evidence, COPY_RATE) > 0.5f;
 }
 
 // Returns whether the next part of the table is in this packet.
 static bool look_for_next(AtscReceiver *receiver,
                           const int8_t weights[CODEWORD_BITS],
-                          const SoftPacket *packet) {
+                          const SoftPacket *packet, bool follows) {
   AtscPsip *psip = receiver->psip;
   CombinedPacket *next = &psip->next;
   float evidence;
-  int start = find_start(psip, packet, &evidence);
+  int start = find_start(psip, packet, follows, &evidence);
   if (chance_of_copy(evidence, COPY_RATE) < MIN_CHANCE)
     return false;
   if (start != next->start) {
@@ -1364,7 +1416,7 @@ static bool read_channels(AtscReceiver *receiver, int64_t number,
 
 static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
                                 const int8_t weights[CODEWORD_BITS]) {
-  const AtscPsip *psip = receiver->psip;
+  AtscPsip *psip = receiver->psip;
   SoftPacket packet;
   for (int bit = 0; bit < CODEWORD_BITS; bit++)
     packet.confidence[bit] = psip->confidence_of[weights[bit] + 128];
@@ -1377,11 +1429,17 @@ static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
       atsc_id_reader_add(psip->id_reader, number, packet.confidence, table))
     read_packet(receiver, table);
   atsc_weigh_background(packet.confidence, FILLER_SHARE, packet.background);
+  if (is_empty(&packet))
+    return;
   if (!receiver->station.id_known &&
       look_for_program_table(receiver, weights, &packet))
     return;
+  bool follows = number == psip->after_last_part;
+  if (psip->next_bytes > 0 && is_last_part(psip, &packet))
+    psip->after_last_part = number + 1;
   if (look_for_first(receiver, weights, &packet) ||
-      (psip->next_bytes > 0 && look_for_next(receiver, weights, &packet)))
+      (psip->next_bytes > 0 &&
+       look_for_next(receiver, weights, &packet, follows)))
     report_progress(receiver);
 }
 
