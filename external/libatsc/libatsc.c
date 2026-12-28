@@ -55,7 +55,8 @@ AtscReceiver *atsc_create(double sample_rate, AtscOutputFn output, void *user) {
   // Capacity covers scheduling delays: 0.03 to 0.2 s per queue.
   if (!atsc_queue_init(&receiver->iq, 64, 1, sizeof(IqBlock)) ||
       !atsc_queue_init(&receiver->symbols, 512, 16, sizeof(SymbolSegment)) ||
-      !atsc_queue_init(&receiver->soft, 512, 32, sizeof(SoftSegment)) ||
+      !atsc_queue_init(&receiver->soft_segments, 512, 32,
+                       sizeof(SoftSegment)) ||
       !atsc_queue_init(&receiver->packets, 1024, 1, sizeof(PsipPacket)) ||
       !(receiver->front_end = atsc_frontend_create(receiver)) ||
       !(receiver->equalizer = atsc_equalizer_create(receiver)) ||
@@ -68,9 +69,9 @@ AtscReceiver *atsc_create(double sample_rate, AtscOutputFn output, void *user) {
 }
 
 static void submit_block(AtscReceiver *receiver) {
-  if (receiver->filling && receiver->filling->count > 0)
+  if (receiver->current_block && receiver->current_block->count > 0)
     atsc_queue_end_write(&receiver->iq);
-  receiver->filling = NULL;
+  receiver->current_block = NULL;
 }
 
 bool atsc_push(AtscReceiver *receiver, const float complex *samples,
@@ -78,21 +79,21 @@ bool atsc_push(AtscReceiver *receiver, const float complex *samples,
   while (count > 0) {
     if (receiver->finished || atomic_load(&receiver->stop))
       return false;
-    if (!receiver->filling) {
-      receiver->filling = atsc_queue_begin_write(&receiver->iq);
-      receiver->filling->count = 0;
-      receiver->filling->restart = receiver->gap;
+    if (!receiver->current_block) {
+      receiver->current_block = atsc_queue_begin_write(&receiver->iq);
+      receiver->current_block->count = 0;
+      receiver->current_block->restart = receiver->gap;
       receiver->gap = false;
     }
-    size_t part = (size_t)(IQ_BLOCK - receiver->filling->count);
+    size_t part = (size_t)(IQ_BLOCK - receiver->current_block->count);
     if (part > count)
       part = count;
-    memcpy(receiver->filling->iq + receiver->filling->count, samples,
-           part * sizeof *samples);
-    receiver->filling->count += (int)part;
+    memcpy(receiver->current_block->iq + receiver->current_block->count,
+           samples, part * sizeof *samples);
+    receiver->current_block->count += (int)part;
     samples += part;
     count -= part;
-    if (receiver->filling->count == IQ_BLOCK)
+    if (receiver->current_block->count == IQ_BLOCK)
       submit_block(receiver);
   }
   return !atomic_load(&receiver->stop);
@@ -119,10 +120,11 @@ bool atsc_finish(AtscReceiver *receiver) {
 void atsc_get_status(AtscReceiver *receiver, AtscStatus *status) {
   AtscStats *stats = &receiver->stats;
   *status = (AtscStatus){
-      .state = !atomic_load(&stats->front_locked)   ? ATSC_STATE_SEARCHING
+      .state = !atomic_load(&stats->segment_locked) ? ATSC_STATE_SEARCHING
                : !atomic_load(&stats->field_locked) ? ATSC_STATE_SEGMENT
-               : atomic_load(&stats->too_weak)      ? ATSC_STATE_WEAK
-                                                    : ATSC_STATE_LOCKED,
+               : atomic_load(&stats->below_video_threshold)
+                   ? ATSC_STATE_BELOW_VIDEO_THRESHOLD
+                   : ATSC_STATE_LOCKED,
       .mer_db = atomic_load(&stats->mer_db),
       .carrier_hz = atomic_load(&stats->carrier_hz),
       .clock_ppm = atomic_load(&stats->clock_ppm),
@@ -131,7 +133,7 @@ void atsc_get_status(AtscReceiver *receiver, AtscStatus *status) {
       .bad_packets = atomic_load(&stats->bad_packets),
       .decoded_bits = atomic_load(&stats->decoded_bits),
       .corrected_bits = atomic_load(&stats->corrected_bits),
-      .relocks = atomic_load(&stats->relocks),
+      .lock_losses = atomic_load(&stats->lock_losses),
       .psip_copies = atomic_load(&stats->psip_copies),
       .psip_confidence = atomic_load(&stats->psip_confidence),
   };
@@ -146,8 +148,9 @@ const char *atsc_state_text(AtscState state) {
     return "Searching for signal";
   case ATSC_STATE_SEGMENT:
     return "Segment sync found, waiting for field sync";
-  case ATSC_STATE_WEAK:
-    return "Signal is below the threshold for video";
+  case ATSC_STATE_BELOW_VIDEO_THRESHOLD:
+    return "Signal is below the video decode threshold, switching to weak "
+           "signal PSIP recovery";
   case ATSC_STATE_LOCKED:
     return "Locked";
   }
@@ -168,7 +171,7 @@ void atsc_destroy(AtscReceiver *receiver) {
   pthread_mutex_destroy(&receiver->station_lock);
   atsc_queue_free(&receiver->iq);
   atsc_queue_free(&receiver->symbols);
-  atsc_queue_free(&receiver->soft);
+  atsc_queue_free(&receiver->soft_segments);
   atsc_queue_free(&receiver->packets);
   free(receiver);
 }

@@ -28,10 +28,14 @@ typedef struct AtscReceiver AtscReceiver;
 typedef bool (*AtscOutputFn)(const uint8_t *packets, size_t bytes, void *user);
 
 typedef enum {
-  ATSC_STATE_SEARCHING, ///< Looking for the pilot and segment sync
-  ATSC_STATE_SEGMENT,   ///< Segment sync found, waiting for field sync
-  ATSC_STATE_WEAK,      ///< In sync, but hardly any packet can be repaired
-  ATSC_STATE_LOCKED     ///< Decoding
+  /// Looking for the pilot and segment sync
+  ATSC_STATE_SEARCHING,
+  /// Segment sync found, waiting for field sync
+  ATSC_STATE_SEGMENT,
+  /// In sync, but hardly any good packets
+  ATSC_STATE_BELOW_VIDEO_THRESHOLD,
+  /// Decoding
+  ATSC_STATE_LOCKED
 } AtscState;
 
 /// A channel as the viewer knows it, such as 8.1 KSBW.
@@ -63,7 +67,7 @@ typedef struct {
   uint64_t bad_packets;       ///< Had more errors than can be corrected
   uint64_t decoded_bits;      ///< In packets that came out right
   uint64_t corrected_bits;    ///< Of those, wrong before error correction
-  uint64_t relocks;           ///< Times decoding was lost after having locked
+  uint64_t lock_losses;       ///< Times the lock was lost
   // On a weak signal, until all channels are decoded
   int psip_copies;       ///< Damaged copies of the channel data, found so far
   float psip_confidence; ///< How much of that data is known, from 0 to 1
@@ -78,7 +82,7 @@ const char *atsc_rate_error(double sample_rate);
  * @param sample_rate Input rate in Hz; no need to resample beforehand.
  * @param output Receives the transport stream. Packets that could not be
  * corrected are included, with their transport_error_indicator set, except
- * while the signal is too weak (ATSC_STATE_WEAK).
+ * while the signal is too weak (ATSC_STATE_BELOW_VIDEO_THRESHOLD).
  * @param user Passed to output.
  * @return NULL on an unusable rate or lack of memory.
  */

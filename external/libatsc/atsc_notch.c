@@ -29,7 +29,7 @@ enum {
 
   // Measuring the exact frequency, then keeping it
   MEASURE_BLOCKS = 1024,
-  STEER_BLOCKS = 512
+  TRACK_BLOCKS = 512
 };
 #define PEAK_RATIO 4.0f // over the median; weaker ones do no harm
 #define EDGE_HZ 2.8e6   // the next channel's pilot is not far beyond
@@ -37,17 +37,17 @@ enum {
 #define NOTCH_HALF_WIDTH_HZ 30.0
 
 typedef struct {
-  double step;                        // radians per sample
-  float wave_i[BLOCK], wave_q[BLOCK]; // one block of it, unit size
-  float complex turn, phase;          // per block; at the start of the next one
+  double frequency;                 // radians per sample
+  float nco_i[BLOCK], nco_q[BLOCK]; // one block of it, unit size
+  float complex rotation, phase;    // per block; at the start of the next one
   float complex level, last_level;
   int measured, count; // blocks: before and after removal started
-  float complex seen[MEASURE_BLOCKS];
+  float complex correlations[MEASURE_BLOCKS];
 } Spur;
 
 struct AtscNotch {
   double sample_rate;
-  float follow; // how fast the level follows, per block
+  float tracking_rate; // of the level, per block
   Spur spurs[MAX_SPURS];
   int spur_count;
 
@@ -63,7 +63,8 @@ AtscNotch *atsc_notch_create(double sample_rate) {
   if (!notch)
     return NULL;
   notch->sample_rate = sample_rate;
-  notch->follow = (float)(2 * M_PI * NOTCH_HALF_WIDTH_HZ * BLOCK / sample_rate);
+  notch->tracking_rate =
+      (float)(2 * M_PI * NOTCH_HALF_WIDTH_HZ * BLOCK / sample_rate);
   notch->fft = fft_create_plan(FFT_SIZE, notch->fft_in, notch->fft_out,
                                LIQUID_FFT_FORWARD, 0);
   notch->fine_fft = fft_create_plan(MEASURE_BLOCKS, notch->fine_in,
@@ -89,13 +90,13 @@ void atsc_notch_reset(AtscNotch *notch) {
 
 // --- Removal ---
 
-static void set_frequency(Spur *spur, double step) {
-  spur->step = step;
+static void set_frequency(Spur *spur, double frequency) {
+  spur->frequency = frequency;
   for (int n = 0; n < BLOCK; n++) {
-    spur->wave_i[n] = (float)cos(step * n);
-    spur->wave_q[n] = (float)sin(step * n);
+    spur->nco_i[n] = (float)cos(frequency * n);
+    spur->nco_q[n] = (float)sin(frequency * n);
   }
-  spur->turn = (float complex)cexp(I * step * BLOCK);
+  spur->rotation = (float complex)cexp(I * frequency * BLOCK);
 }
 
 // The detector knows the frequency to about 1 kHz; find the rest from how the
@@ -103,65 +104,68 @@ static void set_frequency(Spur *spur, double step) {
 static void measure_frequency(AtscNotch *notch, Spur *spur) {
   for (int n = 0; n < MEASURE_BLOCKS; n++)
     notch->fine_in[n] =
-        spur->seen[n] * notch->window[n * (FFT_SIZE / MEASURE_BLOCKS)];
+        spur->correlations[n] * notch->window[n * (FFT_SIZE / MEASURE_BLOCKS)];
   fft_execute(notch->fine_fft);
-  int best = 0;
+  int peak_bin = 0;
   for (int candidate = 1; candidate < MEASURE_BLOCKS; candidate++)
-    if (cabsf(notch->fine_out[candidate]) > cabsf(notch->fine_out[best]))
-      best = candidate;
+    if (cabsf(notch->fine_out[candidate]) > cabsf(notch->fine_out[peak_bin]))
+      peak_bin = candidate;
   float left =
-      cabsf(notch->fine_out[(best + MEASURE_BLOCKS - 1) % MEASURE_BLOCKS]);
-  float right = cabsf(notch->fine_out[(best + 1) % MEASURE_BLOCKS]);
-  float middle = cabsf(notch->fine_out[best]);
-  float bin = (float)best +
+      cabsf(notch->fine_out[(peak_bin + MEASURE_BLOCKS - 1) % MEASURE_BLOCKS]);
+  float right = cabsf(notch->fine_out[(peak_bin + 1) % MEASURE_BLOCKS]);
+  float middle = cabsf(notch->fine_out[peak_bin]);
+  float bin = (float)peak_bin +
               0.5f * (right - left) / (2 * middle - left - right + 1e-20f);
-  if (best > MEASURE_BLOCKS / 2)
+  if (peak_bin > MEASURE_BLOCKS / 2)
     bin -= MEASURE_BLOCKS;
-  set_frequency(spur, spur->step + 2 * M_PI * bin / MEASURE_BLOCKS / BLOCK);
+  set_frequency(spur,
+                spur->frequency + 2 * M_PI * bin / MEASURE_BLOCKS / BLOCK);
 }
 
 // Returns false once the spur is gone.
-static bool subtract(AtscNotch *notch, Spur *spur, float *i, float *q) {
+static bool cancel_spur(AtscNotch *notch, Spur *spur, float *i, float *q) {
   float real = 0, imaginary = 0;
   for (int n = 0; n < BLOCK; n++) {
-    real += i[n] * spur->wave_i[n] + q[n] * spur->wave_q[n];
-    imaginary += q[n] * spur->wave_i[n] - i[n] * spur->wave_q[n];
+    real += i[n] * spur->nco_i[n] + q[n] * spur->nco_q[n];
+    imaginary += q[n] * spur->nco_i[n] - i[n] * spur->nco_q[n];
   }
-  float complex now = (real + I * imaginary) / BLOCK * conjf(spur->phase);
+  float complex correlation =
+      (real + I * imaginary) / BLOCK * conjf(spur->phase);
   float complex phase = spur->phase;
-  spur->phase *= spur->turn;
+  spur->phase *= spur->rotation;
   spur->phase /= cabsf(spur->phase);
 
   if (spur->measured < MEASURE_BLOCKS) {
-    spur->seen[spur->measured++] = now;
+    spur->correlations[spur->measured++] = correlation;
     if (spur->measured == MEASURE_BLOCKS)
       measure_frequency(notch, spur);
     return true;
   }
 
   spur->count++;
-  spur->level +=
-      fmaxf(notch->follow, 1.0f / (float)spur->count) * (now - spur->level);
+  spur->level += fmaxf(notch->tracking_rate, 1.0f / (float)spur->count) *
+                 (correlation - spur->level);
   float spur_i = crealf(spur->level * phase),
         spur_q = cimagf(spur->level * phase);
   float power = 0;
   for (int n = 0; n < BLOCK; n++) {
     power += i[n] * i[n] + q[n] * q[n];
-    i[n] -= spur_i * spur->wave_i[n] - spur_q * spur->wave_q[n];
-    q[n] -= spur_i * spur->wave_q[n] + spur_q * spur->wave_i[n];
+    i[n] -= spur_i * spur->nco_i[n] - spur_q * spur->nco_q[n];
+    q[n] -= spur_i * spur->nco_q[n] + spur_q * spur->nco_i[n];
   }
-  if (spur->count % STEER_BLOCKS)
+  if (spur->count % TRACK_BLOCKS)
     return true;
 
   // If the level keeps turning, the frequency is off by that much.
-  if (spur->count > STEER_BLOCKS)
-    set_frequency(spur, spur->step +
+  if (spur->count > TRACK_BLOCKS)
+    set_frequency(spur, spur->frequency +
                             0.5 * cargf(spur->level * conjf(spur->last_level)) /
-                                STEER_BLOCKS / BLOCK);
+                                TRACK_BLOCKS / BLOCK);
   spur->last_level = spur->level;
-  // Data alone would give a level of about follow / 2 of its share.
+  // Data alone would give a level of about half the tracking rate, of its
+  // share.
   float level = crealf(spur->level * conjf(spur->level));
-  return level > 2.0f * notch->follow * power / BLOCK / BLOCK;
+  return level > 2.0f * notch->tracking_rate * power / BLOCK / BLOCK;
 }
 
 // --- Detection ---
@@ -176,7 +180,7 @@ float atsc_median(float *values, int count) {
   return values[count / 2];
 }
 
-static float median_around(const float *power, int bin) {
+static float noise_floor_at(const float *power, int bin) {
   float near[2 * NEIGHBOURS];
   int count = 0;
   for (int distance = 2; distance <= NEIGHBOURS; distance++) {
@@ -191,23 +195,23 @@ static void find_spurs(AtscNotch *notch, double pilot_hz) {
   const double bin_hz = notch->sample_rate / FFT_SIZE;
   const int edge = (int)(EDGE_HZ / bin_hz);
   while (notch->spur_count < MAX_SPURS) {
-    int best = 0;
+    int peak_bin = 0;
     bool found = false;
-    float best_ratio = PEAK_RATIO;
+    float peak_ratio = PEAK_RATIO;
     for (int bin = -edge; bin <= edge; bin++) {
       int index = (bin + FFT_SIZE) % FFT_SIZE;
       if (power[index] < power[(index + 1) % FFT_SIZE] ||
           power[index] < power[(index + FFT_SIZE - 1) % FFT_SIZE] ||
           fabs(bin * bin_hz - pilot_hz) < PILOT_GUARD_HZ)
         continue;
-      bool taken = false;
+      bool tracked = false;
       for (int other = 0; other < notch->spur_count; other++)
-        taken |=
-            fabs(notch->spurs[other].step * FFT_SIZE / (2 * M_PI) - bin) < 3;
-      if (taken || power[index] < best_ratio * median_around(power, index))
+        tracked |= fabs(notch->spurs[other].frequency * FFT_SIZE / (2 * M_PI) -
+                        bin) < 3;
+      if (tracked || power[index] < peak_ratio * noise_floor_at(power, index))
         continue;
-      best_ratio = power[index] / (median_around(power, index) + 1e-30f);
-      best = bin;
+      peak_ratio = power[index] / (noise_floor_at(power, index) + 1e-30f);
+      peak_bin = bin;
       found = true;
     }
     if (!found)
@@ -215,12 +219,12 @@ static void find_spurs(AtscNotch *notch, double pilot_hz) {
     Spur *spur = &notch->spurs[notch->spur_count++];
     memset(spur, 0, sizeof *spur);
     spur->phase = 1;
-    set_frequency(spur, 2 * M_PI * best / FFT_SIZE);
+    set_frequency(spur, 2 * M_PI * peak_bin / FFT_SIZE);
   }
 }
 
-static void watch(AtscNotch *notch, const float *i, const float *q,
-                  double pilot_hz) {
+static void update_spectrum(AtscNotch *notch, const float *i, const float *q,
+                            double pilot_hz) {
   if (notch->position < FFT_SIZE)
     for (int n = 0; n < BLOCK; n++)
       notch->fft_in[notch->position + n] =
@@ -250,9 +254,9 @@ void atsc_notch_run(AtscNotch *notch, float complex *iq, int count,
       q[n] = cimagf(iq[n]);
     }
     for (int index = 0; index < notch->spur_count; index++)
-      if (!subtract(notch, &notch->spurs[index], i, q))
+      if (!cancel_spur(notch, &notch->spurs[index], i, q))
         notch->spurs[index--] = notch->spurs[--notch->spur_count];
-    watch(notch, i, q, pilot_hz);
+    update_spectrum(notch, i, q, pilot_hz);
     if (notch->spur_count > 0)
       for (int n = 0; n < BLOCK; n++)
         iq[n] = i[n] + I * q[n];

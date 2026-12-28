@@ -83,10 +83,10 @@ void atsc_tables_init(void);
 // Reed-Solomon (207,187): corrects up to 10 bytes in place. Returns the number
 // of corrected bits, or -1 if the codeword is uncorrectable.
 int atsc_rs_decode(uint8_t codeword[SEGMENT_BYTES]);
-// Finds the codeword that fits best, given the evidence for each bit: how much
+// Finds the codeword that fits best, given the LLR of each bit: how much
 // likelier it is a 1 than a 0, as a logarithm. Nearly always finds one, whether
 // it is right or not.
-void atsc_rs_decode_soft(const float evidence[CODEWORD_BITS],
+void atsc_rs_decode_soft(const float llr[CODEWORD_BITS],
                          uint8_t codeword[SEGMENT_BYTES]);
 void atsc_rs_parity(const uint8_t data[PACKET_DATA],
                     uint8_t parity[PARITY_BYTES]);
@@ -103,27 +103,28 @@ enum {
   TRELLIS_WINDOW = TRELLIS_PERIOD + 2 * TRELLIS_WARMUP
 };
 typedef struct {
-  float soft[TRELLIS_WINDOW][TRELLIS_CODERS];
+  float soft_symbols[TRELLIS_WINDOW][TRELLIS_CODERS];
   // Cost of the low bit of the dibit being 0 or 1: large for the value that is
   // known to be wrong, otherwise 0.
-  float bias[TRELLIS_WINDOW][2][TRELLIS_CODERS];
-  float noise[TRELLIS_WINDOW]; // its power, for atsc_trellis_weigh()
+  float known_bit_cost[TRELLIS_WINDOW][2][TRELLIS_CODERS];
+  float noise[TRELLIS_WINDOW]; // its power, for atsc_trellis_decode_soft()
   uint8_t dibits[TRELLIS_PERIOD][TRELLIS_CODERS]; // result
   float levels[TRELLIS_PERIOD][TRELLIS_CODERS];   // the same as symbols
-  // Result of atsc_trellis_weigh(): both bits of each dibit, low bit first. The
-  // logarithm of how much likelier a 1 is than a 0, times WEIGHT_SCALE.
-  int8_t weights[TRELLIS_PERIOD][2][TRELLIS_CODERS];
+  // Result of atsc_trellis_decode_soft(): the LLRs of both bits of each dibit,
+  // low bit first, times LLR_SCALE.
+  int8_t bit_llrs[TRELLIS_PERIOD][2][TRELLIS_CODERS];
 
-  int32_t came_from[TRELLIS_WINDOW][4][TRELLIS_CODERS];
+  // Which of the two states before it the best path to each state came from
+  int32_t traceback[TRELLIS_WINDOW][4][TRELLIS_CODERS];
   // How likely each level is by the symbol alone, and each state by everything
   // before the symbol: [Z2][Z1 Z0] and [last Z2][state].
-  float likely[TRELLIS_WINDOW][2][4][TRELLIS_CODERS];
-  float before[TRELLIS_WINDOW + 1][2][4][TRELLIS_CODERS];
+  float likelihood[TRELLIS_WINDOW][2][4][TRELLIS_CODERS];
+  float forward[TRELLIS_WINDOW + 1][2][4][TRELLIS_CODERS];
 } TrellisWork;
 void atsc_trellis_decode(TrellisWork *work);
-// The same symbols again, for how sure each bit is. Ignores the bias.
-#define WEIGHT_SCALE 32.0f
-void atsc_trellis_weigh(TrellisWork *work);
+// The same symbols again, for how sure each bit is. Ignores what is known.
+#define LLR_SCALE 32.0f
+void atsc_trellis_decode_soft(TrellisWork *work);
 
 // --- Removal of narrow interference ---
 
@@ -165,7 +166,7 @@ typedef struct {
 typedef struct {
   bool restart; // first data segment after (re)acquiring field sync
   double time;  // when it came, in fields
-  float soft[SEGMENT_DATA];
+  float soft_symbols[SEGMENT_DATA];
   float noise; // its power
 } SoftSegment;
 
@@ -175,16 +176,16 @@ typedef struct {
   uint8_t bytes[PACKET_DATA]; // of an intact one
   // And of a damaged one, see atsc_psip_send_damaged()
   int64_t number;
-  int8_t weights[CODEWORD_BITS];
+  int8_t bit_llrs[CODEWORD_BITS];
 } PsipPacket;
 
 // Written by the stages, read by atsc_get_status().
 typedef struct {
-  atomic_bool front_locked, field_locked, too_weak;
+  atomic_bool segment_locked, field_locked, below_video_threshold;
   atomic_bool likely_weak; // the segment sync was hard to find
   _Atomic float carrier_hz, clock_ppm, mer_db;
   atomic_uint_least64_t good_packets, corrected_packets, bad_packets;
-  atomic_uint_least64_t decoded_bits, corrected_bits, relocks;
+  atomic_uint_least64_t decoded_bits, corrected_bits, lock_losses;
   atomic_int psip_copies;
   _Atomic float psip_confidence;
 } AtscStats;
@@ -203,7 +204,7 @@ struct AtscReceiver {
   AtscStats stats;
   atomic_bool stop; // the output refused data, or the receiver is going away
 
-  AtscQueue iq, symbols, soft, packets;
+  AtscQueue iq, symbols, soft_segments, packets;
   AtscFrontEnd *front_end;
   AtscEqualizer *equalizer;
   AtscFec *fec;
@@ -215,7 +216,7 @@ struct AtscReceiver {
   AtscStation station;
 
   // Used only by the thread that feeds samples.
-  IqBlock *filling;
+  IqBlock *current_block;
   bool gap, finished;
 };
 
@@ -239,11 +240,12 @@ void *atsc_psip_run(void *receiver);
 // Used by the FEC thread to hand over a packet, without its sync byte
 void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]);
 // The same for one that could not be corrected: all of the codeword, with the
-// randomizer taken out of the parity too. Weights as from atsc_trellis_weigh(),
-// but the first bit first. The packets are numbered, also those that are
-// missing after a dropout. After a gap in the input they start again from 0.
+// randomizer taken out of the parity too. The LLRs are as from
+// atsc_trellis_decode_soft(), but the first bit first. The packets are
+// numbered, also those that are missing after a dropout. After a gap in the
+// input they start again from 0.
 void atsc_psip_send_damaged(AtscReceiver *receiver, int64_t number,
-                            const int8_t weights[CODEWORD_BITS]);
+                            const int8_t bit_llrs[CODEWORD_BITS]);
 
 // --- Tables in the transport stream ---
 
@@ -317,16 +319,14 @@ static inline int varying_bit(int index) {
 // varying bits. This has -1 for those and 1 for the others.
 void atsc_init_counter_signs(float signs[COUNTERS][VARYING_BITS]);
 
-// --- Evidence ---
+// --- Log-likelihood ratios ---
 
-// Evidence is always the logarithm of how much likelier one thing is than
-// another, so that of independent observations adds up. For a bit it is about a
-// 1 instead of a 0. The confidence in a bit says the same on a scale from -1,
-// surely a 0, to 1, surely a 1.
-static inline float to_confidence(float evidence) {
-  return tanhf(evidence / 2);
-}
-static inline float to_evidence(float confidence) {
+// A log-likelihood ratio (LLR) is the logarithm of how much likelier one thing
+// is than another, so that those of independent observations add up. For a bit
+// it is about a 1 instead of a 0. The confidence in a bit says the same on a
+// scale from -1, surely a 0, to 1, surely a 1.
+static inline float to_confidence(float llr) { return tanhf(llr / 2); }
+static inline float to_llr(float confidence) {
   return logf((1 + confidence) / (1 - confidence));
 }
 // In what all tables have in common: there are always exceptions.
@@ -337,11 +337,10 @@ static inline float add_logs(float a, float b) {
   return fmaxf(a, b) + log1pf(expf(-fabsf(a - b)));
 }
 
-// The evidence that all bytes before each one are ordinary contents of a
-// packet, and not just random. Some packets hold nothing but filler.
-void atsc_weigh_background(const float confidence[CODEWORD_BITS],
-                           float filler_share,
-                           float background[PACKET_DATA + 1]);
+// The LLR that all bytes before each one are ordinary contents of a packet, and
+// not just random. Some packets hold nothing but filler.
+void atsc_background_llr(const float confidence[CODEWORD_BITS],
+                         float filler_share, float background[PACKET_DATA + 1]);
 
 // --- Station ID from the weakest signals ---
 

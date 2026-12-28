@@ -113,62 +113,62 @@ enum {
 #define LONG_NAME_SHARE 0.2f
 #define LAST_SHARE 0.2f
 #define UNKNOWN_SHARE 0.01f
-#define MIN_CHANCE 1e-4f          // to be worth following
-#define MAX_FILLER_EVIDENCE 10.0f // for a table: any packet can end with filler
-#define MIN_FIT 200.0f            // of the sums to a channel table
-#define MIN_FIT_SHARE 0.8f        // of the best fit so far; it should only grow
-#define MIN_EVIDENCE -100.0f      // that the windows hold what is expected
-#define EVIDENCE_WINDOWS 512.0f   // that this is about
+#define MIN_PROBABILITY 1e-4f // to be worth following
+#define MAX_FILLER_LLR 10.0f  // for a table: any packet can end with filler
+#define MIN_FIT 200.0f        // of the sums to a channel table
+#define MIN_FIT_SHARE 0.8f    // of the best fit so far; it should only grow
+#define MIN_LLR -100.0f       // that the windows hold what is expected
+#define LLR_WINDOWS 512.0f    // that this is about
 // How much of the time a table is late corrects when the next one is due
 #define DUE_GAIN (1.0 / 16)
 #define INTERVAL_GAIN (1.0 / 1024)
-#define VARYING_SCALE 48.0f      // of the stored evidence for varying bits
-#define CERTAIN 50.0f            // evidence
-#define MIN_COUNTER_CHANCE 1e-3f // to be worth adding
+#define VARYING_SCALE 48.0f           // of the stored LLRs of varying bits
+#define CERTAIN 50.0f                 // LLR
+#define MIN_COUNTER_PROBABILITY 1e-3f // to be worth adding
 // For a random start: how often the counter goes up by a certain number, by one
 // more, and by any other
 #define USUAL_STEP_SHARE 0.55f
 #define NEXT_STEP_SHARE 0.35f
 #define OTHER_STEP_SHARE 0.10f
 #define FIRST_TRUST 0.15f    // in counters that are only a guess
-#define MIN_TRIED_SHARE 0.7f // of the best evidence, to be worth refining
+#define MIN_TRIED_SHARE 0.7f // of the best LLR, to be worth refining
 
 // What to expect of a table, and how well its bytes fit
 typedef struct {
   float confidence[LAYOUT_BYTES * 8]; // in each bit; none after the table
-  // The evidence for each piece of a table, by the byte it starts at
+  // The LLR of each piece of a table, by the byte it starts at
   float channel[LAYOUT_BYTES]; // but for the length of its descriptors
   float name[LAYOUT_BYTES];    // the header of a longer one, but for lengths
   float streams[MOST_STREAMS][LAYOUT_BYTES]; // the list, by how many
   float end[LAYOUT_BYTES];
   float number[LAYOUT_BYTES][128];    // each value of a single byte
   float characters[LAYOUT_BYTES + 1]; // that all bytes before can be text
-  // The evidence for all that can follow from each byte on
+  // The LLR of all that can follow from each byte on
   float rest[LAYOUT_BYTES];
-  float chances[LAYOUT_BYTES];      // that a channel or the end is there
-  float expected[LAYOUT_BYTES * 8]; // confidence in each bit
+  float probabilities[LAYOUT_BYTES]; // that a channel or the end is there
+  float expected[LAYOUT_BYTES * 8];  // confidence in each bit
 } Layout;
 
 // The table, if it has one of these lengths, and the packet that follows it
 typedef struct {
   int shortest, longest; // bytes
   int parts;
-  float prior[MOST_PARTS][PACKET_BITS];    // evidence before any copy
+  float prior[MOST_PARTS][PACKET_BITS];    // LLRs before any copy
   float sums[MOST_PARTS][CODEWORD_BITS];   // and from the copies
   float expected[MOST_PARTS][PACKET_BITS]; // the confidence from both
   float seen_at[LOOSE_WINDOW];             // how often it was in each place
   float seen_after[MOST_PARTS - 1][REACH]; // each part, after the one before
   float windows, followed; // how often the same packet followed the table
-  float evidence;          // for it, in the latest windows
+  float llr;               // of it, in the latest windows
   double place;            // in the last window
   float fit;               // of the sums to a channel table
 } Candidate;
 
 // The counters of the copies, as one of the possible solutions has them
 typedef struct {
-  float chances[MOST_COPIES][COUNTERS];
+  float probabilities[MOST_COPIES][COUNTERS];
   float steps[COUNTERS]; // how often it goes up by how much
-  float evidence;
+  float llr;
 } CounterSolution;
 
 typedef struct {
@@ -179,7 +179,7 @@ typedef struct {
 // A packet that a station sends all the time, such as an empty one
 typedef struct {
   float expected[PACKET_BITS]; // confidence in each bit
-  float sums[PACKET_BITS];     // evidence from the packets like it
+  float sums[PACKET_BITS];     // LLRs from the packets like it
   float count, share;          // how many those are, and of all packets
 } UsualPacket;
 
@@ -194,7 +194,8 @@ struct AtscChannelReader {
   float scores[HISTORY]; // how much each bin looks like a table, latest ones
   UsualPacket usual[USUAL_PACKETS];
   int64_t learned_packets;
-  float average_score, average_chance; // of a packet, and that it is no filler
+  float average_score,
+      average_probability; // of a packet, and that it is no filler
   float rows[2][HISTORY];
   int search_step; // the interval to try next, in bins
   Schedule found[TIMINGS], last_found[TIMINGS]; // the clearest of a search
@@ -237,7 +238,7 @@ static int part_header(int part) {
   return part == 0 ? SECTION_START : PACKET_HEADER;
 }
 
-// The evidence that some bits are as expected, where the confidence is small
+// The LLR that some bits are as expected, where the confidence is small
 static float match_expected(const float *restrict expected,
                             const float *restrict confidence) {
   float sum = 0;
@@ -306,17 +307,18 @@ static float match_bytes(const Layout *layout, int byte,
 }
 
 static void expect_byte(Layout *layout, int byte, uint8_t value, uint8_t known,
-                        float chance) {
+                        float probability) {
   for (int bit = 0; bit < 8; bit++)
     if (bit_at(&known, bit))
       layout->expected[byte * 8 + bit] +=
-          bit_at(&value, bit) ? chance : -chance;
+          bit_at(&value, bit) ? probability : -probability;
 }
 
 static void expect_bytes(Layout *layout, int byte, const CommonByte *common,
-                         int count, float chance) {
+                         int count, float probability) {
   for (int k = 0; k < count; k++)
-    expect_byte(layout, byte + k, common[k].value, common[k].known, chance);
+    expect_byte(layout, byte + k, common[k].value, common[k].known,
+                probability);
 }
 
 // How well every piece of a table fits at every byte. The last channel has to
@@ -353,7 +355,7 @@ static void match_pieces(Layout *layout, const Candidate *candidate,
                           match_byte(layout, byte + 1, 0x00, 0xff) +
                           match_byte(layout, 1, (uint8_t)(field >> 8), 0x03) +
                           match_byte(layout, 2, (uint8_t)field, 0xff) +
-                          fminf(filler, MAX_FILLER_EVIDENCE);
+                          fminf(filler, MAX_FILLER_LLR);
   }
 }
 
@@ -372,7 +374,7 @@ static float match_channel(const Layout *layout, int start, ChannelForm form) {
 }
 
 // The language of a stream or a name is nearly always one of these.
-static void expect_language(Layout *layout, int byte, float chance) {
+static void expect_language(Layout *layout, int byte, float probability) {
   static const char LANGUAGES[][4] = {"eng", "spa", "\0\0"};
   enum { COUNT = sizeof LANGUAGES / sizeof *LANGUAGES };
   float likely[COUNT], total = 1; // for any other
@@ -385,77 +387,80 @@ static void expect_language(Layout *layout, int byte, float chance) {
   for (int k = 0; k < COUNT; k++)
     for (int n = 0; n < 3; n++)
       expect_byte(layout, byte + n, (uint8_t)LANGUAGES[k][n], 0xff,
-                  chance * likely[k] / total);
+                  probability * likely[k] / total);
 }
 
 // Expects some bits of a byte to be like those of another, as far as that is
 // known.
 static void expect_same(Layout *layout, int byte, int other, uint8_t which,
-                        float chance) {
+                        float probability) {
   for (int bit = 0; bit < 8; bit++)
     if (bit_at(&which, bit))
       layout->expected[byte * 8 + bit] +=
-          chance * layout->confidence[other * 8 + bit];
+          probability * layout->confidence[other * 8 + bit];
 }
 
-// The addresses of the streams of a channel follow from each other: the clock
-// comes with the picture, and most stations count up from there.
+// The PIDs of the streams of a channel follow from each other: the clock (PCR)
+// comes with the video, and most stations count up from there.
 static void expect_streams(Layout *layout, int byte, int streams,
-                           float chance) {
-  enum { ADDRESS = 1, LANGUAGE = 3 }; // in the entry of a stream
+                           float probability) {
+  enum { PID = 1, LANGUAGE = 3 }; // in the entry of a stream
   CommonByte list[MOST_STREAM_LIST];
-  const int clock = byte + 2, picture = byte + STREAM_LIST_START + ADDRESS;
-  expect_bytes(layout, byte, list, atsc_common_streams(streams, list), chance);
-  expect_same(layout, clock, picture, 0x0f, 0.9f * chance);
-  expect_same(layout, picture, clock, 0x0f, 0.9f * chance);
-  expect_same(layout, clock + 1, picture + 1, 0xff, 0.9f * chance);
-  expect_same(layout, picture + 1, clock + 1, 0xff, 0.9f * chance);
+  const int pcr_pid = byte + 2, video_pid = byte + STREAM_LIST_START + PID;
+  expect_bytes(layout, byte, list, atsc_common_streams(streams, list),
+               probability);
+  expect_same(layout, pcr_pid, video_pid, 0x0f, 0.9f * probability);
+  expect_same(layout, video_pid, pcr_pid, 0x0f, 0.9f * probability);
+  expect_same(layout, pcr_pid + 1, video_pid + 1, 0xff, 0.9f * probability);
+  expect_same(layout, video_pid + 1, pcr_pid + 1, 0xff, 0.9f * probability);
   for (int stream = 0; stream < streams; stream++) {
     const int entry = byte + STREAM_LIST_START + stream * STREAM_BYTES;
-    expect_language(layout, entry + LANGUAGE, chance);
+    expect_language(layout, entry + LANGUAGE, probability);
     if (stream == 0)
       continue;
-    expect_same(layout, entry + ADDRESS, picture, 0x0f, 0.45f * chance);
-    expect_same(layout, entry + ADDRESS + 1, picture + 1, 0xf0, 0.45f * chance);
-    expect_byte(layout, entry + ADDRESS + 1, (uint8_t)(3 + stream), 0x0f,
-                0.8f * chance);
+    expect_same(layout, entry + PID, video_pid, 0x0f, 0.45f * probability);
+    expect_same(layout, entry + PID + 1, video_pid + 1, 0xf0,
+                0.45f * probability);
+    expect_byte(layout, entry + PID + 1, (uint8_t)(3 + stream), 0x0f,
+                0.8f * probability);
   }
 }
 
 static void expect_channel(Layout *layout, int start, ChannelForm form,
                            const CommonByte channel[CHANNEL_BYTES - 1],
-                           float chance) {
+                           float probability) {
   int byte = start + CHANNEL_BYTES;
-  expect_bytes(layout, start, channel, CHANNEL_BYTES - 1, chance);
-  expect_byte(layout, byte - 1, (uint8_t)descriptor_bytes(form), 0xff, chance);
+  expect_bytes(layout, start, channel, CHANNEL_BYTES - 1, probability);
+  expect_byte(layout, byte - 1, (uint8_t)descriptor_bytes(form), 0xff,
+              probability);
   if (form.characters > 0) {
     const int text = byte + NAME_HEADER;
-    expect_bytes(layout, byte, COMMON_NAME, NAME_HEADER, chance);
+    expect_bytes(layout, byte, COMMON_NAME, NAME_HEADER, probability);
     expect_byte(layout, byte + 1, (uint8_t)(name_bytes(form) - 2), 0x3f,
-                chance);
-    expect_language(layout, byte + 3, chance);
-    expect_byte(layout, text - 1, (uint8_t)form.characters, 0x3f, chance);
+                probability);
+    expect_language(layout, byte + 3, probability);
+    expect_byte(layout, text - 1, (uint8_t)form.characters, 0x3f, probability);
     for (int k = 0; k < form.characters; k++)
-      expect_byte(layout, text + k, 0x00, 0x80, chance);
+      expect_byte(layout, text + k, 0x00, 0x80, probability);
     byte = text + form.characters;
   }
-  expect_streams(layout, byte, form.streams, chance);
+  expect_streams(layout, byte, form.streams, probability);
 }
 
 static void expect_end(Layout *layout, const Candidate *candidate, int byte,
-                       float chance) {
+                       float probability) {
   const int length = byte + TABLE_END, field = length - 3;
-  expect_byte(layout, 1, (uint8_t)(field >> 8), 0x03, chance);
-  expect_byte(layout, 2, (uint8_t)field, 0xff, chance);
-  expect_byte(layout, byte, 0xfc, 0xff, chance);
-  expect_byte(layout, byte + 1, 0x00, 0xff, chance);
+  expect_byte(layout, 1, (uint8_t)(field >> 8), 0x03, probability);
+  expect_byte(layout, 2, (uint8_t)field, 0xff, probability);
+  expect_byte(layout, byte, 0xfc, 0xff, probability);
+  expect_byte(layout, byte + 1, 0x00, 0xff, probability);
   for (int rest = length; rest < part_start(candidate->parts); rest++)
-    expect_byte(layout, rest, 0xff, 0xff, chance);
+    expect_byte(layout, rest, 0xff, 0xff, probability);
 }
 
 // Goes through all ways to divide the table into channels, given the sums of a
 // candidate. Leaves in the layout what to expect of the table then, and returns
-// the evidence that it is a channel table.
+// the LLR that it is a channel table.
 static float find_layout(Layout *layout, const Candidate *candidate,
                          int stream_id) {
   CommonByte start[SECTION_HEADER], channel[CHANNEL_BYTES - 1];
@@ -498,24 +503,26 @@ static float find_layout(Layout *layout, const Candidate *candidate,
 
   // And back, to see how likely each way is
   expect_bytes(layout, 0, start, SECTION_HEADER, 1);
-  layout->chances[SECTION_HEADER] = 1;
+  layout->probabilities[SECTION_HEADER] = 1;
   for (int byte = SECTION_HEADER; byte < MOST_TABLE_BYTES; byte++) {
-    const float here = layout->chances[byte], all = layout->rest[byte];
-    if (here < MIN_CHANCE)
+    const float start_probability = layout->probabilities[byte],
+                all = layout->rest[byte];
+    if (start_probability < MIN_PROBABILITY)
       continue;
     if (byte > SECTION_HEADER && layout->end[byte] > -INFINITY)
       expect_end(layout, candidate, byte,
-                 here * LAST_SHARE * expf(layout->end[byte] - all));
+                 start_probability * LAST_SHARE *
+                     expf(layout->end[byte] - all));
     for (int index = 0; index < CHANNEL_FORMS; index++) {
       const ChannelForm form = channel_form(index);
       const int next = byte + channel_bytes(form);
-      float chance =
-          here * form_share(form) *
+      float probability =
+          start_probability * form_share(form) *
           expf(match_channel(layout, byte, form) + layout->rest[next] - all);
-      if (chance < MIN_CHANCE)
+      if (probability < MIN_PROBABILITY)
         continue;
-      expect_channel(layout, byte, form, channel, chance);
-      layout->chances[next] += chance;
+      expect_channel(layout, byte, form, channel, probability);
+      layout->probabilities[next] += probability;
     }
   }
   // Some bits are expected for more than one reason.
@@ -531,11 +538,10 @@ static void expect_header(float *prior, int part) {
   static const CommonByte NEXT_START[PACKET_HEADER] = {
       {0x1f, 0xdf}, {0xfb, 0xff}, {0x10, 0xf0}};
   const CommonByte *header = part == 0 ? atsc_channel_table_start : NEXT_START;
-  const float evidence = to_evidence(KNOWN_CONFIDENCE);
+  const float llr = to_llr(KNOWN_CONFIDENCE);
   for (int bit = 0; bit < part_header(part) * 8; bit++)
     if (bit_at(&header[bit / 8].known, bit % 8))
-      prior[bit] =
-          bit_at(&header[bit / 8].value, bit % 8) ? evidence : -evidence;
+      prior[bit] = bit_at(&header[bit / 8].value, bit % 8) ? llr : -llr;
 }
 
 static void update_expected(Candidate *candidate) {
@@ -575,7 +581,7 @@ static void begin_candidate(Candidate *candidate, const float *typical,
                                                    : 0;
       if (byte >= 1 && place >= 0 && place < 10)
         expected = differing >> place & 1 ? 0 : field >> place & 1 ? 1 : -1;
-      prior[bit] = to_evidence(KNOWN_CONFIDENCE * expected);
+      prior[bit] = to_llr(KNOWN_CONFIDENCE * expected);
     }
   }
   for (int place = 0; place < places; place++)
@@ -621,7 +627,7 @@ static void learn_usual_packets(AtscChannelReader *reader) {
   }
 }
 
-// The evidence that it is one of the usual packets. Also learns from it.
+// The LLR that it is one of the usual packets. Also learns from it.
 static float match_usual_packets(AtscChannelReader *reader,
                                  const float confidence[CODEWORD_BITS]) {
   float others = 1, matches[USUAL_PACKETS], sum = FLT_MIN;
@@ -634,10 +640,10 @@ static float match_usual_packets(AtscChannelReader *reader,
     sum += matches[k];
   }
   for (int k = 0; k < USUAL_PACKETS; k++) {
-    const float chance = matches[k] / (1 + sum);
-    reader->usual[k].count += chance;
+    const float probability = matches[k] / (1 + sum);
+    reader->usual[k].count += probability;
     for (int bit = 0; bit < PACKET_BITS; bit++)
-      reader->usual[k].sums[bit] += 2 * chance * confidence[bit];
+      reader->usual[k].sums[bit] += 2 * probability * confidence[bit];
   }
   if (++reader->learned_packets % LEARNING_STEP == 0)
     learn_usual_packets(reader);
@@ -648,7 +654,7 @@ static float match_usual_packets(AtscChannelReader *reader,
 
 // Filler and usual packets look much like the start of a table, but tell
 // nothing about one. So they count as much as others do on average.
-// `background` is the evidence that it is one of those.
+// `background` is the LLR that it is one of those.
 static void score_packet(AtscChannelReader *reader, int64_t packet,
                          const float confidence[CODEWORD_BITS],
                          float background) {
@@ -661,11 +667,13 @@ static void score_packet(AtscChannelReader *reader, int64_t packet,
   const float match =
       match_expected(reader->typical_first, confidence) - background;
   const float score = expf(fminf(match, logf(MAX_SCORE)));
-  const float chance = expf(fminf(-background, 0)); // that it is no filler
+  const float probability = expf(fminf(-background, 0)); // that it is no filler
   reader->average_score += (score - reader->average_score) / SCORE_PACKETS;
-  reader->average_chance += (chance - reader->average_chance) / SCORE_PACKETS;
+  reader->average_probability +=
+      (probability - reader->average_probability) / SCORE_PACKETS;
   reader->scores[packet / BIN_PACKETS % HISTORY] +=
-      score + (1 - chance) * reader->average_score / reader->average_chance;
+      score +
+      (1 - probability) * reader->average_score / reader->average_probability;
 }
 
 // Puts the latest scores in order, less their average, and each with those
@@ -683,12 +691,13 @@ static void order_scores(const AtscChannelReader *reader, int count,
       ordered[bin] += ordered[bin - k];
 }
 
-// Adds up rows of scores by all intervals from their length to one bin more, by
-// adding pairs of rows, then pairs of those, and so on: the fast folding
-// algorithm. The number of rows is a power of two. Returns the one of the two
-// buffers that has the sums. There, each row is for a longer interval.
-static const float *fold_scores(float buffers[2][HISTORY], int rows,
-                                int length) {
+// Folds the scores by all intervals from the length of a row to one bin more,
+// by adding pairs of rows, then pairs of those, and so on: the fast folding
+// algorithm, also made for finding pulsars. The number of rows is a power of
+// two. Returns the one of the two buffers that has the sums. There, each row is
+// for a longer interval.
+static const float *fast_fold_scores(float buffers[2][HISTORY], int rows,
+                                     int length) {
   float *from = buffers[0], *to = buffers[1];
   for (int half = 1; half < rows; half *= 2) {
     for (int first = 0; first < rows; first += 2 * half)
@@ -740,7 +749,7 @@ static void try_intervals(AtscChannelReader *reader, int length, int rows) {
     power += reader->rows[0][bin] * reader->rows[0][bin];
   memset(reader->rows[0] + count, 0,
          (size_t)(folded_rows * length - count) * sizeof(float));
-  const float *sums = fold_scores(reader->rows, folded_rows, length);
+  const float *sums = fast_fold_scores(reader->rows, folded_rows, length);
   for (int row = 0; row < folded_rows; row++) {
     const double interval =
         length * BIN_PACKETS + row * (double)BIN_PACKETS / (folded_rows - 1);
@@ -786,7 +795,7 @@ static void start_adding(AtscChannelReader *reader) {
   reader->best_fit = reader->confidence = 0;
   clear_window(reader);
   memset(reader->readings, 0, sizeof reader->readings);
-  reader->counters.evidence = 0;
+  reader->counters.llr = 0;
   for (int step = 0; step < COUNTERS; step++)
     reader->counters.steps[step] = 1.0f / COUNTERS;
   for (int k = 0; k < CANDIDATES; k++)
@@ -834,39 +843,39 @@ static void search_interval(AtscChannelReader *reader) {
 
 // --- Adding up ---
 
-// The evidence for each part in each place of the window, and what follows from
-// that, by the place of the part before
+// The LLR of each part in each place of the window, and what follows from that,
+// by the place of the part before
 typedef struct {
   float later[MOST_PARTS][MOST_PLACES]; // for a part and all that come after it
   float after[MOST_PARTS][MOST_PLACES]; // for only those after it
-  float chances[MOST_PARTS][MOST_PLACES];
+  float probabilities[MOST_PARTS][MOST_PLACES];
 } PartPlaces;
 
 static int places_of(const AtscChannelReader *reader, int part) {
   return reader->first_places + part * REACH;
 }
 
-static float add_up(const float *values, int count) {
+static float sum_values(const float *values, int count) {
   float sum = 0;
   for (int k = 0; k < count; k++)
     sum += values[k];
   return sum;
 }
 
-// The evidence for each place, from the last part to the first, by all that is
-// known of each part and of how far apart they come. The packet that follows
-// the table does so only sometimes.
-static void weigh_places(const AtscChannelReader *reader,
-                         const Candidate *candidate, int parts,
-                         PartPlaces *places) {
+// The LLR of each place, from the last part to the first, by all that is known
+// of each part and of how far apart they come. The packet that follows the
+// table does so only sometimes.
+static void estimate_places(const AtscChannelReader *reader,
+                            const Candidate *candidate, int parts,
+                            PartPlaces *places) {
   const float followed = candidate->followed / candidate->windows;
   for (int part = parts - 1; part >= 0; part--) {
     const float *seen = candidate->seen_after[part];
     const bool is_last = part == parts - 1;
     const bool is_sure = part + 1 < candidate->parts; // that the next one comes
-    const float total = is_last ? 1 : add_up(seen, REACH);
+    const float total = is_last ? 1 : sum_values(seen, REACH);
     for (int place = 0; place < places_of(reader, part); place++) {
-      float evidence =
+      float llr =
           match_expected(candidate->expected[part], reader->window[place]) -
           reader->background[place];
       float after = 0;
@@ -883,53 +892,52 @@ static void weigh_places(const AtscChannelReader *reader,
             logf(is_sure ? sum : followed * sum + (1 - followed) * expf(-best));
       }
       places->after[part][place] = after;
-      places->later[part][place] = evidence + after;
+      places->later[part][place] = llr + after;
     }
   }
 }
 
-// Then the chances of each place, from the first part on
+// Then the probabilities of each place, from the first part on
 static void find_places(const AtscChannelReader *reader, Candidate *candidate,
                         int parts, PartPlaces *places) {
   const float followed = candidate->followed / candidate->windows;
   float best = -INFINITY, sum = 0;
   const float *later = places->later[0];
-  const float total = add_up(candidate->seen_at, reader->first_places);
+  const float total = sum_values(candidate->seen_at, reader->first_places);
   for (int place = 0; place < reader->first_places; place++)
     best = later[place] > best ? later[place] : best;
   for (int place = 0; place < reader->first_places; place++)
-    sum += places->chances[0][place] =
+    sum += places->probabilities[0][place] =
         candidate->seen_at[place] / total * expf(later[place] - best);
-  candidate->evidence +=
-      best + logf(sum) - candidate->evidence / EVIDENCE_WINDOWS;
+  candidate->llr += best + logf(sum) - candidate->llr / LLR_WINDOWS;
   candidate->place = 0;
   for (int place = 0; place < reader->first_places; place++) {
-    float chance = places->chances[0][place] /= sum;
-    candidate->place += place * (double)chance;
-    candidate->seen_at[place] += chance;
+    float probability = places->probabilities[0][place] /= sum;
+    candidate->place += place * (double)probability;
+    candidate->seen_at[place] += probability;
   }
   for (int part = 1; part < parts; part++) {
     float *seen = candidate->seen_after[part - 1], seen_now[REACH] = {0};
     const float share =
-        (part == candidate->parts ? followed : 1) / add_up(seen, REACH);
-    memset(places->chances[part], 0, sizeof places->chances[part]);
+        (part == candidate->parts ? followed : 1) / sum_values(seen, REACH);
+    memset(places->probabilities[part], 0, sizeof places->probabilities[part]);
     for (int before = 0; before < places_of(reader, part - 1); before++) {
-      float chance = places->chances[part - 1][before];
-      if (chance < MIN_CHANCE / 10)
+      float probability = places->probabilities[part - 1][before];
+      if (probability < MIN_PROBABILITY / 10)
         continue;
       for (int k = 0; k < REACH; k++) {
         const int place = before + 1 + k;
-        float here =
-            chance * share * seen[k] *
+        float place_probability =
+            probability * share * seen[k] *
             expf(places->later[part][place] - places->after[part - 1][before]);
-        places->chances[part][place] += here;
-        seen_now[k] += here;
+        places->probabilities[part][place] += place_probability;
+        seen_now[k] += place_probability;
       }
     }
     for (int k = 0; k < REACH; k++)
       seen[k] += seen_now[k];
     if (part == candidate->parts)
-      candidate->followed += add_up(seen_now, REACH);
+      candidate->followed += sum_values(seen_now, REACH);
   }
   candidate->windows++;
 }
@@ -939,15 +947,14 @@ static void add_window(const AtscChannelReader *reader, Candidate *candidate,
   PartPlaces places;
   const int parts =
       candidate->parts < MOST_PARTS ? candidate->parts + 1 : MOST_PARTS;
-  weigh_places(reader, candidate, parts, &places);
+  estimate_places(reader, candidate, parts, &places);
   find_places(reader, candidate, parts, &places);
   memset(added, 0, MOST_PARTS * sizeof *added);
   for (int part = 0; part < parts; part++) {
     for (int place = 0; place < places_of(reader, part); place++) {
-      // The logarithm of how much likelier a 1 is than a 0 is about twice the
-      // confidence.
-      const float share = 2 * places.chances[part][place];
-      if (share < MIN_CHANCE)
+      // The LLR of a bit is about twice the confidence in it.
+      const float share = 2 * places.probabilities[part][place];
+      if (share < MIN_PROBABILITY)
         continue;
       for (int bit = 0; bit < CODEWORD_BITS; bit++)
         added[part][bit] += share * reader->window[place][bit];
@@ -974,9 +981,9 @@ static void keep_varying(AtscChannelReader *reader,
             rest * sizeof *reader->window_numbers);
     memmove(reader->varying, reader->varying + FORGOTTEN_COPIES,
             rest * sizeof *reader->varying);
-    memmove(reader->counters.chances,
-            reader->counters.chances + FORGOTTEN_COPIES,
-            rest * sizeof *reader->counters.chances);
+    memmove(reader->counters.probabilities,
+            reader->counters.probabilities + FORGOTTEN_COPIES,
+            rest * sizeof *reader->counters.probabilities);
   }
   const int copy = reader->copies++;
   reader->window_numbers[copy] = reader->window_number;
@@ -985,19 +992,20 @@ static void keep_varying(AtscChannelReader *reader,
       reader->varying[copy][part][k] = (int8_t)lrintf(
           fmaxf(fminf(added[part][varying_bit(k)] * VARYING_SCALE, 127), -127));
   for (int counter = 0; counter < COUNTERS; counter++)
-    reader->counters.chances[copy][counter] = 1.0f / COUNTERS;
+    reader->counters.probabilities[copy][counter] = 1.0f / COUNTERS;
 }
 
 // How the varying bits of a copy have to be turned to match the others
 static void expect_signs(const AtscChannelReader *reader,
-                         const float chances[COUNTERS], int bits,
+                         const float probabilities[COUNTERS], int bits,
                          float *restrict signs) {
   memset(signs, 0, (size_t)bits * sizeof *signs);
   for (int counter = 0; counter < COUNTERS; counter++) {
-    const float chance = chances[counter], *turned = reader->signs[counter][0];
-    if (chance > MIN_COUNTER_CHANCE)
+    const float probability = probabilities[counter],
+                *turned = reader->signs[counter][0];
+    if (probability > MIN_COUNTER_PROBABILITY)
       for (int k = 0; k < bits; k++)
-        signs[k] += chance * turned[k];
+        signs[k] += probability * turned[k];
   }
 }
 
@@ -1009,7 +1017,7 @@ static void add_varying(const AtscChannelReader *reader,
   memset(sums, 0, (size_t)bits * sizeof *sums);
   for (int copy = first; copy < end; copy++) {
     const int8_t *restrict varying = reader->varying[copy][0];
-    expect_signs(reader, solution->chances[copy], bits, signs);
+    expect_signs(reader, solution->probabilities[copy], bits, signs);
     for (int k = 0; k < bits; k++)
       sums[k] += signs[k] * varying[k];
   }
@@ -1020,13 +1028,13 @@ static bool follows(const AtscChannelReader *reader, int copy) {
   return reader->window_numbers[copy] == reader->window_numbers[copy - 1] + 1;
 }
 
-// The chances of the counters of each copy, given how they fit it and all
-// copies before, and that they go up by similar steps. Returns the evidence for
-// that.
-static float follow_steps(AtscChannelReader *reader,
-                          const CounterSolution *solution, int first, int end) {
+// The probabilities of the counters of each copy, given how they fit it and all
+// copies before, and that they go up by similar steps. Returns the LLR of that.
+static float run_forward_pass(AtscChannelReader *reader,
+                              const CounterSolution *solution, int first,
+                              int end) {
   // Twice, so that a counter that starts over needs no special care
-  float now[2 * COUNTERS], evidence = 0;
+  float now[2 * COUNTERS], llr = 0;
   for (int copy = first; copy < end; copy++) {
     float next[COUNTERS] = {0}, sum = 0;
     if (copy == first || !follows(reader, copy))
@@ -1042,55 +1050,56 @@ static float follow_steps(AtscChannelReader *reader,
     for (int counter = 0; counter < COUNTERS; counter++)
       reader->forward[copy][counter] = now[counter] = now[counter + COUNTERS] =
           next[counter] / sum;
-    evidence += logf(sum);
+    llr += logf(sum);
   }
-  return evidence;
+  return llr;
 }
 
-// Goes back from the last copy, so that the chances also take into account all
-// copies after each, and finds how often the counter went up by how much.
-static void trace_steps_back(AtscChannelReader *reader,
-                             CounterSolution *solution, int first, int end) {
-  float later[COUNTERS], steps[COUNTERS];
+// Goes back from the last copy, so that the probabilities also take into
+// account all copies after each, and finds how often the counter went up by how
+// much.
+static void run_backward_pass(AtscChannelReader *reader,
+                              CounterSolution *solution, int first, int end) {
+  float backward[COUNTERS], steps[COUNTERS];
   for (int counter = 0; counter < COUNTERS; counter++) {
-    later[counter] = 1;
+    backward[counter] = 1;
     steps[counter] = 0.3f; // so that none is ruled out
   }
   for (int copy = end - 1; copy >= first; copy--) {
-    float *chances = solution->chances[copy], total = 0;
+    float *probabilities = solution->probabilities[copy], total = 0;
     for (int counter = 0; counter < COUNTERS; counter++)
-      total += chances[counter] =
-          reader->forward[copy][counter] * later[counter];
+      total += probabilities[counter] =
+          reader->forward[copy][counter] * backward[counter];
     for (int counter = 0; counter < COUNTERS; counter++)
-      chances[counter] /= total;
+      probabilities[counter] /= total;
     if (copy == first)
       break;
     if (!follows(reader, copy)) {
       for (int counter = 0; counter < COUNTERS; counter++)
-        later[counter] = 1;
+        backward[counter] = 1;
       continue;
     }
-    float here[2 * COUNTERS], before[COUNTERS] = {0}, by_step[COUNTERS];
+    float weighted[2 * COUNTERS], earlier[COUNTERS] = {0}, by_step[COUNTERS];
     float sum = 0, scale = 0;
     for (int counter = 0; counter < COUNTERS; counter++)
-      here[counter] = here[counter + COUNTERS] =
-          reader->fits[copy][counter] * later[counter];
+      weighted[counter] = weighted[counter + COUNTERS] =
+          reader->fits[copy][counter] * backward[counter];
     for (int step = 0; step < COUNTERS; step++) {
       float likely = 0;
       for (int counter = 0; counter < COUNTERS; counter++) {
-        before[counter] += solution->steps[step] * here[counter + step];
-        likely += reader->forward[copy - 1][counter] * here[counter + step];
+        earlier[counter] += solution->steps[step] * weighted[counter + step];
+        likely += reader->forward[copy - 1][counter] * weighted[counter + step];
       }
       sum += by_step[step] = solution->steps[step] * likely;
     }
     for (int step = 0; step < COUNTERS; step++)
       steps[step] += by_step[step] / sum;
     for (int counter = 0; counter < COUNTERS; counter++)
-      scale += before[counter];
+      scale += earlier[counter];
     for (int counter = 0; counter < COUNTERS; counter++)
-      later[counter] = before[counter] / scale * COUNTERS;
+      backward[counter] = earlier[counter] / scale * COUNTERS;
   }
-  const float all_steps = add_up(steps, COUNTERS);
+  const float all_steps = sum_values(steps, COUNTERS);
   for (int step = 0; step < COUNTERS; step++)
     solution->steps[step] = steps[step] / all_steps;
 }
@@ -1107,11 +1116,11 @@ static void settle_counters(AtscChannelReader *reader,
     add_varying(reader, solution, first, end, bits, sums);
     const float weight =
         fminf(trust + (1 - trust) * 1.5f * (float)round / (float)rounds, 1);
-    solution->evidence = 0;
+    solution->llr = 0;
     for (int copy = first; copy < end; copy++) {
       const int8_t *restrict varying = reader->varying[copy][0];
       float match[MOST_BITS], power = 0, fits[COUNTERS], best = -INFINITY;
-      expect_signs(reader, solution->chances[copy], bits, signs);
+      expect_signs(reader, solution->probabilities[copy], bits, signs);
       for (int k = 0; k < bits; k++) {
         // What the other copies say
         float others = (sums[k] - signs[k] * varying[k]) / (2 * VARYING_SCALE);
@@ -1129,10 +1138,10 @@ static void settle_counters(AtscChannelReader *reader,
       }
       for (int counter = 0; counter < COUNTERS; counter++)
         reader->fits[copy][counter] = expf(fits[counter] - best);
-      solution->evidence += best - power;
+      solution->llr += best - power;
     }
-    solution->evidence += follow_steps(reader, solution, first, end);
-    trace_steps_back(reader, solution, first, end);
+    solution->llr += run_forward_pass(reader, solution, first, end);
+    run_backward_pass(reader, solution, first, end);
   }
 }
 
@@ -1152,10 +1161,10 @@ static void find_counters(AtscChannelReader *reader) {
   int counter = (int)(random_share(reader) * COUNTERS);
   for (int copy = 0; copy < copies; copy++)
     for (int k = 0; k < COUNTERS; k++)
-      tried->chances[copy][k] = 1.0f / COUNTERS;
+      tried->probabilities[copy][k] = 1.0f / COUNTERS;
   for (int copy = first; copy < first + count; copy++) {
-    memset(tried->chances[copy], 0, sizeof tried->chances[copy]);
-    tried->chances[copy][counter] = 1;
+    memset(tried->probabilities[copy], 0, sizeof tried->probabilities[copy]);
+    tried->probabilities[copy][counter] = 1;
     counter = (counter + usual_step + (random_share(reader) > 0.6f)) % COUNTERS;
   }
   for (int step = 0; step < COUNTERS; step++)
@@ -1164,37 +1173,37 @@ static void find_counters(AtscChannelReader *reader) {
   tried->steps[(usual_step + 1) % COUNTERS] = NEXT_STEP_SHARE;
   settle_counters(reader, tried, first, first + count, TRIED_ROUNDS,
                   FIRST_TRUST);
-  if (tried->evidence <
-      MIN_TRIED_SHARE * counters->evidence * (float)count / (float)copies)
+  if (tried->llr <
+      MIN_TRIED_SHARE * counters->llr * (float)count / (float)copies)
     return;
   settle_counters(reader, tried, 0, copies, REFINING_ROUNDS, 1);
-  if (tried->evidence > counters->evidence)
+  if (tried->llr > counters->llr)
     memcpy(counters, tried, sizeof *counters);
 }
 
 // --- Reading ---
 
-// The evidence for each bit of a part, from the sums, the layout and what the
-// copies say about the varying bits
-static void weigh_part(const AtscChannelReader *reader, int part,
-                       const float varying[VARYING_BITS],
-                       float evidence[CODEWORD_BITS]) {
+// The LLR of each bit of a part, from the sums, the layout and what the copies
+// say about the varying bits
+static void estimate_part(const AtscChannelReader *reader, int part,
+                          const float varying[VARYING_BITS],
+                          float llr[CODEWORD_BITS]) {
   const Candidate *leader = &reader->candidates[reader->leader];
   const int header = part_header(part);
   for (int bit = 0; bit < PACKET_BITS; bit++) {
     const int in_table = (part_start(part) - header) * 8 + bit;
-    evidence[bit] =
+    llr[bit] =
         leader->sums[part][bit] +
-        (bit < header * 8 ? leader->prior[part][bit]
-                          : to_evidence(KNOWN_CONFIDENCE *
-                                        reader->layout.expected[in_table]));
+        (bit < header * 8
+             ? leader->prior[part][bit]
+             : to_llr(KNOWN_CONFIDENCE * reader->layout.expected[in_table]));
   }
   // The counters are now those that come after one of 0. But the copies agree
   // just as well if all are off by 8, so the highest bit is left open.
   for (int k = 0; k < VARYING_BITS; k++)
-    evidence[varying_bit(k)] = varying[k] / VARYING_SCALE;
+    llr[varying_bit(k)] = varying[k] / VARYING_SCALE;
   for (int k = 1; k < COUNTER_BITS; k++)
-    evidence[varying_bit(k)] =
+    llr[varying_bit(k)] =
         part >> (COUNTER_BITS - 1 - k) & 1 ? CERTAIN : -CERTAIN;
 }
 
@@ -1235,13 +1244,13 @@ static bool read_table(AtscChannelReader *reader, int stream_id,
   find_layout(&reader->layout, leader, stream_id);
   add_varying(reader, &reader->counters, 0, reader->copies, MOST_BITS, varying);
   for (int part = 0; part < leader->parts; part++) {
-    float evidence[CODEWORD_BITS];
+    float llr[CODEWORD_BITS];
     uint8_t codeword[SEGMENT_BYTES];
     const int header = part_header(part);
-    weigh_part(reader, part, varying + part * VARYING_BITS, evidence);
+    estimate_part(reader, part, varying + part * VARYING_BITS, llr);
     for (int bit = 0; bit < PACKET_BITS; bit++)
-      known += fabsf(to_confidence(evidence[bit]));
-    atsc_rs_decode_soft(evidence, codeword);
+      known += fabsf(to_confidence(llr[bit]));
+    atsc_rs_decode_soft(llr, codeword);
     keep_reading(reader->readings[part], codeword + header,
                  PACKET_DATA - header);
   }
@@ -1268,7 +1277,7 @@ static bool is_false_interval(AtscChannelReader *reader) {
   if (reader->windows >= CANDIDATES)
     reader->best_fit = fmaxf(reader->best_fit, leader->fit);
   return reader->windows >= FIRST_CHECK &&
-         (leader->evidence < MIN_EVIDENCE || leader->fit < MIN_FIT ||
+         (leader->llr < MIN_LLR || leader->fit < MIN_FIT ||
           leader->fit < MIN_FIT_SHARE * reader->best_fit);
 }
 
@@ -1311,14 +1320,14 @@ static bool finish_window(AtscChannelReader *reader, int stream_id,
 
 // --- Interface ---
 
-static void start_over(AtscChannelReader *reader) {
+static void reset_search(AtscChannelReader *reader) {
   reader->next_packet = 0;
   reader->interval = 0;
   reader->search_step = SHORTEST_INTERVAL;
   memset(reader->found, 0, sizeof reader->found);
   memset(reader->last_found, 0, sizeof reader->last_found);
   memset(reader->rejected, 0, sizeof reader->rejected);
-  reader->average_score = reader->average_chance = 1;
+  reader->average_score = reader->average_probability = 1;
   expect_usual_packets(reader);
 }
 
@@ -1326,9 +1335,9 @@ bool atsc_channel_reader_add(AtscChannelReader *reader, int64_t packet,
                              const float confidence[CODEWORD_BITS],
                              int stream_id, uint8_t section[MAX_SECTION]) {
   if (packet < reader->next_packet) // after a gap
-    start_over(reader);
+    reset_search(reader);
   float filler[PACKET_DATA + 1];
-  atsc_weigh_background(confidence, FILLER_SHARE, filler);
+  atsc_background_llr(confidence, FILLER_SHARE, filler);
   const float background =
       add_logs(filler[PACKET_DATA], match_usual_packets(reader, confidence));
   score_packet(reader, packet, confidence, background);
@@ -1367,7 +1376,7 @@ AtscChannelReader *atsc_channel_reader_create(void) {
   AtscChannelReader *reader = calloc(1, sizeof *reader);
   if (!reader)
     return NULL;
-  start_over(reader);
+  reset_search(reader);
   reader->random = 1;
   float signs[COUNTERS][VARYING_BITS];
   atsc_init_counter_signs(signs);

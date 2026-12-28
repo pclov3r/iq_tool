@@ -102,14 +102,14 @@ static inline void add_gradient(float *restrict taps,
                gradient[6] * samples[k + 6] + gradient[7] * samples[k + 7];
 }
 
-// Around symbol n, tap k applies to sample n - lookback + k (forward), to
+// Around symbol n, tap k applies to sample n - main_tap + k (forward), to
 // decision n - past_taps + k (earlier symbols) or n + 1 + k (later symbols).
 // All taps are in one block, in the order i, q, earlier, later.
 typedef struct {
-  int forward_taps, lookback, past_taps, future_taps;
+  int forward_taps, main_tap, past_taps, future_taps;
   float *taps;
-  float step;
-  float *before, *change; // see atsc_filter_tune()
+  float step_size;
+  float *last_taps, *last_change; // see atsc_filter_adapt_step_size()
 } AtscFilter;
 
 bool atsc_filter_init(AtscFilter *filter, int future);
@@ -117,20 +117,20 @@ void atsc_filter_free(AtscFilter *filter);
 // Take over newly trained taps; any the source lacks start at zero.
 void atsc_filter_load(AtscFilter *filter, const float *taps, int count);
 // Adjust the step to how fast the channel is changing; call once a segment.
-void atsc_filter_tune(AtscFilter *filter);
+void atsc_filter_adapt_step_size(AtscFilter *filter);
 static inline int filter_length(const AtscFilter *filter) {
   return 2 * filter->forward_taps + filter->past_taps + filter->future_taps;
 }
 
 typedef struct {
-  const float *i, *q, *decided;
+  const float *i, *q, *decisions;
 } FilterInput; // pointers to symbol n
 
 // The segments that a filter works on: the current one starts at HISTORY, with
 // earlier samples before it and the next segment after it.
 enum { HISTORY = 1024, WINDOW = HISTORY + 2 * SEGMENT_SYMBOLS };
 typedef struct {
-  float i[WINDOW], q[WINDOW], decided[WINDOW];
+  float i[WINDOW], q[WINDOW], decisions[WINDOW];
 } SymbolWindow;
 
 // Move on by a segment, making room at the end for the next one.
@@ -146,7 +146,7 @@ static inline void window_append(float buffer[WINDOW],
 }
 static inline FilterInput window_at(const SymbolWindow *window, int position) {
   return (FilterInput){window->i + position, window->q + position,
-                       window->decided + position};
+                       window->decisions + position};
 }
 
 // Working memory for training. It is part of the receiver, so that nothing has
@@ -176,10 +176,10 @@ bool atsc_channel_train_weak(AtscFilter *filter, FilterInput sync, float syncs,
 // Forward part of ADAPT_BLOCK outputs from the input on.
 static inline void filter_forward(const AtscFilter *filter, FilterInput input,
                                   float sums[ADAPT_BLOCK]) {
-  add_products(sums, filter->taps, input.i - filter->lookback,
+  add_products(sums, filter->taps, input.i - filter->main_tap,
                filter->forward_taps);
   add_products(sums, filter->taps + filter->forward_taps,
-               input.q - filter->lookback, filter->forward_taps);
+               input.q - filter->main_tap, filter->forward_taps);
 }
 
 // ADAPT_BLOCK outputs from the input on. Decisions that are not known yet have
@@ -189,21 +189,21 @@ static inline void filter_outputs(const AtscFilter *filter, FilterInput input,
   const float *past = filter->taps + 2 * filter->forward_taps;
   memset(outputs, 0, ADAPT_BLOCK * sizeof *outputs);
   filter_forward(filter, input, outputs);
-  add_products(outputs, past, input.decided - filter->past_taps,
+  add_products(outputs, past, input.decisions - filter->past_taps,
                filter->past_taps);
-  add_products(outputs, past + filter->past_taps, input.decided + 1,
+  add_products(outputs, past + filter->past_taps, input.decisions + 1,
                filter->future_taps);
 }
 
 static inline float filter_output(const AtscFilter *filter, FilterInput input) {
   const float *past = filter->taps + 2 * filter->forward_taps;
-  return dot_product(filter->taps, input.i - filter->lookback,
+  return dot_product(filter->taps, input.i - filter->main_tap,
                      filter->forward_taps) +
          dot_product(filter->taps + filter->forward_taps,
-                     input.q - filter->lookback, filter->forward_taps) +
-         dot_product(past, input.decided - filter->past_taps,
+                     input.q - filter->main_tap, filter->forward_taps) +
+         dot_product(past, input.decisions - filter->past_taps,
                      filter->past_taps) +
-         dot_product(past + filter->past_taps, input.decided + 1,
+         dot_product(past + filter->past_taps, input.decisions + 1,
                      filter->future_taps);
 }
 
@@ -211,13 +211,13 @@ static inline float filter_output(const AtscFilter *filter, FilterInput input) {
 static inline void filter_adapt(const AtscFilter *filter, FilterInput input,
                                 const float gradient[ADAPT_BLOCK]) {
   float *past = filter->taps + 2 * filter->forward_taps;
-  add_gradient(filter->taps, gradient, input.i - filter->lookback,
+  add_gradient(filter->taps, gradient, input.i - filter->main_tap,
                filter->forward_taps);
   add_gradient(filter->taps + filter->forward_taps, gradient,
-               input.q - filter->lookback, filter->forward_taps);
-  add_gradient(past, gradient, input.decided - filter->past_taps,
+               input.q - filter->main_tap, filter->forward_taps);
+  add_gradient(past, gradient, input.decisions - filter->past_taps,
                filter->past_taps);
-  add_gradient(past + filter->past_taps, gradient, input.decided + 1,
+  add_gradient(past + filter->past_taps, gradient, input.decisions + 1,
                filter->future_taps);
 }
 

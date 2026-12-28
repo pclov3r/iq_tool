@@ -17,17 +17,17 @@
 
 enum {
   // Delays measured, in symbols from the main path (15 and 48 us)
-  EARLIEST = 160,
-  LATEST = 512,
-  DELAYS = EARLIEST + LATEST,
+  MAX_PRE_ECHO = 160,
+  MAX_POST_ECHO = 512,
+  DELAYS = MAX_PRE_ECHO + MAX_POST_ECHO,
   ROWS = SYNC_KNOWN / 8 * 8,
   ROUNDS = 3,
 
   // Undoing an early echo takes a series of taps, one echo delay apart.
-  EARLY_REACH = 3,
+  PRE_ECHO_REACH = 3,
   TAIL = 32 // feedback taps beyond the last echo
 };
-_Static_assert(SEGMENT_SYMBOLS * 2 >= SYNC_KNOWN + LATEST,
+_Static_assert(SEGMENT_SYMBOLS * 2 >= SYNC_KNOWN + MAX_POST_ECHO,
                "look-ahead too short");
 _Static_assert(MOST_EQUATIONS >= (int)ROWS &&
                    MOST_EQUATIONS >= 2 * FORWARD_TAPS &&
@@ -44,7 +44,7 @@ _Static_assert(MOST_EQUATIONS >= (int)ROWS &&
 #define FEEDBACK_SHARE 0.89f
 
 typedef struct {
-  float i[DELAYS], q[DELAYS]; // the main path is at EARLIEST
+  float i[DELAYS], q[DELAYS]; // the main path is at MAX_PRE_ECHO
   float noise;                // power in each of i and q
 } Channel;
 
@@ -93,7 +93,7 @@ static float path_power(const Channel *channel, int delay) {
          channel->q[delay] * channel->q[delay];
 }
 
-static float strongest(const Channel *channel) {
+static float peak_power(const Channel *channel) {
   float peak = 0;
   for (int delay = 0; delay < DELAYS; delay++)
     peak = fmaxf(peak, path_power(channel, delay));
@@ -107,15 +107,16 @@ static float noise_floor(const Channel *channel) {
 
 // Rows of the field sync in which this delay brings in a known symbol.
 static void known_rows(int delay, int *from, int *to) {
-  int offset = delay - EARLIEST;
+  int offset = delay - MAX_PRE_ECHO;
   *from = offset > 0 ? offset : 0;
   *to = SYNC_KNOWN + offset < ROWS ? SYNC_KNOWN + offset : ROWS;
 }
 
-// Expected power of each path, slightly spread out; 0 where nothing is seen.
-static void expect_paths(const Channel *channel, float floor,
-                         float power[DELAYS]) {
-  float limit = fmaxf(strongest(channel) * floor, noise_floor(channel));
+// The power to expect at each delay, slightly spread out; 0 where nothing is
+// seen.
+static void estimate_delay_profile(const Channel *channel, float floor,
+                                   float power[DELAYS]) {
+  float limit = fmaxf(peak_power(channel) * floor, noise_floor(channel));
   for (int delay = 0; delay < DELAYS; delay++) {
     float before = delay > 0 ? path_power(channel, delay - 1) : 0;
     float after = delay + 1 < DELAYS ? path_power(channel, delay + 1) : 0;
@@ -127,26 +128,26 @@ static void expect_paths(const Channel *channel, float floor,
 
 static void correlate(Channel *channel, Training training) {
   for (int delay = 0; delay < DELAYS; delay++) {
-    channel->i[delay] =
-        dot_product(training.i + delay - EARLIEST, training.known, SYNC_KNOWN) /
-        SYNC_ENERGY;
-    channel->q[delay] =
-        dot_product(training.q + delay - EARLIEST, training.known, SYNC_KNOWN) /
-        SYNC_ENERGY;
+    channel->i[delay] = dot_product(training.i + delay - MAX_PRE_ECHO,
+                                    training.known, SYNC_KNOWN) /
+                        SYNC_ENERGY;
+    channel->q[delay] = dot_product(training.q + delay - MAX_PRE_ECHO,
+                                    training.known, SYNC_KNOWN) /
+                        SYNC_ENERGY;
   }
 }
 
 // What the fit leaves unexplained, giving less weight to rows that also hold
 // unknown data.
 static float residual(const Channel *channel, Training training,
-                      const float *doubt) {
+                      const float *row_noise) {
   float error_i[ROWS], error_q[ROWS], sum = 0, weights = 0;
   memcpy(error_i, training.i, sizeof error_i);
   memcpy(error_q, training.q, sizeof error_q);
   for (int delay = 0; delay < DELAYS; delay++) {
     int from, to;
     known_rows(delay, &from, &to);
-    const float *known = training.known - (delay - EARLIEST);
+    const float *known = training.known - (delay - MAX_PRE_ECHO);
     for (int row = from; row < to; row++) {
       error_i[row] -= channel->i[delay] * known[row];
       error_q[row] -= channel->q[delay] * known[row];
@@ -155,36 +156,36 @@ static float residual(const Channel *channel, Training training,
   for (int row = 0; row < ROWS; row++) {
     float power =
         (error_i[row] * error_i[row] + error_q[row] * error_q[row]) / 2;
-    sum += power / doubt[row];
-    weights += 1.0f / doubt[row];
+    sum += power / row_noise[row];
+    weights += 1.0f / row_noise[row];
   }
   return sum / weights;
 }
 
 // One regularised fit, given the power to expect at each delay.
-static bool fit(Channel *channel, Training training, const float *expected,
+static bool fit(Channel *channel, Training training, const float *profile,
                 float *matrix) {
-  float doubt[ROWS]; // noise and unknown data in each row
+  float row_noise[ROWS]; // noise and unknown data in each row
   for (int row = 0; row < ROWS; row++)
-    doubt[row] = channel->noise;
+    row_noise[row] = channel->noise;
   memset(matrix, 0, sizeof(float) * ROWS * ROWS);
   for (int delay = 0; delay < DELAYS; delay++) {
-    if (expected[delay] == 0)
+    if (profile[delay] == 0)
       continue;
     int from, to;
     known_rows(delay, &from, &to);
-    const float *known = training.known - (delay - EARLIEST);
+    const float *known = training.known - (delay - MAX_PRE_ECHO);
     for (int row = from; row < to; row++) {
-      float weighted = expected[delay] * known[row];
+      float weighted = profile[delay] * known[row];
       for (int column = from; column <= row; column++)
         matrix[row * ROWS + column] += weighted * known[column];
     }
     for (int row = 0; row < ROWS; row++)
       if (row < from || row >= to)
-        doubt[row] += expected[delay] * ATSC_DATA_POWER / 2;
+        row_noise[row] += profile[delay] * ATSC_DATA_POWER / 2;
   }
   for (int row = 0; row < ROWS; row++)
-    matrix[row * ROWS + row] += doubt[row];
+    matrix[row * ROWS + row] += row_noise[row];
   if (!factor_matrix(matrix, ROWS))
     return false;
 
@@ -196,17 +197,18 @@ static bool fit(Channel *channel, Training training, const float *expected,
   for (int delay = 0; delay < DELAYS; delay++) {
     int from, to;
     known_rows(delay, &from, &to);
-    const float *known = training.known - (delay - EARLIEST);
+    const float *known = training.known - (delay - MAX_PRE_ECHO);
     channel->i[delay] =
-        expected[delay] * dot_product(solved_i + from, known + from, to - from);
+        profile[delay] * dot_product(solved_i + from, known + from, to - from);
     channel->q[delay] =
-        expected[delay] * dot_product(solved_q + from, known + from, to - from);
+        profile[delay] * dot_product(solved_q + from, known + from, to - from);
   }
-  channel->noise = residual(channel, training, doubt);
+  channel->noise = residual(channel, training, row_noise);
   return true;
 }
 
-static bool measure(Channel *channel, Training training, float *matrix) {
+static bool estimate_channel(Channel *channel, Training training,
+                             float *matrix) {
   float power = (dot_product(training.i, training.i, SYNC_KNOWN) +
                  dot_product(training.q, training.q, SYNC_KNOWN)) /
                 SYNC_KNOWN;
@@ -214,9 +216,9 @@ static bool measure(Channel *channel, Training training, float *matrix) {
   channel->noise = 0.05f * power; // to begin with
   bool ok = power > 0;
   for (int round = 0; ok && round < ROUNDS; round++) {
-    float expected[DELAYS];
-    expect_paths(channel, round == 0 ? FIRST_FLOOR : FLOOR, expected);
-    ok = fit(channel, training, expected, matrix);
+    float profile[DELAYS];
+    estimate_delay_profile(channel, round == 0 ? FIRST_FLOOR : FLOOR, profile);
+    ok = fit(channel, training, profile, matrix);
     channel->noise = fmaxf(channel->noise, 1e-4f * power);
   }
   return ok;
@@ -225,16 +227,16 @@ static bool measure(Channel *channel, Training training, float *matrix) {
 // --- Choosing the taps ---
 
 // At least the usual lengths, and more where the echoes need it.
-static void fit_length(AtscFilter *filter, const Channel *channel) {
+static void choose_filter_length(AtscFilter *filter, const Channel *channel) {
   float limit =
-      fmaxf(strongest(channel) * ECHO_POWER, 4 * noise_floor(channel));
-  int first = EARLIEST, last = EARLIEST;
+      fmaxf(peak_power(channel) * ECHO_POWER, 4 * noise_floor(channel));
+  int first = MAX_PRE_ECHO, last = MAX_PRE_ECHO;
   for (int delay = 0; delay < DELAYS; delay++)
     if (path_power(channel, delay) > limit) {
       first = delay < first ? delay : first;
       last = delay > last ? delay : last;
     }
-  int early = EARLIEST - first;
+  int early = MAX_PRE_ECHO - first;
   if (early < TAPS_MULTIPLE)
     early = 0; // only the edge of the main path
 
@@ -242,21 +244,21 @@ static void fit_length(AtscFilter *filter, const Channel *channel) {
   past = past < MAX_TAPS ? past : MAX_TAPS;
   filter->past_taps = past > PAST_TAPS ? past : PAST_TAPS;
 
-  int forward = round_up_taps(FORWARD_TAPS + (1 + EARLY_REACH) * early);
+  int forward = round_up_taps(FORWARD_TAPS + (1 + PRE_ECHO_REACH) * early);
   int room =
       (MOST_TAPS - filter->past_taps) / 2 / TAPS_MULTIPLE * TAPS_MULTIPLE;
   forward = forward < room ? forward : room;
   filter->forward_taps = forward > FORWARD_TAPS ? forward : FORWARD_TAPS;
   // Few taps for later echoes: the feedback handles those.
-  filter->lookback = early + FORWARD_TAPS / 4;
+  filter->main_tap = early + FORWARD_TAPS / 4;
 }
 
 // What the symbol `offset` places after the current one contributes to the
 // samples that the forward taps see.
-static void contribution(const AtscFilter *filter, const Channel *channel,
-                         int offset, float *values) {
+static void symbol_response(const AtscFilter *filter, const Channel *channel,
+                            int offset, float *values) {
   for (int tap = 0; tap < filter->forward_taps; tap++) {
-    int delay = tap - filter->lookback - offset + EARLIEST;
+    int delay = tap - filter->main_tap - offset + MAX_PRE_ECHO;
     bool inside = delay >= 0 && delay < DELAYS;
     values[tap] = inside ? channel->i[delay] : 0.0f;
     values[filter->forward_taps + tap] = inside ? channel->q[delay] : 0.0f;
@@ -272,11 +274,12 @@ static float compute_taps(const AtscFilter *filter, const Channel *channel,
   float *matrix = memory->matrix, *values = memory->values;
   float *taps = memory->taps;
   memset(matrix, 0, sizeof(float) * (size_t)(size * size));
-  for (int offset = -filter->lookback - LATEST;
-       offset < filter->forward_taps - filter->lookback + EARLIEST; offset++) {
+  for (int offset = -filter->main_tap - MAX_POST_ECHO;
+       offset < filter->forward_taps - filter->main_tap + MAX_PRE_ECHO;
+       offset++) {
     if (feedback && offset < 0 && offset >= -filter->past_taps)
       continue; // the feedback cancels these
-    contribution(filter, channel, offset, values);
+    symbol_response(filter, channel, offset, values);
     for (int row = 0; row < size; row++) {
       float weighted = ATSC_DATA_POWER * values[row];
       if (offset == 0)
@@ -292,47 +295,48 @@ static float compute_taps(const AtscFilter *filter, const Channel *channel,
 
   solve_equations(matrix, taps, size);
   for (int tap = 0; tap < filter->past_taps; tap++) {
-    contribution(filter, channel, tap - filter->past_taps, values);
+    symbol_response(filter, channel, tap - filter->past_taps, values);
     taps[size + tap] = feedback ? -dot_product(taps, values, size) : 0;
   }
-  contribution(filter, channel, 0, values);
+  symbol_response(filter, channel, 0, values);
   return dot_product(taps, values, size);
 }
 
-static void use_taps(AtscFilter *filter, AtscFilter fresh,
+static void use_taps(AtscFilter *filter, AtscFilter new_filter,
                      const TrainingMemory *memory) {
-  atsc_filter_load(&fresh, memory->taps,
-                   2 * fresh.forward_taps + fresh.past_taps);
-  *filter = fresh;
+  atsc_filter_load(&new_filter, memory->taps,
+                   2 * new_filter.forward_taps + new_filter.past_taps);
+  *filter = new_filter;
 }
 
 bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
                         TrainingMemory *memory) {
   Channel channel;
-  AtscFilter fresh = *filter; // so that a failure leaves the old one intact
-  if (!measure(&channel, (Training){sync.i, sync.q, sync.decided},
-               memory->matrix))
+  // A copy, so that a failure leaves the old one intact
+  AtscFilter new_filter = *filter;
+  if (!estimate_channel(&channel, (Training){sync.i, sync.q, sync.decisions},
+                        memory->matrix))
     return false;
-  fit_length(&fresh, &channel);
-  if (compute_taps(&fresh, &channel, true, memory) <= 0)
+  choose_filter_length(&new_filter, &channel);
+  if (compute_taps(&new_filter, &channel, true, memory) <= 0)
     return false;
-  use_taps(filter, fresh, memory);
+  use_taps(filter, new_filter, memory);
   return true;
 }
 
 bool atsc_channel_train_weak(AtscFilter *filter, FilterInput sync, float syncs,
                              TrainingMemory *memory) {
   Channel channel;
-  AtscFilter fresh = *filter;
-  if (!measure(&channel, (Training){sync.i, sync.q, sync.decided},
-               memory->matrix))
+  AtscFilter new_filter = *filter;
+  if (!estimate_channel(&channel, (Training){sync.i, sync.q, sync.decisions},
+                        memory->matrix))
     return false;
-  fit_length(&fresh, &channel);
+  choose_filter_length(&new_filter, &channel);
   channel.noise *= syncs; // as in the data, which is not averaged
-  float share = compute_taps(&fresh, &channel, true, memory);
+  float share = compute_taps(&new_filter, &channel, true, memory);
   if (share <= 0 || share > FEEDBACK_SHARE ||
-      compute_taps(&fresh, &channel, false, memory) <= 0)
+      compute_taps(&new_filter, &channel, false, memory) <= 0)
     return false;
-  use_taps(filter, fresh, memory);
+  use_taps(filter, new_filter, memory);
   return true;
 }

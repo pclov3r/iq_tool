@@ -12,13 +12,13 @@
  * time and the noise is not. Long before every bit of a sum is right, its
  * Reed-Solomon code can repair the rest, and a wrong sum hardly ever passes.
  *
- * The copies have to be found first, among some 4000 other packets each. For
- * every packet the evidence is added up that it is a copy and not just any
- * packet, bit by bit, as far as it is known what to expect. At first that is
- * only what all such tables have in common. But every copy tells more, and once
- * the first packet has been read it is easy to guess what comes next, as the
- * channels of a station differ in little more than their names. So this works
- * even where the noise is stronger than the signal.
+ * The copies have to be found first, among some 4000 other packets each. The
+ * bits of every packet add up to a log-likelihood ratio (LLR): how much
+ * likelier it is a copy than just any packet, as far as it is known what to
+ * expect. At first that is only what all such tables have in common. But every
+ * copy tells more, and once the first packet has been read it is easy to guess
+ * what comes next, as the channels of a station differ in little more than
+ * their names. So this works even where the noise is stronger than the signal.
  *
  * The ID of the station is also in the program association table, which comes
  * about four times as often and fits into one packet. So that is read too, and
@@ -59,10 +59,10 @@ enum {
 #define PROGRAM_TABLE_RATE 8e-4f // the same for the program association table
 #define FILLER_IN_FRONT 1e-3f    // share of the copies
 #define FILLER_SHARE 0.4f        // of the packets, those with nothing else
-#define EMPTY_EVIDENCE 15.0f     // a table of mostly zeros can get up to 8
+#define EMPTY_LLR 15.0f          // a table of mostly zeros can get up to 8
 #define FOLLOWING_RATE 0.5f      // of the packets right behind the last part
-#define STREAM_ID_HINT 4.0f      // most evidence for it from the other table
-#define MIN_CHANCE 0.05f         // of being a copy, to be worth adding
+#define STREAM_ID_HINT 4.0f      // LLR, at most, from the other table
+#define MIN_PROBABILITY 0.05f    // of being a copy, to be worth adding
 #define MIN_NOISE_MARGIN -20.0f  // with less, the copies are only noise
 #define MOST_CHANGED 20.0f       // bits of average confidence, by a repair
 #define MAX_WRONG_BITS 4.0f      // bits, besides those that are tried both ways
@@ -71,16 +71,16 @@ enum {
 
 // The damaged copies of a packet, added up
 typedef struct {
-  float prior[CODEWORD_BITS];    // evidence for each bit before any copy
+  float prior[CODEWORD_BITS];    // LLR of each bit before any copy
   float sum[CODEWORD_BITS];      // and from the copies
   float expected[CODEWORD_BITS]; // the confidence that follows from both
-  float evidence;                // that they are copies, in all
-  float noise_margin; // of the copies: their evidence, given their rate
-  int start;          // the byte where their part of the table starts
-  // The latest copies: how likely each has which counter, and its evidence for
-  // the bits that vary with it.
+  float llr;                     // that they are copies, in all
+  float noise_margin;            // of the copies: their LLR, given their rate
+  int start; // the byte where their part of the table starts
+  // The latest copies: how likely each has which counter, and the LLRs of the
+  // bits that vary with it.
   int copies;
-  float counter_chances[MAX_COPIES][COUNTERS];
+  float counter_probabilities[MAX_COPIES][COUNTERS];
   float varying[MAX_COPIES][VARYING_BITS];
 } CombinedPacket;
 
@@ -122,7 +122,7 @@ struct AtscPsip {
 
   float counter_signs[COUNTERS][VARYING_BITS];
   bool is_fixed[VARYING_BITS]; // those that are 1 with any counter
-  float confidence_of[256];    // by weight + 128
+  float confidence_of[256];    // by scaled LLR + 128
   uint32_t random;
 };
 
@@ -291,7 +291,7 @@ const CommonByte atsc_program_table_start[PROGRAM_LIST_START] = {
     {0, 0},       {0, 0},                                   // stream ID
     {0xc1, 0xc1}, {0x00, 0xff}, {0x00, 0xff},               // version, sections
 };
-// Of each program in it: its number, and the address of its own table
+// Of each program in it: its number, and the PID of its own table
 static const CommonByte COMMON_PROGRAM[PROGRAM_BYTES] = {
     {0x00, 0xff}, {0x00, 0xe0}, {0xe0, 0xff}, {0x00, 0x0f}};
 #define COUNT(array) ((int)(sizeof(array) / sizeof *(array)))
@@ -327,12 +327,12 @@ static void common_end(CommonByte rest[PACKET_DATA]) {
   rest[1].value = 0x00;
 }
 
-// --- Weighing a packet ---
+// --- Matching a packet ---
 
 // A packet as it was received, or as its copies together have it
 typedef struct {
   float confidence[CODEWORD_BITS];
-  float background[PACKET_DATA + 1]; // see atsc_weigh_background()
+  float background[PACKET_DATA + 1]; // see atsc_background_llr()
 } SoftPacket;
 
 // Packets hold random bytes with a few zeros in between, and filler. How likely
@@ -343,12 +343,12 @@ static const float NEXT_KIND[KINDS][KINDS] = {{0.978f, 0.016f, 0.002f, 0.004f},
                                               {0.010f, 0.000f, 0.990f, 0.000f},
                                               {0.010f, 0.000f, 0.000f, 0.990f}};
 
-void atsc_weigh_background(const float confidence[CODEWORD_BITS],
-                           float filler_share,
-                           float background[PACKET_DATA + 1]) {
-  float chances[KINDS] = {[RANDOM] = 1 - filler_share,
-                          [ZERO_FILLER] = 0.25f * filler_share,
-                          [ONES_FILLER] = 0.75f * filler_share};
+void atsc_background_llr(const float confidence[CODEWORD_BITS],
+                         float filler_share,
+                         float background[PACKET_DATA + 1]) {
+  float probabilities[KINDS] = {[RANDOM] = 1 - filler_share,
+                                [ZERO_FILLER] = 0.25f * filler_share,
+                                [ONES_FILLER] = 0.75f * filler_share};
   memset(background, 0, (PACKET_DATA + 1) * sizeof *background);
   for (int byte = PACKET_HEADER; byte < PACKET_DATA; byte++) {
     float zeros = 1, ones = 1;
@@ -360,17 +360,18 @@ void atsc_weigh_background(const float confidence[CODEWORD_BITS],
     float next[KINDS] = {0}, sum = 0;
     for (int kind = 0; kind < KINDS; kind++) {
       for (int before = 0; before < KINDS; before++)
-        next[kind] += chances[before] * NEXT_KIND[before][kind] * fits[kind];
+        next[kind] +=
+            probabilities[before] * NEXT_KIND[before][kind] * fits[kind];
       sum += next[kind];
     }
     for (int kind = 0; kind < KINDS; kind++)
-      chances[kind] = next[kind] / sum;
+      probabilities[kind] = next[kind] / sum;
     background[byte + 1] = background[byte] + logf(sum);
   }
 }
 
-// The evidence that some bytes are what is expected of them, and not just
-// ordinary contents. `expected` starts with the first of them.
+// The LLR that some bytes are what is expected of them, and not just ordinary
+// contents. `expected` starts with the first of them.
 static float match_expected(const SoftPacket *packet, const float *expected,
                             int from, int to) {
   enum { ROWS = 16 }; // the product of as many factors never gets too small
@@ -420,7 +421,7 @@ static bool is_empty(const SoftPacket *packet) {
   for (int bit = 0; bit < PACKET_BITS; bit++)
     expected[bit] = sum[bit % 8] > 0 ? 1 : -1;
   return match_expected(packet, expected, PACKET_HEADER, PACKET_DATA) >
-         EMPTY_EVIDENCE;
+         EMPTY_LLR;
 }
 
 // How a first packet goes on after the start of the table: for each channel the
@@ -432,10 +433,10 @@ enum {
 };
 typedef int Layout[MOST_CHANNELS + 1];
 
-// The layout that fits best from some byte on, and the evidence for it
+// The layout that fits best from some byte on, and its LLR
 typedef struct {
   bool is_known;
-  float evidence;
+  float llr;
   Layout layout;
 } BestLayout;
 
@@ -455,35 +456,33 @@ search_layout(const SoftPacket *packet, int byte, int channels,
   if (best->is_known)
     return best;
   *best = (BestLayout){
-      .is_known = true, .evidence = logf(share[0]), .layout = {UNKNOWN}};
+      .is_known = true, .llr = logf(share[0]), .layout = {UNKNOWN}};
   if (channels > 0) {
     CommonByte rest[PACKET_DATA];
     common_end(rest);
-    float evidence =
-        logf(share[0]) + match_common(packet, byte, rest, PACKET_DATA);
-    if (evidence > best->evidence) {
-      best->evidence = evidence;
+    float llr = logf(share[0]) + match_common(packet, byte, rest, PACKET_DATA);
+    if (llr > best->llr) {
+      best->llr = llr;
       best->layout[0] = END;
     }
   }
   float start =
       match_common(packet, byte, atsc_channel_start, COUNT(atsc_channel_start));
-  if (logf(share[0]) + start > best->evidence) {
-    best->evidence = logf(share[0]) + start;
+  if (logf(share[0]) + start > best->llr) {
+    best->llr = logf(share[0]) + start;
     best->layout[0] = OTHER_CHANNEL;
   }
-  if (start < best->evidence)
+  if (start < best->llr)
     return best;
   for (int streams = 1; streams <= MOST_STREAMS; streams++) {
     CommonByte channel[MOST_CHANNEL_BYTES];
     int length = common_channel(streams, channel);
     const BestLayout *later =
         search_layout(packet, byte + length, channels + 1, known);
-    float evidence = logf(share[streams]) +
-                     match_common(packet, byte, channel, length) +
-                     later->evidence;
-    if (evidence > best->evidence) {
-      best->evidence = evidence;
+    float llr = logf(share[streams]) +
+                match_common(packet, byte, channel, length) + later->llr;
+    if (llr > best->llr) {
+      best->llr = llr;
       best->layout[0] = streams;
       memcpy(best->layout + 1, later->layout,
              MOST_CHANNELS * sizeof *later->layout);
@@ -493,18 +492,18 @@ search_layout(const SoftPacket *packet, int byte, int channels,
 }
 
 // Finds the layout that fits best from the first channel on, which starts at
-// this byte. Returns the evidence for it.
+// this byte. Returns its LLR.
 static float find_layout(const SoftPacket *packet, int byte, Layout layout) {
   BestLayout known[MOST_CHANNELS][PACKET_DATA];
   memset(known, 0, sizeof known);
   const BestLayout *best = search_layout(packet, byte, 0, known);
   memcpy(layout, best->layout, sizeof best->layout);
-  return best->evidence;
+  return best->llr;
 }
 
-// Finds how many programs the table most likely has, and the evidence for it.
+// Finds how many programs the table most likely has, and the LLR of that.
 static float find_program_count(const SoftPacket *packet, int *programs) {
-  float filler[PACKET_DATA + 1] = {0}; // the evidence for it from each byte on
+  float filler[PACKET_DATA + 1] = {0}; // its LLR from each byte on
   for (int byte = PACKET_DATA - 1; byte > COUNT(atsc_program_table_start);
        byte--)
     filler[byte] = filler[byte + 1] +
@@ -515,10 +514,10 @@ static float find_program_count(const SoftPacket *packet, int *programs) {
     const CommonByte length = {program_table_length(count), 0xff};
     list += match_common(packet, end, COMMON_PROGRAM, COUNT(COMMON_PROGRAM));
     end += COUNT(COMMON_PROGRAM);
-    float evidence = match_common(packet, LENGTH_BYTE, &length, 1) + list +
-                     filler[end + CHECKSUM_BYTES];
-    if (evidence > best) {
-      best = evidence;
+    float llr = match_common(packet, LENGTH_BYTE, &length, 1) + list +
+                filler[end + CHECKSUM_BYTES];
+    if (llr > best) {
+      best = llr;
       *programs = count;
     }
   }
@@ -529,10 +528,10 @@ static float find_program_count(const SoftPacket *packet, int *programs) {
 
 static void expect_byte(float *prior, int byte, uint8_t value, uint8_t known,
                         float confidence) {
-  const float evidence = to_evidence(confidence);
+  const float llr = to_llr(confidence);
   for (int bit = 0; bit < 8 && byte < PACKET_DATA; bit++)
     if (bit_at(&known, bit))
-      prior[byte * 8 + bit] = bit_at(&value, bit) ? evidence : -evidence;
+      prior[byte * 8 + bit] = bit_at(&value, bit) ? llr : -llr;
 }
 
 static void expect_common(float *prior, int byte, const CommonByte *common,
@@ -549,8 +548,7 @@ static float log_cosh(float value) { return add_logs(value, -value) - logf(2); }
 // the surer it is that all of them are.
 static void expect_filler(float expected[PACKET_BITS]) {
   enum { FROM = PACKET_HEADER + 1 };
-  // The evidence that the filler starts at each byte, and not that there is
-  // none
+  // The LLR that the filler starts at each byte, and not that there is none
   float starts[PACKET_DATA], fits = 0, any_start = 0;
   for (int byte = PACKET_DATA - 1; byte >= FROM; byte--) {
     for (int bit = byte * 8; bit < byte * 8 + 8; bit++)
@@ -558,11 +556,11 @@ static void expect_filler(float expected[PACKET_BITS]) {
     starts[byte] = logf(NEXT_KIND[RANDOM][ONES_FILLER]) + fits;
     any_start = add_logs(any_start, starts[byte]);
   }
-  float chance = 0; // that it has started
+  float probability = 0; // that it has started
   for (int byte = FROM; byte < PACKET_DATA; byte++) {
-    chance += expf(starts[byte] - any_start);
+    probability += expf(starts[byte] - any_start);
     for (int bit = byte * 8; bit < byte * 8 + 8; bit++)
-      expected[bit] += chance * (1 - expected[bit]);
+      expected[bit] += probability * (1 - expected[bit]);
   }
 }
 
@@ -575,7 +573,7 @@ static void update_expected(CombinedPacket *combined) {
 
 static void clear_combined(CombinedPacket *combined) {
   memset(combined->sum, 0, sizeof combined->sum);
-  combined->evidence = 0;
+  combined->llr = 0;
   combined->noise_margin = 0;
   combined->copies = 0;
 }
@@ -595,7 +593,7 @@ static SoftPacket to_soft_packet(const CombinedPacket *combined) {
   SoftPacket packet;
   for (int bit = 0; bit < CODEWORD_BITS; bit++)
     packet.confidence[bit] = to_confidence(combined->sum[bit]);
-  atsc_weigh_background(packet.confidence, FILLER_SHARE, packet.background);
+  atsc_background_llr(packet.confidence, FILLER_SHARE, packet.background);
   return packet;
 }
 
@@ -606,9 +604,9 @@ static bool expect_program_table(AtscPsip *psip) {
   const int list = COUNT(atsc_program_table_start);
   int programs = 0;
   bool is_table = true;
-  if (combined->evidence > 0) {
+  if (combined->llr > 0) {
     SoftPacket packet = to_soft_packet(combined);
-    // Other tables can look much the same, except for their address and ID.
+    // Other tables can look much the same, except for their PID and ID.
     const int id_end = SECTION_START + 1;
     float id = match_common(&packet, 0, atsc_program_table_start, id_end);
     float contents =
@@ -641,7 +639,7 @@ static bool expect_first(AtscPsip *psip) {
   bool is_table = true;
   if (first->copies > 0) {
     SoftPacket packet = to_soft_packet(first);
-    // Other tables can look much the same, except for their address and ID.
+    // Other tables can look much the same, except for their PID and ID.
     const int id_end = SECTION_START + 1;
     float id = match_expected(&packet, psip->typical_first, 0, id_end);
     float contents = match_expected(&packet, psip->typical_first + id_end * 8,
@@ -847,7 +845,7 @@ static int payload_start(const uint8_t packet[PACKET_DATA]) {
   return PACKET_HEADER + (adaptation_field ? 1 + packet[PACKET_HEADER] : 0);
 }
 
-static int packet_address(const uint8_t packet[PACKET_DATA]) {
+static int packet_pid(const uint8_t packet[PACKET_DATA]) {
   return (packet[0] & 0x1f) << 8 | packet[1];
 }
 
@@ -863,9 +861,9 @@ static void expect_last_part(AtscPsip *psip,
 static void read_packet(AtscReceiver *receiver,
                         const uint8_t packet[PACKET_DATA]) {
   AtscPsip *psip = receiver->psip;
-  if (packet_address(packet) == PROGRAM_TABLE_PID)
+  if (packet_pid(packet) == PROGRAM_TABLE_PID)
     read_stream_id(receiver, packet);
-  if (packet_address(packet) != PSIP_PID || !(packet[2] & 0x10))
+  if (packet_pid(packet) != PSIP_PID || !(packet[2] & 0x10))
     return;
   int position = payload_start(packet);
   if (position >= PACKET_DATA)
@@ -921,91 +919,88 @@ static void find_fixed_bits(AtscPsip *psip) {
 }
 
 static void init_confidences(AtscPsip *psip) {
-  for (int weight = -128; weight < 128; weight++)
-    psip->confidence_of[weight + 128] =
-        to_confidence((float)weight / WEIGHT_SCALE);
+  for (int llr = -128; llr < 128; llr++)
+    psip->confidence_of[llr + 128] = to_confidence((float)llr / LLR_SCALE);
 }
 
-// The evidence that a packet is another copy, whatever its counter is.
+// The LLR that a packet is another copy, whatever its counter is.
 static float match_copy(const AtscPsip *psip, const CombinedPacket *combined,
                         const SoftPacket *packet) {
   float sum = 0;
   for (int counter = 0; counter < COUNTERS; counter++) {
-    float evidence = 0;
+    float llr = 0;
     for (int k = 0; k < VARYING_BITS; k++)
-      evidence +=
-          logf(1 + KNOWN_CONFIDENCE * combined->expected[varying_bit(k)] *
-                       psip->counter_signs[counter][k] *
-                       packet->confidence[varying_bit(k)]);
-    sum = counter == 0 ? evidence : add_logs(sum, evidence);
+      llr += logf(1 + KNOWN_CONFIDENCE * combined->expected[varying_bit(k)] *
+                          psip->counter_signs[counter][k] *
+                          packet->confidence[varying_bit(k)]);
+    sum = counter == 0 ? llr : add_logs(sum, llr);
   }
   return sum - logf(COUNTERS) +
          match_expected(packet, combined->expected, 0, PACKET_DATA);
 }
 
-// The evidence that a table starts in a packet, of whatever station.
+// The LLR that a table starts in a packet, of whatever station.
 static float match_first(const AtscPsip *psip, const SoftPacket *packet) {
   const int channels = COUNT(atsc_channel_table_start);
-  float evidence = match_expected(packet, psip->typical_first, 0, channels);
+  float llr = match_expected(packet, psip->typical_first, 0, channels);
   // Most packets need no closer look.
-  if (evidence + match_expected(packet, psip->typical_first + channels * 8,
-                                channels,
-                                channels + COUNT(atsc_channel_start)) <
+  if (llr + match_expected(packet, psip->typical_first + channels * 8, channels,
+                           channels + COUNT(atsc_channel_start)) <
       0)
     return 0;
   Layout layout;
-  return evidence + find_layout(packet, channels, layout);
+  return llr + find_layout(packet, channels, layout);
 }
 
-// The evidence that the program association table is in a packet.
+// The LLR that the program association table is in a packet.
 static float match_program_table(const SoftPacket *packet) {
   int programs;
-  float evidence = match_common(packet, 0, atsc_program_table_start,
-                                COUNT(atsc_program_table_start));
-  return evidence < 0 ? 0 : evidence + find_program_count(packet, &programs);
+  float llr = match_common(packet, 0, atsc_program_table_start,
+                           COUNT(atsc_program_table_start));
+  return llr < 0 ? 0 : llr + find_program_count(packet, &programs);
 }
 
-static float chance_of_copy(float evidence, float rate) {
-  return 1 / (1 + expf(fminf(-evidence, 80)) / rate);
+static float copy_probability(float llr, float rate) {
+  return 1 / (1 + expf(fminf(-llr, 80)) / rate);
 }
 
 // Noise that looks like a table attracts more of the same, but not as often or
 // as clearly as copies come. Every packet tells a little more about that.
-static bool is_noise(CombinedPacket *combined, float evidence, float rate) {
-  combined->noise_margin += logf(1 + rate * (expf(fminf(evidence, 80)) - 1));
+static bool is_noise(CombinedPacket *combined, float llr, float rate) {
+  combined->noise_margin += logf(1 + rate * (expf(fminf(llr, 80)) - 1));
   return combined->noise_margin < MIN_NOISE_MARGIN;
 }
 
-// If a packet is more like the first copy of something else, the one with more
-// evidence stays. Returns whether that is what has been collected so far.
-static bool outweighs(CombinedPacket *combined, float other) {
-  combined->evidence -= other;
-  return combined->evidence > 0;
+// If a packet is more like the first copy of something else, the one with the
+// higher LLR stays. Returns whether that is what has been collected so far.
+static bool remains_likelier(CombinedPacket *combined, float other) {
+  combined->llr -= other;
+  return combined->llr > 0;
 }
 
-// Adds the evidence of one copy, as far as its counter is known. The factor is
-// -1 to take it out again.
-static void add_varying(const AtscPsip *psip, const float chances[COUNTERS],
-                        const float evidence[VARYING_BITS], float factor,
+// Adds the LLRs of one copy, as far as its counter is known. The factor is -1
+// to take it out again.
+static void add_varying(const AtscPsip *psip,
+                        const float probabilities[COUNTERS],
+                        const float llr[VARYING_BITS], float factor,
                         float sum[VARYING_BITS]) {
   float signs[VARYING_BITS] = {0};
   for (int counter = 0; counter < COUNTERS; counter++)
     for (int k = 0; k < VARYING_BITS; k++)
-      signs[k] += chances[counter] * psip->counter_signs[counter][k];
+      signs[k] += probabilities[counter] * psip->counter_signs[counter][k];
   for (int k = 0; k < VARYING_BITS; k++)
-    sum[k] += factor * signs[k] * evidence[k];
+    sum[k] += factor * signs[k] * llr[k];
 }
 
 // How likely a copy has which counter, given the sum of the others. Returns the
-// evidence that it is a copy at all, but for a part that the sum does not
-// change.
-static float weigh_counters(const AtscPsip *psip,
-                            const float evidence[VARYING_BITS],
-                            const float sum[VARYING_BITS],
-                            float chances[COUNTERS]) {
+// LLR that it is a copy at all, but for a part that the sum does not change.
+static float estimate_counters(const AtscPsip *psip,
+                               const float llr[VARYING_BITS],
+                               const float sum[VARYING_BITS],
+                               float probabilities[COUNTERS]) {
   float match[VARYING_BITS], fits[COUNTERS], best_fit = -INFINITY;
   for (int k = 0; k < VARYING_BITS; k++)
-    match[k] = evidence[k] * to_confidence(sum[k]) / 2;
+    match[k] = llr[k] * to_confidence(sum[k]) / 2;
   for (int counter = 0; counter < COUNTERS; counter++) {
     fits[counter] = 0;
     for (int k = 0; k < VARYING_BITS; k++)
@@ -1014,53 +1009,53 @@ static float weigh_counters(const AtscPsip *psip,
   }
   float total = 0;
   for (int counter = 0; counter < COUNTERS; counter++)
-    total += chances[counter] = expf(fits[counter] - best_fit);
+    total += probabilities[counter] = expf(fits[counter] - best_fit);
   for (int counter = 0; counter < COUNTERS; counter++)
-    chances[counter] /= total;
+    probabilities[counter] /= total;
   return best_fit + logf(total / COUNTERS);
 }
 
 // Goes over all copies a few times, weighing the counters of each by how well
-// they agree with the others. Returns the evidence for the outcome: how well
-// the copies agree, and how little had to be assumed for that.
+// they agree with the others. Returns the LLR of the outcome: how well the
+// copies agree, and how little had to be assumed for that.
 static float settle_counters(const AtscPsip *psip,
                              const CombinedPacket *combined,
-                             float chances[MAX_COPIES][COUNTERS], int rounds,
-                             float sum[VARYING_BITS]) {
+                             float probabilities[MAX_COPIES][COUNTERS],
+                             int rounds, float sum[VARYING_BITS]) {
   memset(sum, 0, VARYING_BITS * sizeof *sum);
   for (int copy = 0; copy < combined->copies; copy++)
-    add_varying(psip, chances[copy], combined->varying[copy], 1, sum);
+    add_varying(psip, probabilities[copy], combined->varying[copy], 1, sum);
   for (int turn = 0; turn < rounds * combined->copies; turn++) {
     int copy = turn % combined->copies;
-    add_varying(psip, chances[copy], combined->varying[copy], -1, sum);
-    weigh_counters(psip, combined->varying[copy], sum, chances[copy]);
-    add_varying(psip, chances[copy], combined->varying[copy], 1, sum);
+    add_varying(psip, probabilities[copy], combined->varying[copy], -1, sum);
+    estimate_counters(psip, combined->varying[copy], sum, probabilities[copy]);
+    add_varying(psip, probabilities[copy], combined->varying[copy], 1, sum);
   }
-  float evidence = 0;
+  float llr = 0;
   for (int k = 0; k < VARYING_BITS; k++)
-    evidence += log_cosh(sum[k] / 2);
+    llr += log_cosh(sum[k] / 2);
   for (int copy = 0; copy < combined->copies; copy++)
     for (int counter = 0; counter < COUNTERS; counter++)
-      evidence -= chances[copy][counter] *
-                  logf(COUNTERS * chances[copy][counter] + 1e-20f); // not of 0
-  return evidence;
+      llr -= probabilities[copy][counter] *
+             logf(COUNTERS * probabilities[copy][counter] + 1e-20f); // not of 0
+  return llr;
 }
 
 // Every copy that comes in tells more about the counters of the others too.
 // Going on from the last solution can lead nowhere, so also try a random one.
 static void revise_counters(AtscPsip *psip, CombinedPacket *combined) {
   float sum[VARYING_BITS], new_sum[VARYING_BITS];
-  float chances[MAX_COPIES][COUNTERS] = {{0}};
+  float probabilities[MAX_COPIES][COUNTERS] = {{0}};
   for (int copy = 0; copy < combined->copies; copy++) {
     psip->random = psip->random * 1664525 + 1013904223;
-    chances[copy][psip->random >> (32 - COUNTER_BITS)] = 1;
+    probabilities[copy][psip->random >> (32 - COUNTER_BITS)] = 1;
   }
-  float evidence =
-      settle_counters(psip, combined, combined->counter_chances, 1, sum);
-  if (settle_counters(psip, combined, chances, SETTLING_ROUNDS, new_sum) >
-      evidence) {
-    memcpy(combined->counter_chances, chances,
-           (size_t)combined->copies * sizeof chances[0]);
+  float llr =
+      settle_counters(psip, combined, combined->counter_probabilities, 1, sum);
+  if (settle_counters(psip, combined, probabilities, SETTLING_ROUNDS, new_sum) >
+      llr) {
+    memcpy(combined->counter_probabilities, probabilities,
+           (size_t)combined->copies * sizeof probabilities[0]);
     memcpy(sum, new_sum, sizeof sum);
   }
   for (int k = 0; k < VARYING_BITS; k++)
@@ -1070,33 +1065,34 @@ static void revise_counters(AtscPsip *psip, CombinedPacket *combined) {
 // Adds what is the same in every copy: the contents, and the parity bits that
 // no counter changes.
 static void add_contents(const AtscPsip *psip, CombinedPacket *combined,
-                         const int8_t weights[CODEWORD_BITS], float evidence,
+                         const int8_t bit_llrs[CODEWORD_BITS], float llr,
                          float scale) {
-  combined->evidence += evidence;
+  combined->llr += llr;
   for (int bit = 0; bit < PACKET_BITS; bit++)
-    combined->sum[bit] += scale * (float)weights[bit];
+    combined->sum[bit] += scale * (float)bit_llrs[bit];
   for (int k = 0; k < VARYING_BITS; k++)
     if (psip->is_fixed[k])
-      combined->sum[varying_bit(k)] += scale * (float)weights[varying_bit(k)];
+      combined->sum[varying_bit(k)] += scale * (float)bit_llrs[varying_bit(k)];
 }
 
 static void add_copy(AtscPsip *psip, CombinedPacket *combined,
-                     const int8_t weights[CODEWORD_BITS], float evidence) {
-  const float scale = chance_of_copy(evidence, COPY_RATE) / WEIGHT_SCALE;
-  add_contents(psip, combined, weights, evidence, scale);
+                     const int8_t bit_llrs[CODEWORD_BITS], float llr) {
+  const float scale = copy_probability(llr, COPY_RATE) / LLR_SCALE;
+  add_contents(psip, combined, bit_llrs, llr, scale);
   if (combined->copies == MAX_COPIES) { // forget the oldest
     psip->finished_copies++;
     size_t rest = (size_t)--combined->copies;
-    memmove(combined->counter_chances, combined->counter_chances + 1,
-            rest * sizeof combined->counter_chances[0]);
+    memmove(combined->counter_probabilities,
+            combined->counter_probabilities + 1,
+            rest * sizeof combined->counter_probabilities[0]);
     memmove(combined->varying, combined->varying + 1,
             rest * sizeof combined->varying[0]);
   }
   int copy = combined->copies++;
   for (int counter = 0; counter < COUNTERS; counter++)
-    combined->counter_chances[copy][counter] = 1.0f / COUNTERS;
+    combined->counter_probabilities[copy][counter] = 1.0f / COUNTERS;
   for (int k = 0; k < VARYING_BITS; k++)
-    combined->varying[copy][k] = scale * (float)weights[varying_bit(k)];
+    combined->varying[copy][k] = scale * (float)bit_llrs[varying_bit(k)];
   revise_counters(psip, combined);
 }
 
@@ -1165,21 +1161,21 @@ static bool repair_by_parity(const CombinedPacket *combined,
 }
 
 // Whether all copies together fit this codeword, whatever their counters are.
-// `baseline` is the part of their evidence that weigh_counters() leaves out.
+// `baseline` is the part of their LLR that estimate_counters() leaves out.
 static bool fits_copies(const AtscPsip *psip, const CombinedPacket *combined,
                         const uint8_t codeword[SEGMENT_BYTES],
                         const float baseline[MAX_COPIES]) {
-  float expected[VARYING_BITS], chances[COUNTERS], evidence = 0;
+  float expected[VARYING_BITS], probabilities[COUNTERS], llr = 0;
   for (int k = 0; k < VARYING_BITS; k++)
     expected[k] = bit_at(codeword, varying_bit(k)) ? 100 : -100;
   for (int copy = 0; copy < combined->copies; copy++) {
-    evidence +=
-        weigh_counters(psip, combined->varying[copy], expected, chances) -
-        baseline[copy];
-    if (evidence < REJECTED_FIT) // nearly all give up here
+    llr += estimate_counters(psip, combined->varying[copy], expected,
+                             probabilities) -
+           baseline[copy];
+    if (llr < REJECTED_FIT) // nearly all give up here
       return false;
   }
-  return evidence >= ACCEPTED_FIT;
+  return llr >= ACCEPTED_FIT;
 }
 
 // The parity bits that are the same with any counter, one after another
@@ -1256,12 +1252,12 @@ static bool repair(const AtscPsip *psip, const CombinedPacket *combined,
 
 // Returns whether the program association table is in this packet.
 static bool look_for_program_table(AtscReceiver *receiver,
-                                   const int8_t weights[CODEWORD_BITS],
+                                   const int8_t bit_llrs[CODEWORD_BITS],
                                    const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
   CombinedPacket *program_table = &psip->program_table;
   float copy = 0;
-  if (program_table->evidence > 0) {
+  if (program_table->llr > 0) {
     copy = match_copy(psip, program_table, packet);
     if (is_noise(program_table, copy, PROGRAM_TABLE_RATE)) {
       clear_combined(program_table);
@@ -1270,16 +1266,16 @@ static bool look_for_program_table(AtscReceiver *receiver,
     }
   }
   float other = match_program_table(packet);
-  float evidence = fmaxf(copy, other);
-  float chance = chance_of_copy(evidence, PROGRAM_TABLE_RATE);
-  if (chance < MIN_CHANCE)
+  float llr = fmaxf(copy, other);
+  float probability = copy_probability(llr, PROGRAM_TABLE_RATE);
+  if (probability < MIN_PROBABILITY)
     return false;
   if (other > copy) {
-    if (outweighs(program_table, other))
+    if (remains_likelier(program_table, other))
       return true;
     clear_combined(program_table);
   }
-  add_contents(psip, program_table, weights, evidence, chance / WEIGHT_SCALE);
+  add_contents(psip, program_table, bit_llrs, llr, probability / LLR_SCALE);
   bool is_table = expect_program_table(psip);
   uint8_t codeword[SEGMENT_BYTES];
   bool repaired = repair_by_contents(psip, program_table, codeword);
@@ -1305,7 +1301,7 @@ static void clear_first(AtscPsip *psip) {
 
 // Returns whether a table starts in this packet.
 static bool look_for_first(AtscReceiver *receiver, int64_t number,
-                           const int8_t weights[CODEWORD_BITS],
+                           const int8_t bit_llrs[CODEWORD_BITS],
                            const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
   CombinedPacket *first = &psip->first;
@@ -1320,15 +1316,15 @@ static bool look_for_first(AtscReceiver *receiver, int64_t number,
     }
   }
   float other = match_first(psip, packet); // or the start of another table
-  float evidence = fmaxf(copy, other);
-  if (chance_of_copy(evidence, COPY_RATE) < MIN_CHANCE)
+  float llr = fmaxf(copy, other);
+  if (copy_probability(llr, COPY_RATE) < MIN_PROBABILITY)
     return false;
   if (other > copy) {
-    if (outweighs(first, other))
+    if (remains_likelier(first, other))
       return true;
     clear_first(psip);
   }
-  add_copy(psip, first, weights, evidence);
+  add_copy(psip, first, bit_llrs, llr);
   psip->kept.latest_copy = number;
   bool is_table = expect_first(psip);
   uint8_t codeword[SEGMENT_BYTES];
@@ -1345,50 +1341,50 @@ static bool look_for_first(AtscReceiver *receiver, int64_t number,
 }
 
 // Where in this packet the rest of the table most likely starts, or 0 if it
-// does not, and the evidence for it. If it follows right behind the last part,
-// the address is enough: another table cannot start before this one ends.
+// does not, and its LLR. If it follows right behind the last part, the PID is
+// enough: another table cannot start before this one ends.
 static int find_start(const AtscPsip *psip, const SoftPacket *packet,
-                      bool follows, float *best_evidence) {
+                      bool follows, float *best_llr) {
   enum { QUICK_BYTES = 32 };
   const CombinedPacket *next = &psip->next;
   int best_start = 0;
-  *best_evidence = 0;
+  *best_llr = 0;
   for (int start = PACKET_HEADER; start <= LAST_START; start++) {
     if (!can_start_at(psip, start) ||
         match_expected(packet, psip->next_expected, start,
                        start + QUICK_BYTES) < 0)
       continue;
-    float evidence = start == PACKET_HEADER ? 0 : logf(FILLER_IN_FRONT);
+    float llr = start == PACKET_HEADER ? 0 : logf(FILLER_IN_FRONT);
     if (start == next->start) {
-      evidence += match_copy(psip, next, packet);
+      llr += match_copy(psip, next, packet);
     } else {
       float expected[CODEWORD_BITS];
       expect_next_at(psip, start, expected);
       for (int bit = 0; bit < CODEWORD_BITS; bit++)
         expected[bit] = to_confidence(expected[bit]);
-      evidence += match_expected(packet, expected, 0, PACKET_DATA);
+      llr += match_expected(packet, expected, 0, PACKET_DATA);
     }
-    if (evidence > *best_evidence) {
-      *best_evidence = evidence;
+    if (llr > *best_llr) {
+      *best_llr = llr;
       best_start = start;
     }
   }
   if (!follows)
     return best_start;
-  float address =
+  float pid_llr =
       match_common(packet, 0, NEXT_PART_START, COUNT(NEXT_PART_START));
-  if (best_start == 0 || address > *best_evidence) {
-    *best_evidence = address;
+  if (best_start == 0 || pid_llr > *best_llr) {
+    *best_llr = pid_llr;
     best_start = PACKET_HEADER;
   }
-  *best_evidence += logf(FOLLOWING_RATE / COPY_RATE);
+  *best_llr += logf(FOLLOWING_RATE / COPY_RATE);
   return best_start;
 }
 
 // Whether this is another copy of the packet with the last part that was read
 static bool is_last_part(const AtscPsip *psip, const SoftPacket *packet) {
-  float evidence = match_expected(packet, psip->last_part, 0, PACKET_DATA);
-  return chance_of_copy(evidence, COPY_RATE) > 0.5f;
+  float llr = match_expected(packet, psip->last_part, 0, PACKET_DATA);
+  return copy_probability(llr, COPY_RATE) > 0.5f;
 }
 
 // Whether a packet comes right behind a copy of the last part. Notes if it is
@@ -1404,22 +1400,22 @@ static bool follows_last_part(const AtscPsip *psip, int64_t number,
 
 // Returns whether the next part of the table is in this packet.
 static bool look_for_next(AtscReceiver *receiver,
-                          const int8_t weights[CODEWORD_BITS],
+                          const int8_t bit_llrs[CODEWORD_BITS],
                           const SoftPacket *packet, bool follows) {
   AtscPsip *psip = receiver->psip;
   CombinedPacket *next = &psip->next;
-  float evidence;
-  int start = find_start(psip, packet, follows, &evidence);
-  if (chance_of_copy(evidence, COPY_RATE) < MIN_CHANCE)
+  float llr;
+  int start = find_start(psip, packet, follows, &llr);
+  if (copy_probability(llr, COPY_RATE) < MIN_PROBABILITY)
     return false;
   if (start != next->start) {
-    if (outweighs(next, evidence))
+    if (remains_likelier(next, llr))
       return true;
     clear_combined(next);
     next->start = start;
     expect_next_at(psip, start, next->prior);
   }
-  add_copy(psip, next, weights, evidence);
+  add_copy(psip, next, bit_llrs, llr);
   update_expected(next);
   uint8_t codeword[SEGMENT_BYTES];
   if (!repair(psip, next, codeword))
@@ -1512,28 +1508,28 @@ static bool read_channels(AtscReceiver *receiver, int64_t number,
          copies > atomic_load(&receiver->stats.psip_copies);
 }
 
-static void unpack(const AtscPsip *psip, const int8_t weights[CODEWORD_BITS],
+static void unpack(const AtscPsip *psip, const int8_t bit_llrs[CODEWORD_BITS],
                    SoftPacket *packet) {
   for (int bit = 0; bit < CODEWORD_BITS; bit++)
-    packet->confidence[bit] = psip->confidence_of[weights[bit] + 128];
+    packet->confidence[bit] = psip->confidence_of[bit_llrs[bit] + 128];
 }
 
-// Gets a packet ready to be compared with others.
-static void prepare(SoftPacket *packet) {
+// For the match_ functions
+static void prepare_to_match(SoftPacket *packet) {
   // The counter tells the others nothing by itself.
   memset(packet->confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
-  atsc_weigh_background(packet->confidence, FILLER_SHARE, packet->background);
+  atsc_background_llr(packet->confidence, FILLER_SHARE, packet->background);
 }
 
 static void keep_packet(AtscPsip *psip, int64_t number,
-                        const int8_t weights[CODEWORD_BITS]) {
+                        const int8_t bit_llrs[CODEWORD_BITS]) {
   KeptPackets *kept = &psip->kept;
   if (psip->first.copies == 0 || kept->count == MOST_KEPT ||
       number >= kept->latest_copy + KEPT_PER_COPY)
     return;
   PsipPacket *packet = &kept->packets[kept->count++];
   packet->number = number;
-  memcpy(packet->weights, weights, sizeof packet->weights);
+  memcpy(packet->bit_llrs, bit_llrs, sizeof packet->bit_llrs);
 }
 
 // Looks for the next part of the table in a few of the packets that were kept.
@@ -1545,26 +1541,26 @@ static bool search_kept(AtscReceiver *receiver) {
   for (int k = 0; k < KEPT_PER_COPY && kept->searched < kept->count; k++) {
     const PsipPacket *input = &kept->packets[kept->searched++];
     SoftPacket packet;
-    unpack(psip, input->weights, &packet);
-    prepare(&packet);
+    unpack(psip, input->bit_llrs, &packet);
+    prepare_to_match(&packet);
     bool follows =
         follows_last_part(psip, input->number, &packet, &kept->after_last_part);
-    found |= look_for_next(receiver, input->weights, &packet, follows);
+    found |= look_for_next(receiver, input->bit_llrs, &packet, follows);
   }
   return found;
 }
 
 static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
-                                const int8_t weights[CODEWORD_BITS]) {
+                                const int8_t bit_llrs[CODEWORD_BITS]) {
   AtscPsip *psip = receiver->psip;
   SoftPacket packet;
-  unpack(psip, weights, &packet);
+  unpack(psip, bit_llrs, &packet);
   if (!psip->complete && read_channels(receiver, number, &packet))
     report_progress(receiver);
   if (psip->next_bytes > 0 && number % SEARCH_INTERVAL == 0 &&
       search_kept(receiver))
     report_progress(receiver);
-  prepare(&packet);
+  prepare_to_match(&packet);
   uint8_t table[PACKET_DATA];
   if (!receiver->station.id_known &&
       atsc_id_reader_add(psip->id_reader, number, packet.confidence, table))
@@ -1572,15 +1568,15 @@ static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
   if (is_empty(&packet))
     return;
   if (!receiver->station.id_known &&
-      look_for_program_table(receiver, weights, &packet))
+      look_for_program_table(receiver, bit_llrs, &packet))
     return;
-  bool found = look_for_first(receiver, number, weights, &packet);
+  bool found = look_for_first(receiver, number, bit_llrs, &packet);
   if (psip->next_bytes > 0) {
     bool follows =
         follows_last_part(psip, number, &packet, &psip->after_last_part);
-    found = found || look_for_next(receiver, weights, &packet, follows);
+    found = found || look_for_next(receiver, bit_llrs, &packet, follows);
   } else if (!psip->complete) {
-    keep_packet(psip, number, weights);
+    keep_packet(psip, number, bit_llrs);
   }
   if (found)
     report_progress(receiver);
@@ -1589,8 +1585,7 @@ static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
 // --- Interface ---
 
 void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]) {
-  if (packet_address(packet) != PROGRAM_TABLE_PID &&
-      packet_address(packet) != PSIP_PID)
+  if (packet_pid(packet) != PROGRAM_TABLE_PID && packet_pid(packet) != PSIP_PID)
     return;
   PsipPacket *output = atsc_queue_begin_write(&receiver->packets);
   output->intact = true;
@@ -1599,11 +1594,11 @@ void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]) {
 }
 
 void atsc_psip_send_damaged(AtscReceiver *receiver, int64_t number,
-                            const int8_t weights[CODEWORD_BITS]) {
+                            const int8_t bit_llrs[CODEWORD_BITS]) {
   PsipPacket *output = atsc_queue_begin_write(&receiver->packets);
   output->intact = false;
   output->number = number;
-  memcpy(output->weights, weights, sizeof output->weights);
+  memcpy(output->bit_llrs, bit_llrs, sizeof output->bit_llrs);
   atsc_queue_end_write(&receiver->packets);
 }
 
@@ -1616,7 +1611,7 @@ void *atsc_psip_run(void *arg) {
       if (input->intact)
         read_packet(receiver, input->bytes);
       else
-        read_damaged_packet(receiver, input->number, input->weights);
+        read_damaged_packet(receiver, input->number, input->bit_llrs);
     }
     atsc_queue_end_read(&receiver->packets);
   }

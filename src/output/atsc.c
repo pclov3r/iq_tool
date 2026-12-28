@@ -24,7 +24,6 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NEEDED_MER_DB 14
 #define STATION_INTERVAL_SEC 30
 #define STATION_WAIT_SEC 2 // for more channels, before showing some
 #define STREAM_BUFFER_BYTES (8 * 1024 * 1024) // about 3 seconds
@@ -228,18 +227,15 @@ static void report_status(AtscOutputContext *data) {
   atsc_get_status(data->receiver, &status);
 
   double now = platform_get_time();
-  bool measured =
-      status.state == ATSC_STATE_LOCKED || status.state == ATSC_STATE_WEAK;
+  bool measured = status.state == ATSC_STATE_LOCKED ||
+                  status.state == ATSC_STATE_BELOW_VIDEO_THRESHOLD;
   report_station(data, &status.station, measured, now);
 
   bool changed = status.state != data->last_status.state;
   if (!changed && now - data->last_status_time < CONSOLE_UPDATE_INTERVAL_SEC)
     return;
 
-  if (changed && status.state == ATSC_STATE_WEAK) {
-    log_info("ATSC: %s (MER of about %d dB), trying to read channel names",
-             atsc_state_text(status.state), NEEDED_MER_DB);
-  } else if (changed || !measured) {
+  if (changed || !measured) {
     log_info("ATSC: %s", atsc_state_text(status.state));
   } else {
     log_info("ATSC: dBFS: %.1f",
@@ -402,7 +398,7 @@ static void output_atsc_cleanup(ModuleContext *context) {
   log_info("ATSC: Total packets: %" PRIu64 " good, %" PRIu64
            " corrected, %" PRIu64 " bad, BER: %s, lock lost %" PRIu64 " times.",
            status.good_packets, status.corrected_packets, status.bad_packets,
-           ber_text, status.relocks);
+           ber_text, status.lock_losses);
   atomic_store_explicit(&app->stats.final_output_size_bytes,
                         (int_least64_t)data->bytes_written,
                         memory_order_relaxed);

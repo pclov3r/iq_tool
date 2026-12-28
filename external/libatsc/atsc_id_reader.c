@@ -5,7 +5,7 @@
  * Far below the noise no packet can be told from another. But a lot is known
  * about the one with the program association table. Stations send it like
  * clockwork, about 12 times a second. Most count their programs up from 1 or 3,
- * at addresses that follow from the numbers, and then there is only filler. And
+ * at PIDs that follow from the numbers, and then there is only filler. And
  * a counter in the packet goes up by one each time.
  *
  * So first find the interval, by adding up how much each packet looks like such
@@ -24,8 +24,8 @@
 
 enum {
   // The table
-  LAST_NUMBER = 63,  // of a program
-  FIRST_ADDRESS = 3, // of the table of a program, times 16
+  LAST_NUMBER = 63, // of a program
+  FIRST_PID = 3,    // of the table of a program, times 16
   GUESSES = 2 * MOST_PROGRAMS,
   IDS = 1 << 16,
   VERSIONS = 32,
@@ -69,10 +69,10 @@ enum {
 #define MAX_SCORE 30.0f        // of a packet, so that none outweighs all others
 #define USUAL_EMPTY_SHARE 0.2f // of all packets
 #define USUAL_LOOKALIKE_SHARE 0.001f
-#define SKIPPED_NUMBER_COST 4.0f // evidence against such a list of programs
+#define SKIPPED_NUMBER_COST 4.0f // LLR, against such a list of programs
 #define ODD_PROGRAM_COST 10.0f
-// For an ID, the evidence of the checksum and the parity. With the wrong
-// programs, another ID can lead as well, but it does not really fit.
+// For an ID, the LLR from the checksum and the parity. With the wrong programs,
+// another ID can lead as well, but it does not really fit.
 #define MIN_LEAD 15.0f // over the second best ID
 #define MIN_PROOF 20.0f
 
@@ -92,10 +92,10 @@ struct AtscIdReader {
   float seen_lookalikes[LOOKALIKES];
 
   // By guess: each number of programs, counted from 1 and from 3 on
-  float fits[GUESSES];            // evidence
+  float fits[GUESSES];            // LLRs
   float seen_at[GUESSES][WINDOW]; // how often the table was in each place
-  // The evidence for each bit. The counter in the packet is the same only every
-  // 16th time, so there is one sum for each turn.
+  // The LLR of each bit. The counter in the packet is the same only every 16th
+  // time, so there is one sum for each turn.
   float sums[GUESSES][COUNTERS][CODEWORD_BITS];
 };
 
@@ -107,8 +107,8 @@ static int list_end(int programs) {
 
 // --- What a packet looks like ---
 
-// The evidence for a byte: the sum of log(1 + x) over its bits, where x is
-// always small on a weak signal.
+// The LLR of a byte: the sum of log(1 + x) over its bits, where x is always
+// small on a weak signal.
 static float match_byte(const float *confidence, uint8_t value, uint8_t known) {
   float sum = 0;
   for (int bit = 0; bit < 8; bit++) {
@@ -127,7 +127,7 @@ static float match_bytes(const float *confidence, const CommonByte *bytes,
   return sum;
 }
 
-// The evidence that there is only filler from each byte on
+// The LLR that there is only filler from each byte on
 static void match_filler(const float confidence[CODEWORD_BITS],
                          float filler[PACKET_DATA + 1]) {
   filler[PACKET_DATA] = 0;
@@ -136,13 +136,13 @@ static void match_filler(const float confidence[CODEWORD_BITS],
         filler[byte + 1] + match_byte(confidence + byte * 8, 0xff, 0xff);
 }
 
-// A program in the list: its number, and the usual address of its own table
+// A program in the list: its number, and the usual PID of its own table
 static void write_program(uint8_t entry[PROGRAM_BYTES], int number, int first) {
-  int address = (number - first + FIRST_ADDRESS) << 4;
+  int pid = (number - first + FIRST_PID) << 4;
   entry[0] = 0;
   entry[1] = (uint8_t)number;
-  entry[2] = (uint8_t)(0xe0 | address >> 8);
-  entry[3] = (uint8_t)address;
+  entry[2] = (uint8_t)(0xe0 | pid >> 8);
+  entry[3] = (uint8_t)pid;
 }
 
 static void match_guesses(const float confidence[CODEWORD_BITS],
@@ -165,8 +165,8 @@ static void match_guesses(const float confidence[CODEWORD_BITS],
   }
 }
 
-// The evidence for a lookalike instead of just any packet, given how common
-// each kind is. Adds to how often they were seen.
+// The LLR of a lookalike instead of just any packet, given how common each kind
+// is. Adds to how often they were seen.
 static float match_lookalikes(const float confidence[CODEWORD_BITS],
                               const float filler[PACKET_DATA + 1],
                               const float shares[LOOKALIKES],
@@ -178,7 +178,7 @@ static float match_lookalikes(const float confidence[CODEWORD_BITS],
       {0x02, 0xff}, {0xb0, 0xff}, {0x00, 0x00},               // table, length
       {0x00, 0xff}, {0x00, 0xe0},                             // number
       {0xc1, 0xc1}, {0x00, 0xff}, {0x00, 0xff}, // version, sections
-      {0xe0, 0xff}, {0x00, 0x0f},               // address of the clock
+      {0xe0, 0xff}, {0x00, 0x0f},               // PID of the clock
       {0xf0, 0xff}, {0x00, 0xe0}};              // length of the description
   enum {
     EMPTY_START = sizeof empty_start / sizeof *empty_start,
@@ -242,25 +242,27 @@ static int order_scores(AtscIdReader *reader, int most) {
   return count;
 }
 
-// The interval after which the scores are most like before, in whole bins
+// The interval with the highest autocorrelation of the scores, in whole bins
 static int find_rough_interval(const float *scores, int count) {
-  float likeness[LONGEST_INTERVAL + 1];
+  float autocorrelation[LONGEST_INTERVAL + 1];
   int best = SHORTEST_INTERVAL;
   for (int interval = best; interval <= LONGEST_INTERVAL; interval++) {
-    likeness[interval] = 0;
+    autocorrelation[interval] = 0;
     for (int bin = interval; bin < count; bin++)
-      likeness[interval] += scores[bin] * scores[bin - interval];
-    if (likeness[interval] > likeness[best])
+      autocorrelation[interval] += scores[bin] * scores[bin - interval];
+    if (autocorrelation[interval] > autocorrelation[best])
       best = interval;
   }
   // After twice the interval they are just as much alike.
   if (best / 2 >= SHORTEST_INTERVAL &&
-      likeness[best / 2] > 0.7f * likeness[best])
+      autocorrelation[best / 2] > 0.7f * autocorrelation[best])
     best /= 2;
   return best;
 }
 
-// Adds up the scores by their place in the interval. Returns the highest sum.
+// Folds the scores: cuts them into pieces as long as the interval and adds
+// those up, as astronomers do to find pulsars. Only with the right interval the
+// tables all end up in the same place. Returns the highest sum.
 static float fold_scores(const float *scores, int count, double interval,
                          int *place) {
   float sums[LONGEST_INTERVAL + JITTER] = {0};
@@ -278,7 +280,7 @@ static float fold_scores(const float *scores, int count, double interval,
   return sums[*place];
 }
 
-static void start_over(AtscIdReader *reader) {
+static void reset_search(AtscIdReader *reader) {
   reader->interval = 0;
   reader->unclear_checks = 0;
   reader->windows = 0;
@@ -323,7 +325,7 @@ static void find_interval(AtscIdReader *reader) {
     power += scores[bin] * scores[bin];
   if (highest < MIN_CLARITY * sqrtf(power / (float)interval)) {
     if (known && ++reader->unclear_checks == MOST_UNCLEAR_CHECKS)
-      start_over(reader);
+      reset_search(reader);
     return;
   }
   reader->unclear_checks = 0;
@@ -369,23 +371,22 @@ static void add_window(AtscIdReader *reader) {
   for (int guess = 0; guess < GUESSES; guess++) {
     float *seen_at = reader->seen_at[guess];
     float *sum = reader->sums[guess][reader->turn % COUNTERS];
-    float chances[WINDOW], best = -INFINITY, total = 0;
+    float probabilities[WINDOW], best = -INFINITY, total = 0;
     for (int place = 0; place < WINDOW; place++) {
-      chances[place] =
+      probabilities[place] =
           fits[place][guess] - lookalikes[place] +
           logf((seen_at[place] + 1) / (float)(reader->windows + WINDOW));
-      best = fmaxf(best, chances[place]);
+      best = fmaxf(best, probabilities[place]);
     }
     for (int place = 0; place < WINDOW; place++)
-      total += chances[place] = expf(chances[place] - best);
+      total += probabilities[place] = expf(probabilities[place] - best);
     reader->fits[guess] += best + logf(total);
     for (int place = 0; place < WINDOW; place++) {
-      float chance = chances[place] / total;
-      seen_at[place] += chance;
-      // The logarithm of how much likelier a 1 is than a 0 is about twice the
-      // confidence.
+      float probability = probabilities[place] / total;
+      seen_at[place] += probability;
+      // The LLR of a bit is about twice the confidence in it.
       for (int bit = 0; bit < CODEWORD_BITS; bit++)
-        sum[bit] += 2 * chance * reader->window[place][bit];
+        sum[bit] += 2 * probability * reader->window[place][bit];
     }
   }
   reader->windows++;
@@ -409,40 +410,38 @@ static int ranked_guess(const AtscIdReader *reader, int rank) {
 // The sum of all turns, if the counter in the packet started like this and went
 // up by `step` each time. The code is linear: a certain change of the counter
 // always flips the same bits.
-static void add_turns(const AtscIdReader *reader, int guess, int counter,
-                      int step, float evidence[CODEWORD_BITS]) {
-  memset(evidence, 0, CODEWORD_BITS * sizeof *evidence);
+static void combine_counters(const AtscIdReader *reader, int guess, int counter,
+                             int step, float llr[CODEWORD_BITS]) {
+  memset(llr, 0, CODEWORD_BITS * sizeof *llr);
   for (int turn = 0; turn < COUNTERS; turn++) {
     const float *sum = reader->sums[guess][turn];
     uint8_t flips[SEGMENT_BYTES] = {
         [PACKET_HEADER - 1] = (uint8_t)((counter + turn * step) % COUNTERS)};
     atsc_rs_parity(flips, flips + PACKET_DATA);
     for (int bit = 0; bit < CODEWORD_BITS; bit++)
-      evidence[bit] += bit_at(flips, bit) ? -sum[bit] : sum[bit];
+      llr[bit] += bit_at(flips, bit) ? -sum[bit] : sum[bit];
   }
 }
 
 // --- Reading ---
 
-// The evidence that these bytes are there, and not just any others. A clear bit
-// that is wrong counts more than one that is right.
-static float compare_bytes(const float *evidence, const uint8_t *bytes,
-                           int count) {
+// The LLR that these bytes are there, and not just any others. A clear bit that
+// is wrong counts more than one that is right.
+static float compare_bytes(const float *llr, const uint8_t *bytes, int count) {
   float sum = 0;
   for (int bit = 0; bit < count * 8; bit++)
-    sum += logf(
-        2 / (1 + expf(bit_at(bytes, bit) ? -evidence[bit] : evidence[bit])));
+    sum += logf(2 / (1 + expf(bit_at(bytes, bit) ? -llr[bit] : llr[bit])));
   return sum;
 }
 
 // Which programs there are. Some numbers can be left out, and a few stations
 // have programs in any order.
-static void read_programs(const float evidence[CODEWORD_BITS], int guess,
+static void read_programs(const float llr[CODEWORD_BITS], int guess,
                           uint8_t codeword[SEGMENT_BYTES]) {
   const int first = first_number(guess);
   int expected = first;
   for (int k = 0; k < program_count(guess); k++) {
-    const float *bits = evidence + list_end(k) * 8;
+    const float *bits = llr + list_end(k) * 8;
     uint8_t *entry = codeword + list_end(k), tried[PROGRAM_BYTES];
     float best = -INFINITY;
     for (int number = expected; number <= LAST_NUMBER; number++) {
@@ -454,7 +453,7 @@ static void read_programs(const float evidence[CODEWORD_BITS], int guess,
         memcpy(entry, tried, sizeof tried);
       }
     }
-    write_program(tried, 0, FIRST_ADDRESS);
+    write_program(tried, 0, FIRST_PID);
     for (int bit = 0; bit < 8; bit++) {
       tried[1] |= (uint8_t)((bits[1 * 8 + bit] > 0) << (7 - bit));
       tried[3] |= (uint8_t)((bits[3 * 8 + bit] > 0) << (7 - bit));
@@ -483,15 +482,14 @@ static void write_table(uint8_t codeword[SEGMENT_BYTES], int programs, int id,
   atsc_rs_parity(codeword, codeword + PACKET_DATA);
 }
 
-// Which bits of the ID flip a bit of the codeword, and the evidence for that
-// bit as it is with ID 0
+// Which bits of the ID flip a bit of the codeword, and the LLR of that bit as
+// it is with ID 0
 typedef struct {
   uint16_t flipped_by;
-  float evidence;
+  float llr;
 } IdBit;
 
-// The evidence counts as negative if the ID flips the bit an odd number of
-// times.
+// The LLR counts as negative if the ID flips the bit an odd number of times.
 static float id_sign(int flipped_by, int id) {
   return __builtin_parity((unsigned)(flipped_by & id)) ? -1.0f : 1.0f;
 }
@@ -523,7 +521,7 @@ static float highest_value(const float values[BLOCK_IDS]) {
   return highest[0];
 }
 
-// Adds up the evidence for each ID of a block.
+// Adds up the LLRs for each ID of a block.
 static void rate_ids(const IdBit *bits, int count, int block,
                      float fits[BLOCK_IDS]) {
   float signs[COLUMNS][COLUMNS];
@@ -534,12 +532,11 @@ static void rate_ids(const IdBit *bits, int count, int block,
   memset(fits, 0, BLOCK_IDS * sizeof *fits);
   for (int k = 0; k < count; k++) {
     const int flipped_by = bits[k].flipped_by;
-    const float evidence =
-        bits[k].evidence * id_sign(flipped_by, block * BLOCK_IDS);
+    const float llr = bits[k].llr * id_sign(flipped_by, block * BLOCK_IDS);
     const float *sign = signs[flipped_by / ROWS % COLUMNS];
     float *row = fits + flipped_by % ROWS * COLUMNS;
     for (int column = 0; column < COLUMNS; column++)
-      row[column] += sign[column] * evidence;
+      row[column] += sign[column] * llr;
   }
   add_with_signs(fits);
 }
@@ -579,10 +576,10 @@ static void rank_ids(Ranking *ranking, const IdBit *bits, int count,
 static bool read_table(AtscIdReader *reader, int guess, int step,
                        uint8_t table[PACKET_DATA]) {
   const int programs = program_count(guess), end = list_end(programs);
-  float evidence[CODEWORD_BITS];
+  float llr[CODEWORD_BITS];
   uint8_t codeword[SEGMENT_BYTES], changed[SEGMENT_BYTES];
-  add_turns(reader, guess, 0, step, evidence);
-  read_programs(evidence, guess, codeword);
+  combine_counters(reader, guess, 0, step, llr);
+  read_programs(llr, guess, codeword);
 
   // The bits of the ID that flip each bit of the codeword
   uint16_t flipped_by[CODEWORD_BITS] = {0};
@@ -597,7 +594,7 @@ static bool read_table(AtscIdReader *reader, int guess, int step,
 
   Ranking ranking = {.best = -INFINITY, .second = -INFINITY};
   for (int counter = 0; counter < COUNTERS; counter++) {
-    add_turns(reader, guess, counter, step, evidence);
+    combine_counters(reader, guess, counter, step, llr);
     for (int version = 0; version < VERSIONS; version++) {
       write_table(codeword, programs, 0, version);
       // Most bits are the same for all IDs. The first one here is their sum.
@@ -606,19 +603,17 @@ static bool read_table(AtscIdReader *reader, int guess, int step,
       for (int bit = 0; bit < CODEWORD_BITS; bit++) {
         IdBit *target = flipped_by[bit] ? &bits[count++] : &bits[0];
         target->flipped_by = flipped_by[bit];
-        target->evidence +=
-            (bit_at(codeword, bit) ? evidence[bit] : -evidence[bit]) / 2;
+        target->llr += (bit_at(codeword, bit) ? llr[bit] : -llr[bit]) / 2;
       }
       rank_ids(&ranking, bits, count, version, counter);
     }
   }
   write_table(codeword, programs, ranking.id, ranking.version);
   memcpy(table, codeword, PACKET_DATA);
-  add_turns(reader, guess, ranking.counter, step, evidence);
-  float proof =
-      compare_bytes(evidence + end * 8, codeword + end, CHECKSUM_BYTES) +
-      compare_bytes(evidence + PACKET_DATA * 8, codeword + PACKET_DATA,
-                    PARITY_BYTES);
+  combine_counters(reader, guess, ranking.counter, step, llr);
+  float proof = compare_bytes(llr + end * 8, codeword + end, CHECKSUM_BYTES) +
+                compare_bytes(llr + PACKET_DATA * 8, codeword + PACKET_DATA,
+                              PARITY_BYTES);
   return ranking.best - ranking.second > MIN_LEAD && proof > MIN_PROOF;
 }
 
@@ -628,7 +623,7 @@ bool atsc_id_reader_add(AtscIdReader *reader, int64_t packet,
                         const float confidence[CODEWORD_BITS],
                         uint8_t table[PACKET_DATA]) {
   if (packet < reader->next_packet) { // after a gap
-    start_over(reader);
+    reset_search(reader);
     reader->next_packet = 0;
     reader->next_check = FIRST_CHECK;
   }

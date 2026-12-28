@@ -29,7 +29,7 @@ enum {
   RING_GROUPS = 32,
   RING_SEGMENTS = RING_GROUPS * GROUP_SEGMENTS,
   RING_BYTES = RING_SEGMENTS * SEGMENT_BYTES,
-  WEAK_CHECK = 6400,                      // packets, about half a second
+  THRESHOLD_PACKETS = 6400,               // packets, about half a second
   BATCH_BYTES = 32 * ATSC_TS_PACKET_BYTES // handed over together, ~2.5 ms
 };
 _Static_assert(RING_GROUPS > GROUPS_BEHIND * PASSES + 2, "ring too short");
@@ -43,15 +43,15 @@ struct AtscFec {
   double time;          // when the last segment came, in fields
   int64_t segments;     // since field sync was acquired
   int64_t end;          // how many of them are real, not padding
-  float soft[RING_GROUPS][TRELLIS_PERIOD][TRELLIS_CODERS];
+  float soft_symbols[RING_GROUPS][TRELLIS_PERIOD][TRELLIS_CODERS];
   float noise[RING_GROUPS][GROUP_SEGMENTS]; // the power of it, by segment
   uint8_t bytes[RING_BYTES];                // still interleaved
   bool known[RING_BYTES];                   // part of a corrected packet
   int8_t decoded_in[RING_SEGMENTS]; // by packet: which pass, or NOT_DECODED
-  bool damaged[RING_SEGMENTS];      // by packet: it had errors to correct
+  bool had_errors[RING_SEGMENTS];   // by packet: it had errors to correct
   int64_t last_run[PASSES];         // latest group each pass has worked on
-  int8_t weights[RING_BYTES][8]; // of each bit, lowest first; on weak signals
-  int64_t weighed_from;          // the groups since this one have them
+  int8_t bit_llrs[RING_BYTES][8]; // of each bit, lowest first; on weak signals
+  int64_t soft_decoded_from;      // the groups since this one have them
   TrellisWork work;
 
   uint8_t batch[BATCH_BYTES];
@@ -94,51 +94,53 @@ static inline int dibit_byte(int64_t group, int coder, int dibit, int *shift) {
 static void decode_group(AtscFec *fec, int64_t group, bool use_known) {
   TrellisWork *work = &fec->work;
   if (!use_known)
-    memset(work->bias, 0, sizeof work->bias);
+    memset(work->known_bit_cost, 0, sizeof work->known_bit_cost);
   for (int symbol = 0; symbol < TRELLIS_WINDOW; symbol++) {
     int64_t position = group * TRELLIS_PERIOD + symbol - TRELLIS_WARMUP;
     if (position < 0) {
-      memset(work->soft[symbol], 0, sizeof work->soft[symbol]);
-      memset(work->bias[symbol], 0, sizeof work->bias[symbol]);
+      memset(work->soft_symbols[symbol], 0, sizeof work->soft_symbols[symbol]);
+      memset(work->known_bit_cost[symbol], 0,
+             sizeof work->known_bit_cost[symbol]);
       work->noise[symbol] = MIN_NOISE;
       continue;
     }
     int64_t from_group = position / TRELLIS_PERIOD;
     int dibit = (int)(position % TRELLIS_PERIOD);
-    memcpy(work->soft[symbol], fec->soft[from_group % RING_GROUPS][dibit],
-           sizeof work->soft[symbol]);
+    memcpy(work->soft_symbols[symbol],
+           fec->soft_symbols[from_group % RING_GROUPS][dibit],
+           sizeof work->soft_symbols[symbol]);
     work->noise[symbol] =
         fec->noise[from_group % RING_GROUPS][dibit / SEGMENT_ROWS];
     for (int coder = 0; use_known && coder < TRELLIS_CODERS; coder++) {
       int shift, byte = dibit_byte(from_group, coder, dibit, &shift);
       float cost = fec->known[byte] ? KNOWN_BIT_COST : 0.0f;
       int bit = (fec->bytes[byte] >> shift) & 1;
-      work->bias[symbol][bit][coder] = 0.0f;
-      work->bias[symbol][!bit][coder] = cost;
+      work->known_bit_cost[symbol][bit][coder] = 0.0f;
+      work->known_bit_cost[symbol][!bit][coder] = cost;
     }
   }
   atsc_trellis_decode(work);
 
   uint8_t *bytes = fec->bytes + group % RING_GROUPS * GROUP_BYTES;
   const bool *known = fec->known + group % RING_GROUPS * GROUP_BYTES;
-  uint8_t fresh[GROUP_BYTES] = {0};
+  uint8_t new_bytes[GROUP_BYTES] = {0};
   for (int dibit = 0; dibit < TRELLIS_PERIOD; dibit++)
     for (int coder = 0; coder < TRELLIS_CODERS; coder++) {
       int map = atsc_tables.dibit_map[coder][dibit];
-      fresh[map / 8] |= (uint8_t)(work->dibits[dibit][coder] << map % 8);
+      new_bytes[map / 8] |= (uint8_t)(work->dibits[dibit][coder] << map % 8);
     }
   for (int byte = 0; byte < GROUP_BYTES; byte++)
     if (!known[byte])
-      bytes[byte] = fresh[byte];
+      bytes[byte] = new_bytes[byte];
 }
 
-static void weigh_group(AtscFec *fec, int64_t group) {
-  atsc_trellis_weigh(&fec->work);
+static void decode_group_soft(AtscFec *fec, int64_t group) {
+  atsc_trellis_decode_soft(&fec->work);
   for (int dibit = 0; dibit < TRELLIS_PERIOD; dibit++)
     for (int coder = 0; coder < TRELLIS_CODERS; coder++) {
       int shift, byte = dibit_byte(group, coder, dibit, &shift);
-      fec->weights[byte][shift] = fec->work.weights[dibit][0][coder];
-      fec->weights[byte][shift + 1] = fec->work.weights[dibit][1][coder];
+      fec->bit_llrs[byte][shift] = fec->work.bit_llrs[dibit][0][coder];
+      fec->bit_llrs[byte][shift + 1] = fec->work.bit_llrs[dibit][1][coder];
     }
 }
 
@@ -167,7 +169,7 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
   }
   int fixed = atsc_rs_decode(codeword);
   if (fixed != 0)
-    fec->damaged[packet % RING_SEGMENTS] = true;
+    fec->had_errors[packet % RING_SEGMENTS] = true;
   if (fixed < 0)
     return false;
   // All zeros is what the trellis decoder makes of no signal. It is a valid
@@ -185,27 +187,28 @@ static bool decode_packet(AtscReceiver *receiver, int64_t packet) {
 }
 
 // The rest is lost, but its channel list may still be of use.
-static void salvage_packet(AtscReceiver *receiver, int64_t packet) {
+static void send_damaged_packet(AtscReceiver *receiver, int64_t packet) {
   AtscFec *fec = receiver->fec;
   const uint8_t *randomizer = atsc_tables.randomizer[packet % FIELD_SEGMENTS];
   int8_t bits[CODEWORD_BITS];
   for (int byte = 0; byte < SEGMENT_BYTES; byte++) {
-    const int8_t *weights = fec->weights[packet_byte(packet, byte)];
+    const int8_t *bit_llrs = fec->bit_llrs[packet_byte(packet, byte)];
     for (int bit = 0; bit < 8; bit++)
       bits[byte * 8 + 7 - bit] =
-          (int8_t)(randomizer[byte] >> bit & 1 ? -weights[bit] : weights[bit]);
+          (int8_t)(randomizer[byte] >> bit & 1 ? -bit_llrs[bit]
+                                               : bit_llrs[bit]);
   }
   atsc_psip_send_damaged(receiver, fec->first_packet + packet, bits);
 }
 
-// Too weak: hardly any packet comes out right.
-static void check_strength(AtscReceiver *receiver, bool good) {
+// Below the video threshold hardly any packet comes out right.
+static void check_video_threshold(AtscReceiver *receiver, bool good) {
   AtscFec *fec = receiver->fec;
   fec->checked_bad += !good;
-  if (++fec->checked < WEAK_CHECK)
+  if (++fec->checked < THRESHOLD_PACKETS)
     return;
-  atomic_store(&receiver->stats.too_weak,
-               fec->checked_bad > WEAK_CHECK / 10 * 9);
+  atomic_store(&receiver->stats.below_video_threshold,
+               fec->checked_bad > THRESHOLD_PACKETS / 10 * 9);
   fec->checked = fec->checked_bad = 0;
 }
 
@@ -214,15 +217,16 @@ static void output_packet(AtscReceiver *receiver, int64_t index) {
   bool good = fec->decoded_in[index % RING_SEGMENTS] != NOT_DECODED;
   if (!good)
     atomic_fetch_add(&receiver->stats.bad_packets, 1);
-  else if (fec->damaged[index % RING_SEGMENTS])
+  else if (fec->had_errors[index % RING_SEGMENTS])
     atomic_fetch_add(&receiver->stats.corrected_packets, 1);
   else
     atomic_fetch_add(&receiver->stats.good_packets, 1);
-  check_strength(receiver, good);
+  check_video_threshold(receiver, good);
   if (good)
     fec->started = true;
   // A stream of nothing but errors is of no use.
-  if (!good && (!fec->started || atomic_load(&receiver->stats.too_weak)))
+  if (!good &&
+      (!fec->started || atomic_load(&receiver->stats.below_video_threshold)))
     return;
 
   const uint8_t *randomizer = atsc_tables.randomizer[index % FIELD_SEGMENTS];
@@ -261,10 +265,10 @@ static void run_pass(AtscReceiver *receiver, int pass, int64_t group) {
     fec->last_run[pass] = group;
   }
   if (pass == 0) {
-    if (atomic_load(&receiver->stats.too_weak))
-      weigh_group(fec, group);
+    if (atomic_load(&receiver->stats.below_video_threshold))
+      decode_group_soft(fec, group);
     else
-      fec->weighed_from = group + 1;
+      fec->soft_decoded_from = group + 1;
   }
   bool changed = group - fec->last_run[pass] <= GROUPS_BEHIND;
   for (int64_t packet = first; packet < first + GROUP_SEGMENTS; packet++) {
@@ -273,13 +277,13 @@ static void run_pass(AtscReceiver *receiver, int pass, int64_t group) {
     int8_t *decoded_in = &fec->decoded_in[packet % RING_SEGMENTS];
     if (pass == 0) {
       *decoded_in = NOT_DECODED;
-      fec->damaged[packet % RING_SEGMENTS] = false;
+      fec->had_errors[packet % RING_SEGMENTS] = false;
     }
     if (*decoded_in == NOT_DECODED && changed &&
         decode_packet(receiver, packet))
       *decoded_in = (int8_t)pass;
-    else if (pass == 0 && packet >= fec->weighed_from * GROUP_SEGMENTS)
-      salvage_packet(receiver, packet);
+    else if (pass == 0 && packet >= fec->soft_decoded_from * GROUP_SEGMENTS)
+      send_damaged_packet(receiver, packet);
     if (pass == PASSES - 1)
       output_packet(receiver, packet);
   }
@@ -291,11 +295,11 @@ static void add_segment(AtscReceiver *receiver, const SoftSegment *input) {
   int in_group = (int)(fec->segments % GROUP_SEGMENTS);
   int64_t group = fec->segments / GROUP_SEGMENTS;
   float(*target)[TRELLIS_CODERS] =
-      fec->soft[group % RING_GROUPS] + in_group * SEGMENT_ROWS;
+      fec->soft_symbols[group % RING_GROUPS] + in_group * SEGMENT_ROWS;
   for (int symbol = 0; symbol < SEGMENT_DATA; symbol++)
     target[symbol / TRELLIS_CODERS]
           [trellis_coder(in_group, SEGMENT_SYNC + symbol)] =
-              input ? input->soft[symbol] : 0.0f;
+              input ? input->soft_symbols[symbol] : 0.0f;
   fec->noise[group % RING_GROUPS][in_group] =
       input ? fmaxf(input->noise, MIN_NOISE) : MIN_NOISE;
   fec->segments++;
@@ -339,7 +343,7 @@ void *atsc_fec_run(void *arg) {
   AtscReceiver *receiver = arg;
   AtscFec *fec = receiver->fec;
   SoftSegment *input;
-  while ((input = atsc_queue_begin_read(&receiver->soft))) {
+  while ((input = atsc_queue_begin_read(&receiver->soft_segments))) {
     // Once stopped, only keep the queue moving so the other stages can end.
     if (!atomic_load(&receiver->stop)) {
       if (input->restart) {
@@ -348,14 +352,14 @@ void *atsc_fec_run(void *arg) {
         fec->first_packet = first_packet;
         fec->checked = fec->checked_bad = 0;
         // Until it is known
-        atomic_store(&receiver->stats.too_weak,
+        atomic_store(&receiver->stats.below_video_threshold,
                      atomic_load(&receiver->stats.likely_weak));
         fec->started = false;
       }
       fec->time = input->time;
       add_segment(receiver, input);
     }
-    atsc_queue_end_read(&receiver->soft);
+    atsc_queue_end_read(&receiver->soft_segments);
   }
   if (!atomic_load(&receiver->stop))
     flush(receiver);

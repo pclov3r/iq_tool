@@ -69,8 +69,8 @@ enum {
   USUAL_SEARCH_SEGMENTS = 128,
   LONGEST_SEARCH_SEGMENTS = 768, // then start over, as the clocks drift apart
   WEAK_AVERAGE = 512,
-  WEAK_STEER_SEGMENTS = 64, // between corrections of the timing
-  WEAK_PULL_IN_SEGMENTS = 40 * WEAK_STEER_SEGMENTS
+  WEAK_TIMING_SEGMENTS = 64, // between corrections of the timing
+  WEAK_PULL_IN_SEGMENTS = 40 * WEAK_TIMING_SEGMENTS
 };
 
 typedef enum { SYNC_SEARCH, SYNC_PULL_IN, SYNC_TRACK } SyncState;
@@ -79,9 +79,9 @@ struct AtscFrontEnd {
   AtscReceiver *receiver;
   int chunk; // input samples per PLL update; divides IQ_BLOCK
 
-  // oscillator
+  // NCO
   double phase, frequency; // in radians, and radians per sample
-  float *wave_i, *wave_q;  // its output for one chunk
+  float *nco_i, *nco_q;    // its output for one chunk
 
   // polyphase filter: for each phase, `taps` coefficients for i, then for q
   int taps;
@@ -118,9 +118,9 @@ struct AtscFrontEnd {
   // segment sync
   SyncState sync_state;
   int segment_count, segment_position, symbols_to_skip, failed_checks;
-  bool weak;      // average everything for longer
-  float late_sum; // in symbols, over `late_count` segments
-  int late_count;
+  bool weak;              // average everything for longer
+  float timing_error_sum; // in symbols, over `timing_error_count` segments
+  int timing_error_count;
   bool restart;
   float segment_i[SEGMENT_SYMBOLS], segment_q[SEGMENT_SYMBOLS];
   float segment_mean[SEGMENT_SYMBOLS];
@@ -198,20 +198,22 @@ static bool find_pilot(AtscFrontEnd *front_end, double *error_hz) {
     }
   }
 
-  int best = 1;
+  int peak_bin = 1;
   for (int bin = 1; bin < width - 1; bin++)
-    if (power[bin] > power[best])
-      best = bin;
+    if (power[bin] > power[peak_bin])
+      peak_bin = bin;
   memcpy(sorted, power, (size_t)width * sizeof *sorted);
-  bool found = power[best] > PILOT_MIN_RATIO * atsc_median(sorted, width) &&
-               power[best] > 0;
+  bool found = power[peak_bin] > PILOT_MIN_RATIO * atsc_median(sorted, width) &&
+               power[peak_bin] > 0;
   if (found) {
     // Parabolic interpolation on log power.
-    float left = logf(power[best - 1] + 1e-30f), middle = logf(power[best]),
-          right = logf(power[best + 1] + 1e-30f);
+    float left = logf(power[peak_bin - 1] + 1e-30f),
+          middle = logf(power[peak_bin]),
+          right = logf(power[peak_bin + 1] + 1e-30f);
     float curve = left - 2 * middle + right;
     double offset = curve < 0 ? 0.5 * (left - right) / curve : 0.0;
-    *error_hz = (centre - half + best + offset) * bin_hz + ATSC_PILOT_OFFSET;
+    *error_hz =
+        (centre - half + peak_bin + offset) * bin_hz + ATSC_PILOT_OFFSET;
   }
   return found;
 }
@@ -225,7 +227,7 @@ static void lose_segment_sync(AtscFrontEnd *front_end) {
   front_end->restart = true;
   memset(front_end->segment_mean, 0, sizeof front_end->segment_mean);
   front_end->clock_error = 0;
-  atomic_store(&front_end->receiver->stats.front_locked, false);
+  atomic_store(&front_end->receiver->stats.segment_locked, false);
 }
 
 // Move the segment boundary forward by `shift` symbols.
@@ -260,34 +262,35 @@ static void locate_sync(const float *mean, float *peak, int *peak_offset,
   *rms = sqrtf(sum / SEGMENT_SYMBOLS);
 }
 
-static void steer_timing(AtscFrontEnd *front_end) {
+static void track_timing(AtscFrontEnd *front_end) {
   const float *sync = front_end->segment_i;
-  front_end->late_sum +=
+  front_end->timing_error_sum +=
       (sync[2] + sync[3] - sync[0] - sync[1]) / TIMING_SLOPE; // symbols
-  front_end->late_count++;
-  if (front_end->weak && front_end->late_count < WEAK_STEER_SEGMENTS)
+  front_end->timing_error_count++;
+  if (front_end->weak && front_end->timing_error_count < WEAK_TIMING_SEGMENTS)
     return;
-  float late = front_end->late_sum / (float)front_end->late_count;
+  float timing_error =
+      front_end->timing_error_sum / (float)front_end->timing_error_count;
   if (front_end->weak) {
     // The noise takes up most of the level, so the sync is smaller than usual.
     float share = correlate_segment_sync(front_end->segment_mean, 0) /
                   (4 * ATSC_SYNC_LEVEL);
-    late /= fmaxf(share, MIN_SYNC_SHARE);
+    timing_error /= fmaxf(share, MIN_SYNC_SHARE);
   }
-  late = fminf(fmaxf(late, -0.5f), 0.5f);
-  front_end->late_sum = 0;
-  front_end->late_count = 0;
+  timing_error = fminf(fmaxf(timing_error, -0.5f), 0.5f);
+  front_end->timing_error_sum = 0;
+  front_end->timing_error_count = 0;
 
   bool pull_in = front_end->sync_state == SYNC_PULL_IN;
   double phase_gain = pull_in ? 0.12 : 0.02,
          frequency_gain = pull_in ? 4e-3 : 1e-4;
   if (front_end->weak) { // rarely, but by an average
     phase_gain = 0.15;
-    frequency_gain = 6e-3 / WEAK_STEER_SEGMENTS;
+    frequency_gain = 6e-3 / WEAK_TIMING_SEGMENTS;
   }
-  front_end->clock_error -= frequency_gain * late / SEGMENT_SYMBOLS;
+  front_end->clock_error -= frequency_gain * timing_error / SEGMENT_SYMBOLS;
   front_end->clock_error = fmin(fmax(front_end->clock_error, -300e-6), 300e-6);
-  front_end->next_symbol -= phase_gain * late * front_end->nominal_step;
+  front_end->next_symbol -= phase_gain * timing_error * front_end->nominal_step;
 }
 
 static void output_segment(AtscFrontEnd *front_end) {
@@ -314,7 +317,7 @@ static void finish_segment(AtscFrontEnd *front_end) {
   front_end->segment_count++;
 
   if (front_end->sync_state != SYNC_SEARCH)
-    steer_timing(front_end);
+    track_timing(front_end);
 
   if (front_end->sync_state == SYNC_TRACK)
     output_segment(front_end);
@@ -330,8 +333,8 @@ static void finish_segment(AtscFrontEnd *front_end) {
     if (front_end->segment_count >= SEARCH_SEGMENTS &&
         peak > SYNC_ACQUIRE_RATIO * rms) {
       front_end->weak = front_end->segment_count > USUAL_SEARCH_SEGMENTS;
-      front_end->late_sum = 0;
-      front_end->late_count = 0;
+      front_end->timing_error_sum = 0;
+      front_end->timing_error_count = 0;
       front_end->sync_state = SYNC_PULL_IN;
       shift_boundary(front_end, peak_offset);
     } else if (front_end->segment_count >= LONGEST_SEARCH_SEGMENTS) {
@@ -348,7 +351,7 @@ static void finish_segment(AtscFrontEnd *front_end) {
       front_end->sync_state = SYNC_TRACK;
       front_end->segment_count = 0;
       atomic_store(&front_end->receiver->stats.likely_weak, front_end->weak);
-      atomic_store(&front_end->receiver->stats.front_locked, true);
+      atomic_store(&front_end->receiver->stats.segment_locked, true);
     }
     break;
   case SYNC_TRACK:
@@ -360,8 +363,9 @@ static void finish_segment(AtscFrontEnd *front_end) {
     // would only cost time.
     bool sync_detected = tracked > SYNC_HOLD_RATIO * rms;
     bool multipath_dominates = peak > MULTIPATH_RATIO * tracked;
-    bool too_weak = atomic_load(&front_end->receiver->stats.too_weak);
-    if (sync_detected && (too_weak || !multipath_dominates)) {
+    bool below_video_threshold =
+        atomic_load(&front_end->receiver->stats.below_video_threshold);
+    if (sync_detected && (below_video_threshold || !multipath_dominates)) {
       front_end->failed_checks = 0;
     } else if (++front_end->failed_checks >= FAILED_CHECKS) {
       lose_segment_sync(front_end);
@@ -382,26 +386,26 @@ static void restart_acquisition(AtscFrontEnd *front_end) {
 // Mix the pilot to DC.
 static void mix_chunk(AtscFrontEnd *front_end, const float complex *input) {
   const int chunk = front_end->chunk;
-  float *restrict wave_i = front_end->wave_i;
-  float *restrict wave_q = front_end->wave_q;
+  float *restrict nco_i = front_end->nco_i;
+  float *restrict nco_q = front_end->nco_q;
   float *restrict mixed_i = front_end->mixed_i + front_end->taps;
   float *restrict mixed_q = front_end->mixed_q + front_end->taps;
   // Each round turns the wave so far onwards, which doubles its length.
-  wave_i[0] = (float)cos(front_end->phase);
-  wave_q[0] = (float)-sin(front_end->phase);
-  float complex turn = (float complex)cexp(-I * front_end->frequency);
-  for (int length = 1; length < chunk; length *= 2, turn *= turn) {
-    float turn_i = crealf(turn), turn_q = cimagf(turn);
+  nco_i[0] = (float)cos(front_end->phase);
+  nco_q[0] = (float)-sin(front_end->phase);
+  float complex rotation = (float complex)cexp(-I * front_end->frequency);
+  for (int length = 1; length < chunk; length *= 2, rotation *= rotation) {
+    float rotation_i = crealf(rotation), rotation_q = cimagf(rotation);
     for (int n = 0; n < length; n++) {
-      wave_i[length + n] = wave_i[n] * turn_i - wave_q[n] * turn_q;
-      wave_q[length + n] = wave_i[n] * turn_q + wave_q[n] * turn_i;
+      nco_i[length + n] = nco_i[n] * rotation_i - nco_q[n] * rotation_q;
+      nco_q[length + n] = nco_i[n] * rotation_q + nco_q[n] * rotation_i;
     }
   }
   const float *samples = (const float *)input;
   for (int n = 0; n < chunk; n++) {
     float i = samples[2 * n], q = samples[2 * n + 1];
-    mixed_i[n] = i * wave_i[n] - q * wave_q[n];
-    mixed_q[n] = i * wave_q[n] + q * wave_i[n];
+    mixed_i[n] = i * nco_i[n] - q * nco_q[n];
+    mixed_q[n] = i * nco_q[n] + q * nco_i[n];
   }
   front_end->phase =
       remainder(front_end->phase + front_end->frequency * chunk, 2 * M_PI);
@@ -436,7 +440,7 @@ static int sample_symbols(AtscFrontEnd *front_end, const float complex *input,
 }
 
 // The pilot is the chunk mean; nearby data barely reaches Q.
-static void steer_carrier(AtscFrontEnd *front_end, float complex pilot) {
+static void track_carrier(AtscFrontEnd *front_end, float complex pilot) {
   float error = cargf(pilot);
   error = fminf(fmaxf(error, -1.0f), 1.0f);
   // The noisier the pilot, the slower the loop, or it would follow the noise.
@@ -495,7 +499,7 @@ static bool process_chunk(AtscFrontEnd *front_end, const float complex *input) {
   pilot /= (float)count;
   power /= (float)count;
 
-  steer_carrier(front_end, pilot);
+  track_carrier(front_end, pilot);
   float gain = track_level(front_end, pilot, power);
   if (!pilot_present(front_end, pilot))
     return false;
@@ -553,7 +557,7 @@ static void process_samples(AtscFrontEnd *front_end, const float complex *input,
                (float)(pilot_hz(front_end) + ATSC_PILOT_OFFSET));
 }
 
-static void acquire(AtscFrontEnd *front_end, const IqBlock *block) {
+static void acquire_pilot(AtscFrontEnd *front_end, const IqBlock *block) {
   memcpy(front_end->search_samples + front_end->search_count, block->iq,
          (size_t)block->count * sizeof *front_end->search_samples);
   front_end->search_count += block->count;
@@ -616,8 +620,8 @@ AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
   }
   size_t chunk = (size_t)front_end->chunk,
          room = (size_t)front_end->taps + chunk;
-  front_end->wave_i = malloc(2 * chunk * sizeof(float));
-  front_end->wave_q = front_end->wave_i + chunk;
+  front_end->nco_i = malloc(2 * chunk * sizeof(float));
+  front_end->nco_q = front_end->nco_i + chunk;
   front_end->mixed_i = malloc(2 * room * sizeof(float));
   front_end->mixed_q = front_end->mixed_i + room;
   front_end->search_samples =
@@ -631,7 +635,7 @@ AtscFrontEnd *atsc_frontend_create(AtscReceiver *receiver) {
         fft_create_plan((unsigned)front_end->fft_size, front_end->fft_in,
                         front_end->fft_out, LIQUID_FFT_FORWARD, 0);
   front_end->notch = atsc_notch_create(sample_rate);
-  if (!front_end->notch || !front_end->wave_i || !front_end->mixed_i ||
+  if (!front_end->notch || !front_end->nco_i || !front_end->mixed_i ||
       !front_end->search_samples || !front_end->spectrum || !front_end->fft) {
     atsc_frontend_destroy(front_end);
     return NULL;
@@ -655,7 +659,7 @@ void atsc_frontend_destroy(AtscFrontEnd *front_end) {
   free(front_end->fft_out);
   free(front_end->search_samples);
   free(front_end->mixed_i);
-  free(front_end->wave_i);
+  free(front_end->nco_i);
   free(front_end->coefficients);
   free(front_end);
 }
@@ -676,7 +680,7 @@ void *atsc_frontend_run(void *arg) {
                      pilot_hz(front_end));
       process_samples(front_end, block->iq, block->count);
     } else {
-      acquire(front_end, block);
+      acquire_pilot(front_end, block);
     }
     atsc_queue_end_read(&receiver->iq);
   }

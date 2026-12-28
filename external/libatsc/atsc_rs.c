@@ -337,11 +337,10 @@ static inline void add_set(BitSet set, const BitSet other) {
     set[word] ^= other[word];
 }
 
-static void solve_checks(const float evidence[CODEWORD_BITS],
-                         SolvedChecks *solved) {
+static void solve_checks(const float llr[CODEWORD_BITS], SolvedChecks *solved) {
   RankedBit ranked[CODEWORD_BITS];
   for (int bit = 0; bit < CODEWORD_BITS; bit++)
-    ranked[bit] = (RankedBit){fabsf(evidence[bit]), bit};
+    ranked[bit] = (RankedBit){fabsf(llr[bit]), bit};
   qsort(ranked, CODEWORD_BITS, sizeof *ranked, compare_certainty);
   memcpy(solved->checks, parity_checks, sizeof solved->checks);
   int done = 0, free_count = 0;
@@ -369,22 +368,22 @@ static void solve_checks(const float evidence[CODEWORD_BITS],
 // Ordered statistics decoding: takes the free bits as they are most likely, and
 // the others as those decide. Then tries what is better with any one of the
 // free bits flipped, or two, one of which is among the least sure.
-void atsc_rs_decode_soft(const float evidence[CODEWORD_BITS],
+void atsc_rs_decode_soft(const float llr[CODEWORD_BITS],
                          uint8_t codeword[SEGMENT_BYTES]) {
   SolvedChecks solved;
-  solve_checks(evidence, &solved);
+  solve_checks(llr, &solved);
   BitSet bits = {0};
   for (int bit = 0; bit < CODEWORD_BITS; bit++)
-    if (evidence[bit] > 0)
+    if (llr[bit] > 0)
       flip(bits, bit);
-  // The evidence that speaks against flipping each decided bit
+  // The LLR that speaks against flipping each decided bit
   float flip_costs[CHECKS];
   for (int check = 0; check < CHECKS; check++) {
     const int bit = solved.decided[check];
     int ones = 0;
     for (int word = 0; word < WORDS; word++)
       ones ^= __builtin_parityll(solved.checks[check][word] & bits[word]);
-    flip_costs[check] = fabsf(evidence[bit]);
+    flip_costs[check] = fabsf(llr[bit]);
     if (ones) {
       flip(bits, bit);
       flip_costs[check] = -flip_costs[check];
@@ -396,7 +395,7 @@ void atsc_rs_decode_soft(const float evidence[CODEWORD_BITS],
   int flipped[2] = {-1, -1};
   for (int first = 0; first < FREE_BITS; first++) {
     float decided[CHECKS];
-    costs[first] = fabsf(evidence[solved.free_bits[first]]);
+    costs[first] = fabsf(llr[solved.free_bits[first]]);
     for (int check = 0; check < CHECKS; check++) {
       decided[check] = has_bit(solved.checks[check], solved.free_bits[first])
                            ? flip_costs[check]
