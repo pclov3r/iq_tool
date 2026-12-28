@@ -418,48 +418,74 @@ enum {
 };
 typedef int Layout[MOST_CHANNELS + 1];
 
-// Finds the layout that fits best from this byte on, and the evidence for it.
-static float find_layout(const SoftPacket *packet, int byte, int channels,
-                         Layout layout) {
+// The layout that fits best from some byte on, and the evidence for it
+typedef struct {
+  bool is_known;
+  float evidence;
+  Layout layout;
+} BestLayout;
+
+// Finds it, given how many channels come before that byte. Channels of
+// different lengths often add up to the same byte, so `known` keeps what was
+// found for each.
+static const BestLayout *
+search_layout(const SoftPacket *packet, int byte, int channels,
+              BestLayout known[MOST_CHANNELS][PACKET_DATA]) {
   // How common each number of streams is, and everything else
   static const float share[MOST_STREAMS + 1] = {0.05f, 0.05f, 0.60f, 0.22f,
                                                 0.08f};
-  layout[0] = UNKNOWN;
+  static const BestLayout no_channel = {.layout = {UNKNOWN}};
   if (byte >= PACKET_DATA || channels == MOST_CHANNELS)
-    return 0;
-  float best = logf(share[0]);
+    return &no_channel;
+  BestLayout *best = &known[channels][byte];
+  if (best->is_known)
+    return best;
+  *best = (BestLayout){
+      .is_known = true, .evidence = logf(share[0]), .layout = {UNKNOWN}};
   if (channels > 0) {
     CommonByte rest[PACKET_DATA];
     common_end(rest);
     float evidence =
         logf(share[0]) + match_common(packet, byte, rest, PACKET_DATA);
-    if (evidence > best) {
-      best = evidence;
-      layout[0] = END;
+    if (evidence > best->evidence) {
+      best->evidence = evidence;
+      best->layout[0] = END;
     }
   }
   float start =
       match_common(packet, byte, atsc_channel_start, COUNT(atsc_channel_start));
-  if (logf(share[0]) + start > best) {
-    best = logf(share[0]) + start;
-    layout[0] = OTHER_CHANNEL;
+  if (logf(share[0]) + start > best->evidence) {
+    best->evidence = logf(share[0]) + start;
+    best->layout[0] = OTHER_CHANNEL;
   }
-  if (start < best)
+  if (start < best->evidence)
     return best;
   for (int streams = 1; streams <= MOST_STREAMS; streams++) {
     CommonByte channel[MOST_CHANNEL_BYTES];
-    Layout later = {0};
     int length = common_channel(streams, channel);
+    const BestLayout *later =
+        search_layout(packet, byte + length, channels + 1, known);
     float evidence = logf(share[streams]) +
                      match_common(packet, byte, channel, length) +
-                     find_layout(packet, byte + length, channels + 1, later);
-    if (evidence > best) {
-      best = evidence;
-      layout[0] = streams;
-      memcpy(layout + 1, later, MOST_CHANNELS * sizeof *layout);
+                     later->evidence;
+    if (evidence > best->evidence) {
+      best->evidence = evidence;
+      best->layout[0] = streams;
+      memcpy(best->layout + 1, later->layout,
+             MOST_CHANNELS * sizeof *later->layout);
     }
   }
   return best;
+}
+
+// Finds the layout that fits best from the first channel on, which starts at
+// this byte. Returns the evidence for it.
+static float find_layout(const SoftPacket *packet, int byte, Layout layout) {
+  BestLayout known[MOST_CHANNELS][PACKET_DATA];
+  memset(known, 0, sizeof known);
+  const BestLayout *best = search_layout(packet, byte, 0, known);
+  memcpy(layout, best->layout, sizeof best->layout);
+  return best->evidence;
 }
 
 // Finds how many programs the table most likely has, and the evidence for it.
@@ -606,7 +632,7 @@ static bool expect_first(AtscPsip *psip) {
     float id = match_expected(&packet, psip->typical_first, 0, id_end);
     float contents = match_expected(&packet, psip->typical_first + id_end * 8,
                                     id_end, byte) +
-                     find_layout(&packet, byte, 0, layout);
+                     find_layout(&packet, byte, layout);
     is_table = id >= 0 && id + contents >= 0;
   }
 
@@ -911,7 +937,7 @@ static float match_first(const AtscPsip *psip, const SoftPacket *packet) {
       0)
     return 0;
   Layout layout;
-  return evidence + find_layout(packet, channels, 0, layout);
+  return evidence + find_layout(packet, channels, layout);
 }
 
 // The evidence that the program association table is in a packet.

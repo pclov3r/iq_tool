@@ -182,6 +182,19 @@ static inline void filter_forward(const AtscFilter *filter, FilterInput input,
                input.q - filter->lookback, filter->forward_taps);
 }
 
+// ADAPT_BLOCK outputs from the input on. Decisions that are not known yet have
+// to be 0.
+static inline void filter_outputs(const AtscFilter *filter, FilterInput input,
+                                  float outputs[ADAPT_BLOCK]) {
+  const float *past = filter->taps + 2 * filter->forward_taps;
+  memset(outputs, 0, ADAPT_BLOCK * sizeof *outputs);
+  filter_forward(filter, input, outputs);
+  add_products(outputs, past, input.decided - filter->past_taps,
+               filter->past_taps);
+  add_products(outputs, past + filter->past_taps, input.decided + 1,
+               filter->future_taps);
+}
+
 static inline float filter_output(const AtscFilter *filter, FilterInput input) {
   const float *past = filter->taps + 2 * filter->forward_taps;
   return dot_product(filter->taps, input.i - filter->lookback,

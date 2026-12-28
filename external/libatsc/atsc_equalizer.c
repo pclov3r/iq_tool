@@ -162,8 +162,8 @@ static float decibels(float ratio) { return 10.0f * log10f(ratio); }
 
 // --- Trellis ---
 
-static void trellis_reset(Trellis *trellis) {
-  memset(trellis, 0, sizeof *trellis);
+static void reset_trellises(FirstPass *pass) {
+  memset(pass->trellis, 0, sizeof pass->trellis);
 }
 
 // Advance one symbol; returns the best survivor path (newest symbol lowest).
@@ -236,16 +236,11 @@ static inline void decide(FirstPass *pass, Block *block, int now, int position,
 
 static inline void start_block(FirstPass *pass, Block *block, int position) {
   const AtscFilter *filter = &pass->filter;
-  const float *past = filter->taps + 2 * filter->forward_taps;
-  float *decided = pass->window.decided + position;
   block->position = position;
-  block->past_end = past + filter->past_taps;
+  block->past_end = filter->taps + 2 * filter->forward_taps + filter->past_taps;
   block->past_taps = filter->past_taps;
-  memset(block->output, 0, sizeof block->output);
-  memset(decided, 0, ADAPT_BLOCK * sizeof(float));
-  filter_forward(filter, window_at(&pass->window, position), block->output);
-  add_products(block->output, past, decided - filter->past_taps,
-               filter->past_taps);
+  memset(pass->window.decided + position, 0, ADAPT_BLOCK * sizeof(float));
+  filter_outputs(filter, window_at(&pass->window, position), block->output);
 }
 
 static inline void decode_symbol(FirstPass *pass, Block *block, int coder,
@@ -380,8 +375,7 @@ static void acquire_sync(FirstPass *pass, int field) {
   pass->weak_fields = 0;
   memset(pass->averages, 0, sizeof pass->averages);
   average_sync(pass);
-  for (int coder = 0; coder < TRELLIS_CODERS; coder++)
-    trellis_reset(&pass->trellis[coder]);
+  reset_trellises(pass);
   atomic_store(&pass->receiver->stats.field_locked, true);
 }
 
@@ -415,8 +409,10 @@ static void check_field_sync(FirstPass *pass) {
       miss_sync(pass, MOST_WEAK_SYNC_MISSES);
     return;
   }
-  if (was_weak)
+  if (was_weak) {
+    reset_trellises(pass); // they have not run since the signal got weak
     train(pass, pass->field);
+  }
 
   float mer = field_sync_mer(pass, pass->field);
   bool strong = mer > STRONG_MER_DB - (pass->strong ? STRONG_MARGIN_DB : 0);
@@ -485,7 +481,30 @@ static void send_previous(FirstPass *pass) {
   atsc_queue_end_write(pass->decided);
 }
 
-static void equalize_first(FirstPass *pass) {
+// The data level nearest to an output. The limits are written out, as the
+// compiler does not vectorize fminf() and fmaxf().
+static inline float nearest_level(float output) {
+  float level = 2.0f * floorf(output * 0.5f) + 1.0f;
+  level = level > -7.0f ? level : -7.0f; // also if it is NaN
+  return level < 7.0f ? level : 7.0f;
+}
+
+// For a very weak signal, which has no taps for feedback and none to adapt.
+// The decisions hardly matter then: only the first ones after it use them.
+static void equalize_without_feedback(FirstPass *pass) {
+  float *output = pass->output + HISTORY;
+  float *decided = pass->window.decided + HISTORY;
+  memset(output, 0, SEGMENT_SYMBOLS * sizeof *output);
+  for (int symbol = 0; symbol < SEGMENT_SYMBOLS; symbol += ADAPT_BLOCK)
+    filter_forward(&pass->filter, window_at(&pass->window, HISTORY + symbol),
+                   output + symbol);
+  if (pass->segment < 0)
+    return; // check_field_sync() has decided it already
+  for (int symbol = 0; symbol < SEGMENT_SYMBOLS; symbol++)
+    decided[symbol] = nearest_level(output[symbol]);
+}
+
+static void equalize_with_feedback(FirstPass *pass) {
   const float *known = atsc_tables.field_sync[pass->field];
 
   Block block;
@@ -505,16 +524,21 @@ static void equalize_first(FirstPass *pass) {
              equalized > 0 ? ATSC_SYNC_LEVEL
                            : -ATSC_SYNC_LEVEL); // mode and reserved bits
     else
-      decide(pass, &block, position, position,
-             fminf(fmaxf(2.0f * floorf(equalized * 0.5f) + 1.0f, -7.0f), 7.0f));
+      decide(pass, &block, position, position, nearest_level(equalized));
     int from = symbol - ADAPT_DELAY - (ADAPT_BLOCK - 1);
-    if (symbol % ADAPT_BLOCK == ADAPT_BLOCK - 1 && !pass->weak &&
+    if (symbol % ADAPT_BLOCK == ADAPT_BLOCK - 1 &&
         (!pass->cautious || all_known(&pass->filter, pass->segment, from)))
       adapt(pass, HISTORY + from);
   }
-
-  if (!pass->cautious && !pass->weak)
+  if (!pass->cautious)
     atsc_filter_tune(&pass->filter);
+}
+
+static void equalize_first(FirstPass *pass) {
+  if (pass->weak)
+    equalize_without_feedback(pass);
+  else
+    equalize_with_feedback(pass);
   if (pass->processed > 0)
     send_previous(pass);
   if (pass->processed < 2)
@@ -530,7 +554,9 @@ static void advance(FirstPass *pass, const SymbolSegment *input) {
   window_append(pass->window.q, input->q);
   window_shift(pass->window.decided);
   window_shift(pass->output);
-  for (int coder = 0; pass->synced && coder < TRELLIS_CODERS; coder++)
+  if (!pass->synced || pass->weak)
+    return; // the trellis decoders do not run
+  for (int coder = 0; coder < TRELLIS_CODERS; coder++)
     for (int k = 0; k < RECENT_SYMBOLS; k++)
       pass->trellis[coder].positions[k] -= SEGMENT_SYMBOLS;
 }
@@ -570,15 +596,10 @@ static float output_scale(const Refiner *refiner) {
 
 static void equalize_again(Refiner *refiner) {
   const AtscFilter *filter = &refiner->filter;
-  const float *past = filter->taps + 2 * filter->forward_taps;
   for (int symbol = 0; symbol < SEGMENT_SYMBOLS; symbol += ADAPT_BLOCK) {
     FilterInput input = window_at(&refiner->window, HISTORY + symbol);
-    float output[ADAPT_BLOCK] = {0}, gradient[ADAPT_BLOCK];
-    filter_forward(filter, input, output);
-    add_products(output, past, input.decided - filter->past_taps,
-                 filter->past_taps);
-    add_products(output, past + filter->past_taps, input.decided + 1,
-                 filter->future_taps);
+    float output[ADAPT_BLOCK], gradient[ADAPT_BLOCK];
+    filter_outputs(filter, input, output);
     for (int j = 0; j < ADAPT_BLOCK; j++)
       gradient[j] = filter->step * (input.decided[j] - output[j]);
     memcpy(refiner->equalized + symbol, output, sizeof output);

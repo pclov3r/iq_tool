@@ -30,6 +30,12 @@ enum {
   IDS = 1 << 16,
   VERSIONS = 32,
 
+  // IDs are rated in blocks that fit into the first level cache. The lowest 8
+  // bits of an ID are its row in the block, and the next 4 its column.
+  ROWS = 256,
+  COLUMNS = 16, // side by side, for SIMD
+  BLOCK_IDS = ROWS * COLUMNS,
+
   // Packets that look like it: an empty one, any that ends with filler, and
   // those with the table of a program. The filler can start at many places.
   EMPTY = 0,
@@ -91,8 +97,6 @@ struct AtscIdReader {
   // The evidence for each bit. The counter in the packet is the same only every
   // 16th time, so there is one sum for each turn.
   float sums[GUESSES][COUNTERS][CODEWORD_BITS];
-
-  float id_fits[IDS];
 };
 
 static int first_number(int guess) { return guess % 2 ? 3 : 1; }
@@ -479,37 +483,103 @@ static void write_table(uint8_t codeword[SEGMENT_BYTES], int programs, int id,
   atsc_rs_parity(codeword, codeword + PACKET_DATA);
 }
 
-// Replaces the values by their sums, one for each number. In each, a value
-// counts as negative if its place and the number have an odd count of bits in
-// common. This is the fast Walsh-Hadamard transform.
-static void add_with_signs(float *values, int count) {
-  for (int half = 1; half < count; half *= 2)
-    for (int first = 0; first < count; first += 2 * half)
-      for (int k = first; k < first + half; k++) {
-        float sum = values[k] + values[k + half];
-        values[k + half] = values[k] - values[k + half];
-        values[k] = sum;
-      }
+// Which bits of the ID flip a bit of the codeword, and the evidence for that
+// bit as it is with ID 0
+typedef struct {
+  uint16_t flipped_by;
+  float evidence;
+} IdBit;
+
+// The evidence counts as negative if the ID flips the bit an odd number of
+// times.
+static float id_sign(int flipped_by, int id) {
+  return __builtin_parity((unsigned)(flipped_by & id)) ? -1.0f : 1.0f;
 }
 
-static float highest_value(const float *values, int count) {
-  enum { LANES = 16 }; // side by side, for SIMD
-  float highest[LANES];
+// Replaces the values in each column by their sums, one for each row. In each,
+// a value counts with the sign for its own row and that one, see id_sign().
+// This is the fast Walsh-Hadamard transform.
+static void add_with_signs(float values[BLOCK_IDS]) {
+  for (int half = BLOCK_IDS / 2; half >= COLUMNS; half /= 2)
+    for (int first = 0; first < BLOCK_IDS; first += 2 * half) {
+      float *restrict lower = values + first, *restrict upper = lower + half;
+      for (int k = 0; k < half; k++) {
+        float sum = lower[k] + upper[k];
+        upper[k] = lower[k] - upper[k];
+        lower[k] = sum;
+      }
+    }
+}
+
+static float highest_value(const float values[BLOCK_IDS]) {
+  float highest[COLUMNS];
   memcpy(highest, values, sizeof highest);
-  for (int first = LANES; first < count; first += LANES)
-    for (int k = 0; k < LANES; k++)
+  for (int first = COLUMNS; first < BLOCK_IDS; first += COLUMNS)
+    for (int k = 0; k < COLUMNS; k++)
       highest[k] =
           values[first + k] > highest[k] ? values[first + k] : highest[k];
-  for (int k = 1; k < LANES; k++)
+  for (int k = 1; k < COLUMNS; k++)
     highest[0] = fmaxf(highest[0], highest[k]);
   return highest[0];
+}
+
+// Adds up the evidence for each ID of a block.
+static void rate_ids(const IdBit *bits, int count, int block,
+                     float fits[BLOCK_IDS]) {
+  float signs[COLUMNS][COLUMNS];
+  for (int flips = 0; flips < COLUMNS; flips++)
+    for (int column = 0; column < COLUMNS; column++)
+      signs[flips][column] = id_sign(flips, column);
+
+  memset(fits, 0, BLOCK_IDS * sizeof *fits);
+  for (int k = 0; k < count; k++) {
+    const int flipped_by = bits[k].flipped_by;
+    const float evidence =
+        bits[k].evidence * id_sign(flipped_by, block * BLOCK_IDS);
+    const float *sign = signs[flipped_by / ROWS % COLUMNS];
+    float *row = fits + flipped_by % ROWS * COLUMNS;
+    for (int column = 0; column < COLUMNS; column++)
+      row[column] += sign[column] * evidence;
+  }
+  add_with_signs(fits);
+}
+
+// The table that fits best of all that were tried, and how well the second best
+// fits
+typedef struct {
+  float best, second;
+  int id, version, counter;
+} Ranking;
+
+// Tries all IDs with one version and counter.
+static void rank_ids(Ranking *ranking, const IdBit *bits, int count,
+                     int version, int counter) {
+  for (int block = 0; block < IDS / BLOCK_IDS; block++) {
+    float fits[BLOCK_IDS];
+    rate_ids(bits, count, block, fits);
+    float highest = highest_value(fits);
+    if (highest > ranking->best) {
+      int place = 0;
+      while (fits[place] < highest)
+        place++;
+      const int row = place / COLUMNS, column = place % COLUMNS;
+      ranking->second = ranking->best;
+      ranking->best = highest;
+      ranking->id = block * BLOCK_IDS + column * ROWS + row;
+      ranking->version = version;
+      ranking->counter = counter;
+      fits[place] = -INFINITY;
+      highest = highest_value(fits);
+    }
+    ranking->second = fmaxf(ranking->second, highest);
+  }
 }
 
 // Tries all IDs, versions and counters. Returns whether one is surely right.
 static bool read_table(AtscIdReader *reader, int guess, int step,
                        uint8_t table[PACKET_DATA]) {
   const int programs = program_count(guess), end = list_end(programs);
-  float *id_fits = reader->id_fits, evidence[CODEWORD_BITS];
+  float evidence[CODEWORD_BITS];
   uint8_t codeword[SEGMENT_BYTES], changed[SEGMENT_BYTES];
   add_turns(reader, guess, 0, step, evidence);
   read_programs(evidence, guess, codeword);
@@ -525,40 +595,31 @@ static bool read_table(AtscIdReader *reader, int guess, int step,
         flipped_by[bit] |= (uint16_t)id;
   }
 
-  float best = -INFINITY, second = -INFINITY;
-  int best_id = 0, best_version = 0, best_counter = 0;
+  Ranking ranking = {.best = -INFINITY, .second = -INFINITY};
   for (int counter = 0; counter < COUNTERS; counter++) {
     add_turns(reader, guess, counter, step, evidence);
     for (int version = 0; version < VERSIONS; version++) {
       write_table(codeword, programs, 0, version);
-      memset(id_fits, 0, sizeof reader->id_fits);
-      for (int bit = 0; bit < CODEWORD_BITS; bit++)
-        id_fits[flipped_by[bit]] +=
+      // Most bits are the same for all IDs. The first one here is their sum.
+      IdBit bits[1 + CODEWORD_BITS] = {{0}};
+      int count = 1;
+      for (int bit = 0; bit < CODEWORD_BITS; bit++) {
+        IdBit *target = flipped_by[bit] ? &bits[count++] : &bits[0];
+        target->flipped_by = flipped_by[bit];
+        target->evidence +=
             (bit_at(codeword, bit) ? evidence[bit] : -evidence[bit]) / 2;
-      add_with_signs(id_fits, IDS);
-      float highest = highest_value(id_fits, IDS);
-      if (highest > best) {
-        second = best;
-        best = highest;
-        best_counter = counter;
-        best_version = version;
-        best_id = 0;
-        while (id_fits[best_id] < highest)
-          best_id++;
-        id_fits[best_id] = -INFINITY;
-        highest = highest_value(id_fits, IDS);
       }
-      second = fmaxf(second, highest);
+      rank_ids(&ranking, bits, count, version, counter);
     }
   }
-  write_table(codeword, programs, best_id, best_version);
+  write_table(codeword, programs, ranking.id, ranking.version);
   memcpy(table, codeword, PACKET_DATA);
-  add_turns(reader, guess, best_counter, step, evidence);
+  add_turns(reader, guess, ranking.counter, step, evidence);
   float proof =
       compare_bytes(evidence + end * 8, codeword + end, CHECKSUM_BYTES) +
       compare_bytes(evidence + PACKET_DATA * 8, codeword + PACKET_DATA,
                     PARITY_BYTES);
-  return best - second > MIN_LEAD && proof > MIN_PROOF;
+  return ranking.best - ranking.second > MIN_LEAD && proof > MIN_PROOF;
 }
 
 // --- Interface ---
