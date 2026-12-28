@@ -126,6 +126,40 @@ static int channel_count(const uint8_t *section) {
   return section[SECTION_HEADER - 1];
 }
 
+static char printable(unsigned character) {
+  return character >= ' ' && character <= '~' ? (char)character : '?';
+}
+
+static void remove_final_spaces(char *text) {
+  size_t length = strlen(text);
+  while (length > 0 && text[length - 1] == ' ')
+    text[--length] = '\0';
+}
+
+// The long name of a channel, if it has one: in the first language it comes in,
+// and only if it is not compressed.
+static void read_long_name(const uint8_t *channel,
+                           char name[ATSC_LONG_NAME_CHARS + 1]) {
+  enum { LONG_NAME_TAG = 0xa0 };
+  // Bytes of the descriptor with the name
+  enum { TAG, LENGTH, COMPRESSION = 7, ALPHABET, TEXT_LENGTH, TEXT };
+  const uint8_t *descriptor = channel + CHANNEL_BYTES;
+  int left = channel_length(channel) - CHANNEL_BYTES;
+  while (left >= TEXT && descriptor[TAG] != LONG_NAME_TAG) {
+    left -= 2 + descriptor[LENGTH];
+    descriptor += 2 + descriptor[LENGTH];
+  }
+  if (left < TEXT || descriptor[COMPRESSION] != 0 || descriptor[ALPHABET] != 0)
+    return;
+  int length = descriptor[TEXT_LENGTH];
+  if (length > left - TEXT)
+    length = left - TEXT;
+  if (length > ATSC_LONG_NAME_CHARS)
+    length = ATSC_LONG_NAME_CHARS;
+  for (int k = 0; k < length; k++)
+    name[k] = printable(descriptor[TEXT + k]);
+}
+
 // Reads channels until the end of the section, or of what there is of it.
 static AtscStation read_station(const uint8_t *section, int bytes) {
   AtscStation station = {.id_known = true,
@@ -141,15 +175,17 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
         .minor = (uint16_t)((entry[15] & 0x03) << 8 | entry[16])};
     for (int k = 0; k < ATSC_NAME_CHARS; k++) { // UTF-16, padded with zeros
       unsigned character = (unsigned)entry[2 * k] << 8 | entry[2 * k + 1];
-      channel.name[k] = character == 0                       ? '\0'
-                        : character < ' ' || character > '~' ? '?'
-                                                             : (char)character;
+      channel.name[k] = character == 0 ? '\0' : printable(character);
     }
+    remove_final_spaces(channel.name); // some stations pad with those
+    int length = channel_length(entry);
+    if (offset + length <= bytes)
+      read_long_name(entry, channel.long_name);
     bool hidden = entry[26] & 0x10;
     if (!hidden)
       station.channels[station.channel_count++] = channel;
     station.missing_channels--;
-    offset += channel_length(entry);
+    offset += length;
   }
   return station;
 }

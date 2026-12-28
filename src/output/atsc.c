@@ -142,8 +142,12 @@ static void show_station(AtscOutputContext *data, const AtscStation *station) {
            station->transport_stream_id, station->transport_stream_id);
   for (int index = 0; index < station->channel_count; index++) {
     const AtscChannel *channel = &station->channels[index];
-    log_info("ATSC: Channel %d.%d: %s", channel->major, channel->minor,
-             channel->name);
+    if (channel->long_name[0])
+      log_info("ATSC: Channel %d.%d: %s (%s)", channel->major, channel->minor,
+               channel->name, channel->long_name);
+    else
+      log_info("ATSC: Channel %d.%d: %s", channel->major, channel->minor,
+               channel->name);
   }
   for (int index = 0; index < station->missing_channels; index++)
     log_info("ATSC: Channel ?.?: unknown");

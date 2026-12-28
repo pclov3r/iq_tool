@@ -17,6 +17,7 @@
 #define ATSC_TS_PACKET_BYTES 188
 #define ATSC_MAX_CHANNELS 32
 #define ATSC_NAME_CHARS 7
+#define ATSC_LONG_NAME_CHARS 63
 
 typedef struct AtscReceiver AtscReceiver;
 
@@ -37,6 +38,7 @@ typedef enum {
 typedef struct {
   uint16_t major, minor;
   char name[ATSC_NAME_CHARS + 1];
+  char long_name[ATSC_LONG_NAME_CHARS + 1]; ///< Empty if the station sends none
 } AtscChannel;
 
 /// What the station says about itself. All zeros at first; on a weak signal the
