@@ -130,10 +130,10 @@ static char printable(unsigned character) {
   return character >= ' ' && character <= '~' ? (char)character : '?';
 }
 
-static void remove_final_spaces(char *text) {
-  size_t length = strlen(text);
-  while (length > 0 && text[length - 1] == ' ')
-    text[--length] = '\0';
+static void remove_final_spaces(char name[ATSC_NAME_CHARS + 1]) {
+  size_t length = strnlen(name, ATSC_NAME_CHARS);
+  while (length > 0 && name[length - 1] == ' ')
+    name[--length] = '\0';
 }
 
 // The long name of a channel, if it has one: in the first language it comes in,

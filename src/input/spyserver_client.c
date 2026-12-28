@@ -947,7 +947,7 @@ input_spyserver_client_get_summary_info(const ModuleContext *context,
              client->device_info.DeviceSerial);
     utility_add_summary_item(info, "Remote Device", "%s", dev_info_str);
     utility_add_summary_item(
-        info, "Input Format",
+        info, "Input Format", "%s",
         get_format_info_by_enum(app->module.input_format)
             ? get_format_info_by_enum(app->module.input_format)->description_str
             : "Unknown");
