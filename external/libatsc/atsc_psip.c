@@ -45,6 +45,9 @@ enum {
 
   MAX_COPIES = 512,
   SETTLING_ROUNDS = 8,
+  KEPT_PER_COPY = 4, // packets: of the first one of a table, and behind it
+  MOST_KEPT = MAX_COPIES * KEPT_PER_COPY,
+  SEARCH_INTERVAL = 256,  // packets, or 20 ms, to spread out the work
   CHASE_BITS = 8,         // to try both ways
   CONTENT_CHASE_BITS = 20 // the same, where the parity is not clear
 };
@@ -81,6 +84,16 @@ typedef struct {
   float varying[MAX_COPIES][VARYING_BITS];
 } CombinedPacket;
 
+// The copies of the packet a table starts in, each with those right behind it.
+// The rest of the table is in there, but what to look for is only clear once
+// the first packet has been read.
+typedef struct {
+  PsipPacket packets[MOST_KEPT];
+  int count, searched;     // those that have been searched for the next part
+  int64_t latest_copy;     // number of the last copy that came in
+  int64_t after_last_part; // as in AtscPsip, but among these
+} KeptPackets;
+
 struct AtscPsip {
   uint8_t table[MAX_SECTION]; // as far as it has been read, then a guess
   int table_bytes;            // read so far
@@ -96,7 +109,8 @@ struct AtscPsip {
   float next_prior[PACKET_BITS], next_expected[PACKET_BITS];
   float last_part[PACKET_BITS]; // the packet with the part before it
   int64_t after_last_part;      // number of the packet behind a copy of that
-  int finished_copies;          // those that first and next no longer count
+  KeptPackets kept;
+  int finished_copies; // those that first and next no longer count
 
   // The packet with the program association table, for the stream ID that is
   // also in the channel table. Its checksum tells if it is right, so the
@@ -700,8 +714,11 @@ static void expect_next(AtscPsip *psip) {
   psip->next.start = 0;
   psip->next_bytes = 0;
   memset(psip->next_prior, 0, sizeof psip->next_prior);
-  if (psip->complete || psip->table_bytes < SECTION_HEADER)
+  psip->kept.searched = 0;
+  if (psip->complete || psip->table_bytes < SECTION_HEADER) {
+    psip->kept.count = 0;
     return;
+  }
   int length = section_length(psip->table);
   int end = guess_rest(psip->table, psip->table_bytes);
   if (end > length - TABLE_END)
@@ -1279,8 +1296,15 @@ static bool look_for_program_table(AtscReceiver *receiver,
   return true;
 }
 
+// Gives up what has been collected of the packet a table starts in.
+static void clear_first(AtscPsip *psip) {
+  clear_combined(&psip->first);
+  if (psip->next_bytes == 0)
+    psip->kept.count = 0;
+}
+
 // Returns whether a table starts in this packet.
-static bool look_for_first(AtscReceiver *receiver,
+static bool look_for_first(AtscReceiver *receiver, int64_t number,
                            const int8_t weights[CODEWORD_BITS],
                            const SoftPacket *packet) {
   AtscPsip *psip = receiver->psip;
@@ -1290,7 +1314,7 @@ static bool look_for_first(AtscReceiver *receiver,
     copy = match_copy(psip, first, packet);
     if (is_noise(first, copy, COPY_RATE)) {
       psip->finished_copies += first->copies;
-      clear_combined(first);
+      clear_first(psip);
       expect_first(psip);
       return false;
     }
@@ -1302,20 +1326,21 @@ static bool look_for_first(AtscReceiver *receiver,
   if (other > copy) {
     if (outweighs(first, other))
       return true;
-    clear_combined(first);
+    clear_first(psip);
   }
   add_copy(psip, first, weights, evidence);
+  psip->kept.latest_copy = number;
   bool is_table = expect_first(psip);
   uint8_t codeword[SEGMENT_BYTES];
   bool repaired = repair(psip, first, codeword);
-  if (repaired)
+  if (repaired) {
     psip->finished_copies += first->copies;
+    read_packet(receiver, codeword);
+  }
   if (repaired || !is_table) { // look out for a new one
-    clear_combined(first);
+    clear_first(psip);
     expect_first(psip);
   }
-  if (repaired)
-    read_packet(receiver, codeword);
   return true;
 }
 
@@ -1364,6 +1389,17 @@ static int find_start(const AtscPsip *psip, const SoftPacket *packet,
 static bool is_last_part(const AtscPsip *psip, const SoftPacket *packet) {
   float evidence = match_expected(packet, psip->last_part, 0, PACKET_DATA);
   return chance_of_copy(evidence, COPY_RATE) > 0.5f;
+}
+
+// Whether a packet comes right behind a copy of the last part. Notes if it is
+// one itself.
+static bool follows_last_part(const AtscPsip *psip, int64_t number,
+                              const SoftPacket *packet,
+                              int64_t *after_last_part) {
+  const bool follows = number == *after_last_part;
+  if (is_last_part(psip, packet))
+    *after_last_part = number + 1;
+  return follows;
 }
 
 // Returns whether the next part of the table is in this packet.
@@ -1476,32 +1512,77 @@ static bool read_channels(AtscReceiver *receiver, int64_t number,
          copies > atomic_load(&receiver->stats.psip_copies);
 }
 
+static void unpack(const AtscPsip *psip, const int8_t weights[CODEWORD_BITS],
+                   SoftPacket *packet) {
+  for (int bit = 0; bit < CODEWORD_BITS; bit++)
+    packet->confidence[bit] = psip->confidence_of[weights[bit] + 128];
+}
+
+// Gets a packet ready to be compared with others.
+static void prepare(SoftPacket *packet) {
+  // The counter tells the others nothing by itself.
+  memset(packet->confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
+  atsc_weigh_background(packet->confidence, FILLER_SHARE, packet->background);
+}
+
+static void keep_packet(AtscPsip *psip, int64_t number,
+                        const int8_t weights[CODEWORD_BITS]) {
+  KeptPackets *kept = &psip->kept;
+  if (psip->first.copies == 0 || kept->count == MOST_KEPT ||
+      number >= kept->latest_copy + KEPT_PER_COPY)
+    return;
+  PsipPacket *packet = &kept->packets[kept->count++];
+  packet->number = number;
+  memcpy(packet->weights, weights, sizeof packet->weights);
+}
+
+// Looks for the next part of the table in a few of the packets that were kept.
+// Returns whether there are more copies of it now.
+static bool search_kept(AtscReceiver *receiver) {
+  AtscPsip *psip = receiver->psip;
+  KeptPackets *kept = &psip->kept;
+  bool found = false;
+  for (int k = 0; k < KEPT_PER_COPY && kept->searched < kept->count; k++) {
+    const PsipPacket *input = &kept->packets[kept->searched++];
+    SoftPacket packet;
+    unpack(psip, input->weights, &packet);
+    prepare(&packet);
+    bool follows =
+        follows_last_part(psip, input->number, &packet, &kept->after_last_part);
+    found |= look_for_next(receiver, input->weights, &packet, follows);
+  }
+  return found;
+}
+
 static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
                                 const int8_t weights[CODEWORD_BITS]) {
   AtscPsip *psip = receiver->psip;
   SoftPacket packet;
-  for (int bit = 0; bit < CODEWORD_BITS; bit++)
-    packet.confidence[bit] = psip->confidence_of[weights[bit] + 128];
+  unpack(psip, weights, &packet);
   if (!psip->complete && read_channels(receiver, number, &packet))
     report_progress(receiver);
-  // The counter tells the others nothing by itself.
-  memset(packet.confidence + varying_bit(0), 0, COUNTER_BITS * sizeof(float));
+  if (psip->next_bytes > 0 && number % SEARCH_INTERVAL == 0 &&
+      search_kept(receiver))
+    report_progress(receiver);
+  prepare(&packet);
   uint8_t table[PACKET_DATA];
   if (!receiver->station.id_known &&
       atsc_id_reader_add(psip->id_reader, number, packet.confidence, table))
     read_packet(receiver, table);
-  atsc_weigh_background(packet.confidence, FILLER_SHARE, packet.background);
   if (is_empty(&packet))
     return;
   if (!receiver->station.id_known &&
       look_for_program_table(receiver, weights, &packet))
     return;
-  bool follows = number == psip->after_last_part;
-  if (psip->next_bytes > 0 && is_last_part(psip, &packet))
-    psip->after_last_part = number + 1;
-  if (look_for_first(receiver, weights, &packet) ||
-      (psip->next_bytes > 0 &&
-       look_for_next(receiver, weights, &packet, follows)))
+  bool found = look_for_first(receiver, number, weights, &packet);
+  if (psip->next_bytes > 0) {
+    bool follows =
+        follows_last_part(psip, number, &packet, &psip->after_last_part);
+    found = found || look_for_next(receiver, weights, &packet, follows);
+  } else if (!psip->complete) {
+    keep_packet(psip, number, weights);
+  }
+  if (found)
     report_progress(receiver);
 }
 
