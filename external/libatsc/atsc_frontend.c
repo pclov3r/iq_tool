@@ -49,12 +49,20 @@ enum {
 #define TIMING_SLOPE 26.7f
 #define MIN_SYNC_SHARE 0.1f // of the usual level, on a very weak signal
 
+// Correlation with the segment sync, over the rms of all positions
+#define SYNC_ACQUIRE_RATIO 5.0f
+#define SYNC_PULL_IN_RATIO 4.0f
+#define SYNC_HOLD_RATIO 3.0f
+// ... and of another path over the one tracked, to move there
+#define PULL_IN_MULTIPATH_RATIO 1.2f // 1.6 dB
+#define MULTIPATH_RATIO 1.3f         // 2.3 dB
+
 // Segment sync is judged on averaged segments, every CHECK_SEGMENTS.
 enum {
   CHECK_SEGMENTS = 8,
   SEARCH_SEGMENTS = 16,  // before the first decision
   PULL_IN_SEGMENTS = 96, // for the timing loop to settle
-  MISPLACED_CHECKS = 16, // failed in a row before giving up
+  FAILED_CHECKS = 16,    // in a row before giving up
   SEARCH_AVERAGE = 8,
   AVERAGE = 16,
   // If the search takes longer than usual, the signal is very weak.
@@ -109,7 +117,7 @@ struct AtscFrontEnd {
 
   // segment sync
   SyncState sync_state;
-  int segment_count, segment_position, symbols_to_skip, misplaced_checks;
+  int segment_count, segment_position, symbols_to_skip, failed_checks;
   bool weak;      // average everything for longer
   float late_sum; // in symbols, over `late_count` segments
   int late_count;
@@ -213,7 +221,7 @@ static bool find_pilot(AtscFrontEnd *front_end, double *error_hz) {
 static void lose_segment_sync(AtscFrontEnd *front_end) {
   front_end->sync_state = SYNC_SEARCH;
   front_end->segment_count = 0;
-  front_end->misplaced_checks = 0;
+  front_end->failed_checks = 0;
   front_end->restart = true;
   memset(front_end->segment_mean, 0, sizeof front_end->segment_mean);
   front_end->clock_error = 0;
@@ -235,17 +243,18 @@ static float correlate_segment_sync(const float *mean, int n) {
          mean[(n + 2) % SEGMENT_SYMBOLS] + mean[(n + 3) % SEGMENT_SYMBOLS];
 }
 
-static void locate_sync(const float *mean, int *best, float *best_value,
-                        float *at_zero, float *rms) {
+// Correlates with the segment sync at every position. The offset of the peak is
+// in symbols from the sync that is tracked.
+static void locate_sync(const float *mean, float *peak, int *peak_offset,
+                        float *tracked, float *rms) {
   float sum = 0;
-  *best = 0;
-  *best_value = -1e9f;
+  *tracked = correlate_segment_sync(mean, 0);
+  *peak = *tracked;
+  *peak_offset = 0;
   for (int n = 0; n < SEGMENT_SYMBOLS; n++) {
     float correlation = correlate_segment_sync(mean, n);
-    if (n == 0)
-      *at_zero = correlation;
-    if (correlation > *best_value)
-      *best_value = correlation, *best = n;
+    if (correlation > *peak)
+      *peak = correlation, *peak_offset = n;
     sum += correlation * correlation;
   }
   *rms = sqrtf(sum / SEGMENT_SYMBOLS);
@@ -312,27 +321,28 @@ static void finish_segment(AtscFrontEnd *front_end) {
 
   if (front_end->segment_count % CHECK_SEGMENTS)
     return;
-  int best;
-  float peak, here, rms;
-  locate_sync(front_end->segment_mean, &best, &peak, &here, &rms);
+  float peak, tracked, rms;
+  int peak_offset;
+  locate_sync(front_end->segment_mean, &peak, &peak_offset, &tracked, &rms);
 
   switch (front_end->sync_state) {
   case SYNC_SEARCH:
-    if (front_end->segment_count >= SEARCH_SEGMENTS && peak > 5.0f * rms) {
+    if (front_end->segment_count >= SEARCH_SEGMENTS &&
+        peak > SYNC_ACQUIRE_RATIO * rms) {
       front_end->weak = front_end->segment_count > USUAL_SEARCH_SEGMENTS;
       front_end->late_sum = 0;
       front_end->late_count = 0;
       front_end->sync_state = SYNC_PULL_IN;
-      shift_boundary(front_end, best);
+      shift_boundary(front_end, peak_offset);
     } else if (front_end->segment_count >= LONGEST_SEARCH_SEGMENTS) {
       front_end->segment_count = 0;
     }
     break;
   case SYNC_PULL_IN:
-    if (peak < 4.0f * rms) {
+    if (peak < SYNC_PULL_IN_RATIO * rms) {
       lose_segment_sync(front_end);
-    } else if (best != 0 && peak > 1.2f * here) {
-      shift_boundary(front_end, best);
+    } else if (peak > PULL_IN_MULTIPATH_RATIO * tracked) {
+      shift_boundary(front_end, peak_offset);
     } else if (front_end->segment_count >=
                (front_end->weak ? WEAK_PULL_IN_SEGMENTS : PULL_IN_SEGMENTS)) {
       front_end->sync_state = SYNC_TRACK;
@@ -344,9 +354,16 @@ static void finish_segment(AtscFrontEnd *front_end) {
   case SYNC_TRACK:
     atomic_store(&front_end->receiver->stats.clock_ppm,
                  (float)(-front_end->clock_error * 1e6));
-    if (here > 3.0f * rms && !(best != 0 && peak > 1.3f * here)) {
-      front_end->misplaced_checks = 0;
-    } else if (++front_end->misplaced_checks >= MISPLACED_CHECKS) {
+    // Multipath: another copy of the signal is now stronger than the one
+    // tracked, so that is a better place to be. But on a signal too weak for
+    // video, the equalizer does as well without the move, and starting over
+    // would only cost time.
+    bool sync_detected = tracked > SYNC_HOLD_RATIO * rms;
+    bool multipath_dominates = peak > MULTIPATH_RATIO * tracked;
+    bool too_weak = atomic_load(&front_end->receiver->stats.too_weak);
+    if (sync_detected && (too_weak || !multipath_dominates)) {
+      front_end->failed_checks = 0;
+    } else if (++front_end->failed_checks >= FAILED_CHECKS) {
       lose_segment_sync(front_end);
     }
     break;
