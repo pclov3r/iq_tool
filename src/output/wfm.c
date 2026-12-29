@@ -59,6 +59,7 @@
 #include <libredsea.h>
 #include <liquid.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -95,6 +96,75 @@ typedef enum {
 #define WFM_MAX_MPX_RATE 384000.0
 #define WFM_DEFAULT_MPX_RATE 240000.0
 
+// --- HD Canceller Config ---
+// Half the HD Radio sample rate, so that an OFDM symbol is a whole number of
+// samples
+#define HD_CANCELLER_SAMPLE_RATE 372093.75
+#define HD_NEIGHBOR_SPACING_HZ 200000.0
+#define HD_SUBCARRIER_SPACING_HZ (HD_CANCELLER_SAMPLE_RATE / HD_FFT_SIZE)
+
+enum {
+  HD_FFT_SIZE = 1024,
+  HD_PREFIX_LENGTH = 56,
+  HD_SYMBOL_LENGTH = HD_FFT_SIZE + HD_PREFIX_LENGTH,
+
+  // The primary sideband has the subcarriers 356 to 546, and in the extended
+  // hybrid modes also those from 280 on. A few more on either side allow for
+  // the frequency error of the receiver.
+  HD_FIRST_SUBCARRIER = 276,
+  HD_LAST_SUBCARRIER = 550,
+  HD_FIRST_MAIN_SUBCARRIER = 356,
+  HD_LAST_MAIN_SUBCARRIER = 546,
+  HD_CENTER_SUBCARRIER = 432,
+  HD_SUBCARRIER_COUNT = HD_LAST_SUBCARRIER - HD_FIRST_SUBCARRIER + 1,
+  HD_MAIN_SUBCARRIER_COUNT =
+      HD_LAST_MAIN_SUBCARRIER - HD_FIRST_MAIN_SUBCARRIER + 1,
+
+  // The channel gain is measured once per block, about 0.2 s
+  HD_BLOCK_SYMBOLS = 64,
+  HD_BLOCK_LENGTH = HD_BLOCK_SYMBOLS * HD_SYMBOL_LENGTH,
+  HD_GAIN_SMOOTHING = 3, // Subcarriers on either side
+
+  // A block is subtracted up to its middle, the rest waits for the next one
+  HD_OUTPUT_DELAY = HD_BLOCK_LENGTH * 3 / 2 + 4 * HD_SYMBOL_LENGTH,
+  HD_BUFFER_LENGTH = 1 << 18, // Samples, power of two
+  HD_BUFFER_MASK = HD_BUFFER_LENGTH - 1,
+
+  // Timing acquisition
+  HD_ACQUISITION_LENGTH = HD_BLOCK_LENGTH + 2 * HD_SYMBOL_LENGTH,
+  HD_DECIMATION = 4,
+  HD_DECIMATOR_HALF_LENGTH = 9, // Output samples
+  HD_DECIMATOR_LENGTH = 2 * HD_DECIMATOR_HALF_LENGTH * HD_DECIMATION + 1,
+  HD_DECIMATED_FFT_SIZE = HD_FFT_SIZE / HD_DECIMATION,
+  HD_DECIMATED_PREFIX_LENGTH = HD_PREFIX_LENGTH / HD_DECIMATION,
+  HD_DECIMATED_SYMBOL_LENGTH = HD_SYMBOL_LENGTH / HD_DECIMATION,
+  HD_DECIMATED_BLOCK_LENGTH =
+      (HD_BLOCK_SYMBOLS + 1) * HD_DECIMATED_SYMBOL_LENGTH,
+
+  HD_CHANNEL_FILTER_LENGTH = 91,
+
+  // Tracking the FM station, in samples: half the lengths of the two filters
+  HD_FM_STATION_MPX_DELAY = 40,
+  HD_FM_STATION_LEVEL_DELAY = 60,
+  HD_FM_STATION_DELAY = HD_FM_STATION_MPX_DELAY + HD_FM_STATION_LEVEL_DELAY
+};
+
+#define HD_SIDEBAND_HALF_WIDTH_HZ 46000.0f
+#define HD_CHANNEL_HALF_WIDTH_HZ 110000.0f
+#define HD_FILTER_ATTENUATION_DB 60.0f
+#define HD_FM_STATION_MPX_WIDTH_HZ 62000.0f
+
+// Average over RMS level: 1 for FM alone, 0.89 for HD alone
+#define HD_MIN_FM_STATION_STEADINESS 0.93f
+#define HD_STEADINESS_AVERAGING 0.1f // Per symbol length
+
+#define HD_MIN_PREFIX_CONTRAST 3.0f // Prefix correlation over its average
+#define HD_MIN_ACQUISITION_COHERENCE 0.05f
+#define HD_MIN_TRACKING_COHERENCE 0.05f // Average of the main subcarriers
+#define HD_MIN_SUBCARRIER_COHERENCE 0.1f
+#define HD_PHASE_TRACKING_GAIN 0.5f // Per symbol
+#define HD_CLOCK_TRACKING_GAIN 0.1  // Per block
+
 // --- Internal Structures ---
 
 typedef struct {
@@ -116,9 +186,81 @@ typedef enum {
   WFM_STEREO_FORCE_STEREO,
 } WfmStereoMode;
 
+typedef enum {
+  HD_NEIGHBOR_BELOW = 0, // Station 200 kHz below, its upper sideband
+  HD_NEIGHBOR_ABOVE,     // Station 200 kHz above, its lower sideband
+  HD_NEIGHBOR_COUNT
+} HdNeighbor;
+
+typedef struct {
+  int64_t hd_first_sample;
+  double hd_oscillator_phase; // Cycles, at the first sample
+  double hd_oscillator_step;  // Cycles per sample
+  float hd_timing_offset;     // Of the symbol from its first sample, in samples
+  float hd_common_phase;
+  float complex hd_subcarriers[HD_SUBCARRIER_COUNT]; // Received, then detected
+} HdSymbol;
+
+typedef struct {
+  bool hd_is_locked;
+  int64_t hd_next_acquisition; // Sample count
+
+  double hd_next_symbol;   // Position of the next symbol, in samples
+  double hd_symbol_length; // Tracks the sample clock of the station
+  double hd_frequency;     // Of the center subcarrier, in cycles per sample
+  double hd_oscillator_phase;
+  double hd_phase_advance; // Of all subcarriers from symbol to symbol
+  double hd_accumulated_phase;
+
+  HdSymbol hd_symbols[2 * HD_BLOCK_SYMBOLS]; // Previous and current block
+  bool hd_has_previous_block;
+  float complex hd_previous_gain[HD_SUBCARRIER_COUNT];
+  float complex hd_gain[HD_SUBCARRIER_COUNT];
+  float hd_coherence[HD_SUBCARRIER_COUNT]; // 1 for clean QPSK, 0 for noise
+} HdSideband;
+
+typedef struct {
+  firfilt_rrrf hd_mpx_filter;
+  firfilt_crcf hd_level_filter;
+  wdelaycf hd_mpx_delay;
+  wdelaycf hd_level_delay;
+  float complex hd_previous_sample;
+  float hd_phase;
+  float hd_average_level;
+  float hd_average_power;
+} HdTrackedFmStation;
+
+typedef struct {
+  float complex hd_output_buffer[HD_BUFFER_LENGTH]; // The HD is removed here
+  float complex hd_buffer[HD_BUFFER_LENGTH];        // The HD is read here
+  HdTrackedFmStation hd_tracked_fm_station;
+  wdelaycf hd_input_delay;
+  int64_t hd_received;
+  int64_t hd_delivered;
+
+  float hd_symbol_window[HD_SYMBOL_LENGTH];
+  float complex hd_fft_input[HD_FFT_SIZE];
+  float complex hd_fft_output[HD_FFT_SIZE];
+  fftplan hd_forward_fft;
+  fftplan hd_inverse_fft;
+
+  firdecim_crcf hd_decimator;
+  float complex hd_decimated[HD_DECIMATED_BLOCK_LENGTH];
+  float complex hd_prefix_correlation[HD_DECIMATED_SYMBOL_LENGTH];
+
+  firfilt_crcf hd_channel_filter;
+  msresamp_crcf hd_resampler;
+  HdSideband hd_sidebands[HD_NEIGHBOR_COUNT];
+} HdCanceller;
+
 typedef struct {
   // ProcessChain State
   AudioOutputContext *audio_out;
+
+  // Removes the HD sidebands of adjacent stations, NULL unless enabled
+  HdCanceller *hd_canceller;
+  ComplexFloat *hd_cancelled_iq;
+  bool hd_was_locked[HD_NEIGHBOR_COUNT];
 
   // DSP Objects (Liquid)
   freqdem fm_demod; // I/Q -> MPX
@@ -187,6 +329,7 @@ static struct {
   bool use_world_rds; // Temporary flag from CLI to select the non-default
                       // standard
   bool rds_deep_pi;   // Search for the PI of very weak stations
+  bool cancel_hd;     // Remove the HD sidebands of adjacent stations
 
 } s_wfm_config = {
     .deemph_us = 75.0f,
@@ -199,6 +342,7 @@ static struct {
     .rds_standard = RDS_STANDARD_RBDS, // Default to US standard
     .use_world_rds = 0,
     .rds_deep_pi = 0,
+    .cancel_hd = 0,
 
 };
 
@@ -284,6 +428,631 @@ static void deemphasis_destroy(DeEmphasis *de) {
     iirfilt_rrrf_destroy(de->iir_r);
 }
 
+// --- HD Canceller ---
+//
+// The digital sideband of an HD Radio station 200 kHz away covers half of the
+// FM channel. It consists of OFDM subcarriers with QPSK symbols (NRSC-5), and
+// next to a weak station it is easy to receive. Its symbols are detected, the
+// sideband is generated again from them and subtracted, which leaves the FM
+// station that it covered.
+//
+// No error correction is needed: a symbol is only subtracted as far as it is
+// certain. The absolute phase of the subcarriers is not needed either, since
+// an error of 90 degrees in the channel gain cancels out with the same error in
+// the symbols.
+
+static float complex hd_unit_phasor(double cycles) {
+  return cexpf(2.0f * (float)M_PI * I * (float)(cycles - floor(cycles)));
+}
+
+static int hd_fft_bin(int index) {
+  return (index + HD_FIRST_SUBCARRIER - HD_CENTER_SUBCARRIER) &
+         (HD_FFT_SIZE - 1);
+}
+
+// A timing offset turns the phase from subcarrier to subcarrier.
+static float complex hd_timing_phasor(float timing_offset, int index) {
+  double cycles_per_bin = timing_offset / HD_FFT_SIZE;
+  return hd_unit_phasor(cycles_per_bin *
+                        (index + HD_FIRST_SUBCARRIER - HD_CENTER_SUBCARRIER));
+}
+
+// The lower sideband of the station above is the mirror image of the other one,
+// so its samples are conjugated on the way in and out.
+static float complex hd_read_sample(const HdCanceller *hd_canceller,
+                                    HdNeighbor hd_neighbor, int64_t position) {
+  float complex sample = hd_canceller->hd_buffer[position & HD_BUFFER_MASK];
+  return hd_neighbor == HD_NEIGHBOR_ABOVE ? conjf(sample) : sample;
+}
+
+static void hd_subtract_sample(HdCanceller *hd_canceller,
+                               HdNeighbor hd_neighbor, int64_t position,
+                               float complex sample) {
+  if (hd_neighbor == HD_NEIGHBOR_ABOVE)
+    sample = conjf(sample);
+  hd_canceller->hd_output_buffer[position & HD_BUFFER_MASK] -= sample;
+  hd_canceller->hd_buffer[position & HD_BUFFER_MASK] -= sample;
+}
+
+static float complex hd_fourth_power_phase(float complex value) {
+  float magnitude = cabsf(value);
+  if (magnitude == 0.0f)
+    return 0.0f;
+  float complex direction = value / magnitude;
+  float complex square = direction * direction;
+  return square * square;
+}
+
+static void hd_demodulate_symbol(HdCanceller *hd_canceller,
+                                 HdNeighbor hd_neighbor, HdSymbol *hd_symbol) {
+  float complex oscillator = hd_unit_phasor(-hd_symbol->hd_oscillator_phase);
+  float complex oscillator_step =
+      hd_unit_phasor(-hd_symbol->hd_oscillator_step);
+  // The prefix repeats the end of the symbol, with the window both add up to 1
+  memset(hd_canceller->hd_fft_input, 0, sizeof(hd_canceller->hd_fft_input));
+  for (int k = 0; k < HD_SYMBOL_LENGTH; k++) {
+    hd_canceller->hd_fft_input[k % HD_FFT_SIZE] +=
+        hd_read_sample(hd_canceller, hd_neighbor,
+                       hd_symbol->hd_first_sample + k) *
+        oscillator * hd_canceller->hd_symbol_window[k];
+    oscillator *= oscillator_step;
+  }
+  fft_execute(hd_canceller->hd_forward_fft);
+
+  float complex common = cexpf(-I * hd_symbol->hd_common_phase) / HD_FFT_SIZE;
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++)
+    hd_symbol->hd_subcarriers[k] =
+        hd_canceller->hd_fft_output[hd_fft_bin(k)] * common *
+        hd_timing_phasor(hd_symbol->hd_timing_offset, k);
+}
+
+static void hd_subtract_symbol(HdCanceller *hd_canceller,
+                               HdNeighbor hd_neighbor,
+                               const HdSymbol *hd_symbol,
+                               const float complex *hd_subcarriers) {
+  float complex common = cexpf(I * hd_symbol->hd_common_phase);
+  memset(hd_canceller->hd_fft_input, 0, sizeof(hd_canceller->hd_fft_input));
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++)
+    hd_canceller->hd_fft_input[hd_fft_bin(k)] =
+        hd_subcarriers[k] * common *
+        hd_timing_phasor(-hd_symbol->hd_timing_offset, k);
+  fft_execute(hd_canceller->hd_inverse_fft);
+
+  float complex oscillator = hd_unit_phasor(hd_symbol->hd_oscillator_phase);
+  float complex oscillator_step = hd_unit_phasor(hd_symbol->hd_oscillator_step);
+  for (int k = 0; k < HD_SYMBOL_LENGTH; k++) {
+    hd_subtract_sample(hd_canceller, hd_neighbor,
+                       hd_symbol->hd_first_sample + k,
+                       hd_canceller->hd_fft_output[k % HD_FFT_SIZE] *
+                           oscillator * hd_canceller->hd_symbol_window[k]);
+    oscillator *= oscillator_step;
+  }
+}
+
+static void hd_receive_block(HdCanceller *hd_canceller,
+                             HdNeighbor hd_neighbor) {
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  for (int k = 0; k < HD_BLOCK_SYMBOLS; k++) {
+    HdSymbol *hd_symbol = &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS + k];
+    int64_t first_sample = llround(hd_sideband->hd_next_symbol);
+    double center_cycles = fmod(
+        hd_sideband->hd_next_symbol * HD_CENTER_SUBCARRIER / HD_FFT_SIZE, 1.0);
+    hd_symbol->hd_first_sample = first_sample;
+    hd_symbol->hd_timing_offset =
+        (float)(hd_sideband->hd_next_symbol - first_sample);
+    hd_symbol->hd_oscillator_phase = hd_sideband->hd_oscillator_phase;
+    hd_symbol->hd_oscillator_step = hd_sideband->hd_frequency;
+    hd_symbol->hd_common_phase =
+        (float)(hd_sideband->hd_accumulated_phase - 2 * M_PI * center_cycles);
+    hd_demodulate_symbol(hd_canceller, hd_neighbor, hd_symbol);
+
+    hd_sideband->hd_next_symbol += hd_sideband->hd_symbol_length;
+    double cycles =
+        hd_sideband->hd_oscillator_phase +
+        hd_sideband->hd_frequency *
+            (double)(llround(hd_sideband->hd_next_symbol) - first_sample);
+    hd_sideband->hd_oscillator_phase = cycles - floor(cycles);
+    hd_sideband->hd_accumulated_phase = remainder(
+        hd_sideband->hd_accumulated_phase + hd_sideband->hd_phase_advance,
+        2 * M_PI);
+  }
+}
+
+// The prefix of each symbol repeats its end, which gives the symbol timing, and
+// the phase between the two the frequency. Returns false if there is no OFDM.
+static bool hd_acquire_timing(HdCanceller *hd_canceller, HdNeighbor hd_neighbor,
+                              int64_t first_sample) {
+  double nominal_frequency = (HD_CENTER_SUBCARRIER * HD_SUBCARRIER_SPACING_HZ -
+                              HD_NEIGHBOR_SPACING_HZ) /
+                             HD_CANCELLER_SAMPLE_RATE;
+  float complex oscillator = 1.0f;
+  float complex oscillator_step = hd_unit_phasor(-nominal_frequency);
+  firdecim_crcf_reset(hd_canceller->hd_decimator);
+  for (int k = 0; k < HD_DECIMATED_BLOCK_LENGTH; k++) {
+    float complex input[HD_DECIMATION];
+    for (int i = 0; i < HD_DECIMATION; i++) {
+      input[i] = hd_read_sample(hd_canceller, hd_neighbor,
+                                first_sample + k * HD_DECIMATION + i) *
+                 oscillator;
+      oscillator *= oscillator_step;
+    }
+    oscillator /= cabsf(oscillator);
+    firdecim_crcf_execute(hd_canceller->hd_decimator, input,
+                          &hd_canceller->hd_decimated[k]);
+  }
+
+  memset(hd_canceller->hd_prefix_correlation, 0,
+         sizeof(hd_canceller->hd_prefix_correlation));
+  for (int k = 0; k + HD_DECIMATED_FFT_SIZE < HD_DECIMATED_BLOCK_LENGTH; k++)
+    hd_canceller->hd_prefix_correlation[k % HD_DECIMATED_SYMBOL_LENGTH] +=
+        hd_canceller->hd_decimated[k + HD_DECIMATED_FFT_SIZE] *
+        conjf(hd_canceller->hd_decimated[k]);
+
+  float complex peak = 0.0f;
+  int peak_position = 0;
+  float average = 0.0f;
+  for (int position = 0; position < HD_DECIMATED_SYMBOL_LENGTH; position++) {
+    float complex sum = 0.0f;
+    for (int k = 0; k < HD_DECIMATED_PREFIX_LENGTH; k++) {
+      int index = (position + k) % HD_DECIMATED_SYMBOL_LENGTH;
+      sum += hd_canceller->hd_prefix_correlation[index];
+    }
+    average += cabsf(sum) / HD_DECIMATED_SYMBOL_LENGTH;
+    if (cabsf(sum) > cabsf(peak)) {
+      peak = sum;
+      peak_position = position;
+    }
+  }
+  if (cabsf(peak) < HD_MIN_PREFIX_CONTRAST * average)
+    return false;
+
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  hd_sideband->hd_next_symbol =
+      (double)first_sample +
+      (peak_position - HD_DECIMATOR_HALF_LENGTH + HD_DECIMATED_SYMBOL_LENGTH) %
+          HD_DECIMATED_SYMBOL_LENGTH * HD_DECIMATION;
+  hd_sideband->hd_symbol_length = HD_SYMBOL_LENGTH;
+  hd_sideband->hd_frequency =
+      nominal_frequency + cargf(peak) / (2 * M_PI * HD_FFT_SIZE);
+  hd_sideband->hd_oscillator_phase = 0.0;
+  hd_sideband->hd_phase_advance = 0.0;
+  hd_sideband->hd_accumulated_phase = 0.0;
+  return true;
+}
+
+// Phase noise lowers the coherence of the fourth power to exp(-4 / MER), a
+// ratio, not dB
+static float hd_subcarrier_mer(float coherence) {
+  if (coherence < HD_MIN_SUBCARRIER_COHERENCE)
+    return 0.0f;
+  return -4.0f / logf(fminf(coherence, 0.99f));
+}
+
+// The fourth power removes the QPSK data, so each block tells the channel gain
+// by itself, and a subcarrier that has faded out is found again right away.
+// Only multiples of 90 degrees stay open. They are chosen to continue the
+// previous block and the subcarrier before.
+static void hd_measure_gain(HdSideband *hd_sideband) {
+  const HdSymbol *hd_symbols = &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS];
+  float complex fourth_powers[HD_SUBCARRIER_COUNT];
+  float power[HD_SUBCARRIER_COUNT];
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
+    fourth_powers[k] = 0.0f;
+    power[k] = 0.0f;
+    for (int s = 0; s < HD_BLOCK_SYMBOLS; s++) {
+      float complex received = hd_symbols[s].hd_subcarriers[k];
+      fourth_powers[k] -= hd_fourth_power_phase(received) / HD_BLOCK_SYMBOLS;
+      power[k] += crealf(received * conjf(received)) / HD_BLOCK_SYMBOLS;
+    }
+  }
+
+  memcpy(hd_sideband->hd_previous_gain, hd_sideband->hd_gain,
+         sizeof(hd_sideband->hd_gain));
+  float complex weighted_neighbor = 0.0f;
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
+    int first = k > HD_GAIN_SMOOTHING ? k - HD_GAIN_SMOOTHING : 0;
+    int last = k + HD_GAIN_SMOOTHING;
+    if (last >= HD_SUBCARRIER_COUNT)
+      last = HD_SUBCARRIER_COUNT - 1;
+    float complex average = 0.0f;
+    for (int i = first; i <= last; i++)
+      average += fourth_powers[i] / (last - first + 1);
+
+    float complex expected =
+        hd_sideband->hd_previous_gain[k] * hd_sideband->hd_coherence[k] +
+        weighted_neighbor;
+    float quarter_turn = (float)M_PI / 2;
+    float phase = cargf(average) / 4;
+    phase += quarter_turn * roundf((cargf(expected) - phase) / quarter_turn);
+    hd_sideband->hd_coherence[k] = cabsf(average);
+    float mer = hd_subcarrier_mer(hd_sideband->hd_coherence[k]);
+    hd_sideband->hd_gain[k] =
+        sqrtf(power[k] * mer / (1.0f + mer)) * cexpf(I * phase);
+    weighted_neighbor = hd_sideband->hd_gain[k] * hd_sideband->hd_coherence[k];
+  }
+}
+
+// The fourth power removes the QPSK data. What is left of the phase turns with
+// the timing error from subcarrier to subcarrier, and with the frequency error
+// from symbol to symbol.
+static bool hd_acquire_phase(HdCanceller *hd_canceller,
+                             HdNeighbor hd_neighbor) {
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  const HdSymbol *hd_symbols = &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS];
+  double block_start = hd_sideband->hd_next_symbol;
+
+  hd_receive_block(hd_canceller, hd_neighbor);
+  float complex hd_across_subcarriers = 0.0f;
+  for (int s = 0; s < HD_BLOCK_SYMBOLS; s++) {
+    for (int k = 1; k < HD_SUBCARRIER_COUNT; k++)
+      hd_across_subcarriers +=
+          hd_fourth_power_phase(hd_symbols[s].hd_subcarriers[k]) *
+          conjf(hd_fourth_power_phase(hd_symbols[s].hd_subcarriers[k - 1]));
+  }
+  double timing_error =
+      cargf(hd_across_subcarriers) / 4 / (2 * M_PI) * HD_FFT_SIZE;
+
+  hd_sideband->hd_next_symbol = block_start - timing_error;
+  hd_sideband->hd_oscillator_phase = 0.0;
+  hd_receive_block(hd_canceller, hd_neighbor);
+  float complex hd_across_symbols = 0.0f;
+  for (int s = 1; s < HD_BLOCK_SYMBOLS; s++) {
+    for (int k = HD_FIRST_MAIN_SUBCARRIER - HD_FIRST_SUBCARRIER;
+         k <= HD_LAST_MAIN_SUBCARRIER - HD_FIRST_SUBCARRIER; k++)
+      hd_across_symbols +=
+          hd_fourth_power_phase(hd_symbols[s].hd_subcarriers[k]) *
+          conjf(hd_fourth_power_phase(hd_symbols[s - 1].hd_subcarriers[k]));
+  }
+  int product_count = (HD_BLOCK_SYMBOLS - 1) * HD_MAIN_SUBCARRIER_COUNT;
+  if (cabsf(hd_across_symbols) < HD_MIN_ACQUISITION_COHERENCE * product_count)
+    return false;
+
+  hd_sideband->hd_next_symbol = block_start - timing_error;
+  hd_sideband->hd_oscillator_phase = 0.0;
+  hd_sideband->hd_phase_advance = cargf(hd_across_symbols) / 4;
+  hd_receive_block(hd_canceller, hd_neighbor);
+  memset(hd_sideband->hd_gain, 0, sizeof(hd_sideband->hd_gain));
+  memset(hd_sideband->hd_coherence, 0, sizeof(hd_sideband->hd_coherence));
+  hd_measure_gain(hd_sideband);
+  return true;
+}
+
+static float complex hd_nearest_symbol(float complex value) {
+  return (float)M_SQRT1_2 *
+         (copysignf(1.0f, crealf(value)) + I * copysignf(1.0f, cimagf(value)));
+}
+
+// Tracks the phase that all subcarriers share from symbol to symbol. What it
+// moves in a block gives the frequency error.
+static void hd_track_phase(HdSideband *hd_sideband) {
+  float phase = 0.0f;
+  for (int s = HD_BLOCK_SYMBOLS; s < 2 * HD_BLOCK_SYMBOLS; s++) {
+    HdSymbol *hd_symbol = &hd_sideband->hd_symbols[s];
+    float complex rotation = cexpf(-I * phase);
+    float complex error = 0.0f;
+    for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
+      if (hd_sideband->hd_coherence[k] < HD_MIN_SUBCARRIER_COHERENCE)
+        continue;
+      float complex aligned = hd_symbol->hd_subcarriers[k] * rotation *
+                              conjf(hd_sideband->hd_gain[k]);
+      error += aligned * conjf(hd_nearest_symbol(aligned));
+    }
+    phase += HD_PHASE_TRACKING_GAIN * cargf(error);
+    rotation = cexpf(-I * phase);
+    hd_symbol->hd_common_phase += phase;
+    for (int k = 0; k < HD_SUBCARRIER_COUNT; k++)
+      hd_symbol->hd_subcarriers[k] *= rotation;
+  }
+  hd_sideband->hd_accumulated_phase += phase;
+  hd_sideband->hd_frequency += phase / (2 * M_PI * HD_BLOCK_LENGTH);
+}
+
+// Replaces the received subcarriers by their QPSK symbols, each as large as it
+// is certain, and measures the channel gain once more with them.
+static void hd_detect_symbols(HdSideband *hd_sideband) {
+  HdSymbol *hd_symbols = &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS];
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
+    float complex gain = hd_sideband->hd_gain[k];
+    float complex normalizer =
+        conjf(gain) / (crealf(gain * conjf(gain)) + 1e-30f);
+    float slope =
+        (float)M_SQRT2 * hd_subcarrier_mer(hd_sideband->hd_coherence[k]);
+    float complex correlation = 0.0f;
+    float energy = 0.0f;
+    for (int s = 0; s < HD_BLOCK_SYMBOLS; s++) {
+      float complex received = hd_symbols[s].hd_subcarriers[k];
+      float complex normalized = received * normalizer;
+      float complex detected =
+          (float)M_SQRT1_2 * (tanhf(slope * crealf(normalized)) +
+                              I * tanhf(slope * cimagf(normalized)));
+      correlation += received * conjf(detected);
+      energy += crealf(detected * conjf(detected));
+      hd_symbols[s].hd_subcarriers[k] = detected;
+    }
+    if (energy > 0.0f)
+      hd_sideband->hd_gain[k] = correlation / energy;
+  }
+}
+
+// A symbol clock error turns the channel gain from block to block, and the more
+// the higher the subcarrier.
+static void hd_track_clock(HdSideband *hd_sideband) {
+  float complex hd_turn_across_subcarriers = 0.0f;
+  float complex previous = 0.0f;
+  for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
+    float complex current = 0.0f;
+    if (hd_sideband->hd_coherence[k] > HD_MIN_SUBCARRIER_COHERENCE)
+      current =
+          hd_sideband->hd_gain[k] * conjf(hd_sideband->hd_previous_gain[k]);
+    hd_turn_across_subcarriers += current * conjf(previous);
+    previous = current;
+  }
+  hd_sideband->hd_symbol_length -= HD_CLOCK_TRACKING_GAIN *
+                                   cargf(hd_turn_across_subcarriers) /
+                                   (2 * M_PI) * HD_FFT_SIZE / HD_BLOCK_SYMBOLS;
+}
+
+static bool hd_check_lock(const HdSideband *hd_sideband) {
+  float sum = 0.0f;
+  for (int k = HD_FIRST_MAIN_SUBCARRIER; k <= HD_LAST_MAIN_SUBCARRIER; k++)
+    sum += hd_sideband->hd_coherence[k - HD_FIRST_SUBCARRIER];
+  return sum > HD_MIN_TRACKING_COHERENCE * HD_MAIN_SUBCARRIER_COUNT;
+}
+
+// Subtracts from the middle of the previous block to the middle of the current
+// one, with the channel gain interpolated between the two.
+static void hd_subtract_block(HdCanceller *hd_canceller,
+                              HdNeighbor hd_neighbor) {
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  int first = hd_sideband->hd_has_previous_block ? HD_BLOCK_SYMBOLS / 2
+                                                 : HD_BLOCK_SYMBOLS;
+  for (int s = first; s < HD_BLOCK_SYMBOLS * 3 / 2; s++) {
+    float share = (s - HD_BLOCK_SYMBOLS / 2 + 0.5f) / HD_BLOCK_SYMBOLS;
+    float complex hd_subcarriers[HD_SUBCARRIER_COUNT];
+    for (int k = 0; k < HD_SUBCARRIER_COUNT; k++)
+      hd_subcarriers[k] = hd_sideband->hd_symbols[s].hd_subcarriers[k] *
+                          (hd_sideband->hd_previous_gain[k] +
+                           share * (hd_sideband->hd_gain[k] -
+                                    hd_sideband->hd_previous_gain[k]));
+    hd_subtract_symbol(hd_canceller, hd_neighbor, &hd_sideband->hd_symbols[s],
+                       hd_subcarriers);
+  }
+  memcpy(hd_sideband->hd_symbols, &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS],
+         HD_BLOCK_SYMBOLS * sizeof(HdSymbol));
+  hd_sideband->hd_has_previous_block = true;
+}
+
+static void hd_process_sideband(HdCanceller *hd_canceller,
+                                HdNeighbor hd_neighbor) {
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  if (hd_sideband->hd_is_locked) {
+    if (hd_canceller->hd_received < (int64_t)hd_sideband->hd_next_symbol +
+                                        HD_BLOCK_LENGTH + HD_SYMBOL_LENGTH)
+      return;
+    hd_receive_block(hd_canceller, hd_neighbor);
+  } else {
+    if (hd_canceller->hd_received < hd_sideband->hd_next_acquisition)
+      return;
+    hd_sideband->hd_next_acquisition =
+        hd_canceller->hd_received + HD_BLOCK_LENGTH;
+    int64_t first_sample = hd_canceller->hd_received - HD_ACQUISITION_LENGTH;
+    if (!hd_acquire_timing(hd_canceller, hd_neighbor, first_sample) ||
+        !hd_acquire_phase(hd_canceller, hd_neighbor))
+      return;
+    hd_sideband->hd_has_previous_block = false;
+  }
+
+  hd_track_phase(hd_sideband);
+  hd_measure_gain(hd_sideband);
+  hd_detect_symbols(hd_sideband);
+  hd_sideband->hd_is_locked = hd_check_lock(hd_sideband);
+  if (!hd_sideband->hd_is_locked) {
+    hd_sideband->hd_next_acquisition = hd_canceller->hd_received;
+    return;
+  }
+  hd_track_clock(hd_sideband);
+  hd_subtract_block(hd_canceller, hd_neighbor);
+}
+
+// Next to a strong station the HD is hard to read. An FM station is easy to
+// track then: turned back by its own modulation it is a constant, which a
+// moving average separates from the rest. Returns the station's signal
+// HD_FM_STATION_DELAY samples late.
+static float complex hd_track_fm_station(
+    HdTrackedFmStation *hd_tracked_fm_station, float complex sample) {
+  float phase_step =
+      cargf(sample * conjf(hd_tracked_fm_station->hd_previous_sample));
+  hd_tracked_fm_station->hd_previous_sample = sample;
+  firfilt_rrrf_push(hd_tracked_fm_station->hd_mpx_filter, phase_step);
+  firfilt_rrrf_execute(hd_tracked_fm_station->hd_mpx_filter, &phase_step);
+  hd_tracked_fm_station->hd_phase += phase_step;
+  if (fabsf(hd_tracked_fm_station->hd_phase) > (float)M_PI)
+    hd_tracked_fm_station->hd_phase -=
+        copysignf(2 * (float)M_PI, hd_tracked_fm_station->hd_phase);
+  float complex carrier = cexpf(I * hd_tracked_fm_station->hd_phase);
+
+  float complex level;
+  wdelaycf_push(hd_tracked_fm_station->hd_mpx_delay, sample);
+  wdelaycf_read(hd_tracked_fm_station->hd_mpx_delay, &sample);
+  firfilt_crcf_push(hd_tracked_fm_station->hd_level_filter,
+                    sample * conjf(carrier));
+  firfilt_crcf_execute(hd_tracked_fm_station->hd_level_filter, &level);
+  wdelaycf_push(hd_tracked_fm_station->hd_level_delay, carrier);
+  wdelaycf_read(hd_tracked_fm_station->hd_level_delay, &carrier);
+  return level * carrier;
+}
+
+// FM has a constant level and HD has not, so the level tells which of the two
+// has more power. Returns true if it is the FM station.
+static bool hd_compare_fm_power(HdTrackedFmStation *hd_tracked_fm_station,
+                                const float complex *samples, size_t count) {
+  float level = 0.0f;
+  float power = 0.0f;
+  for (size_t k = 0; k < count; k++) {
+    float magnitude = cabsf(samples[k]);
+    level += magnitude / (float)count;
+    power += magnitude * magnitude / (float)count;
+  }
+  float share = HD_STEADINESS_AVERAGING * (float)count / HD_SYMBOL_LENGTH;
+  hd_tracked_fm_station->hd_average_level +=
+      share * (level - hd_tracked_fm_station->hd_average_level);
+  hd_tracked_fm_station->hd_average_power +=
+      share * (power - hd_tracked_fm_station->hd_average_power);
+  return hd_tracked_fm_station->hd_average_level >
+         HD_MIN_FM_STATION_STEADINESS *
+             sqrtf(hd_tracked_fm_station->hd_average_power);
+}
+
+// Limits the input to the channel first, since the analog signals of adjacent
+// stations are steady too, and often much stronger.
+static void hd_receive_samples(HdCanceller *hd_canceller,
+                               const float complex *samples, size_t count) {
+  float complex channel[HD_SYMBOL_LENGTH];
+  for (size_t k = 0; k < count; k++) {
+    firfilt_crcf_push(hd_canceller->hd_channel_filter, samples[k]);
+    firfilt_crcf_execute(hd_canceller->hd_channel_filter, &channel[k]);
+  }
+  bool remove_fm_station =
+      hd_compare_fm_power(&hd_canceller->hd_tracked_fm_station, channel, count);
+  for (size_t k = 0; k < count; k++) {
+    float complex sample;
+    wdelaycf_push(hd_canceller->hd_input_delay, channel[k]);
+    wdelaycf_read(hd_canceller->hd_input_delay, &sample);
+    int64_t position = hd_canceller->hd_received++ & HD_BUFFER_MASK;
+    hd_canceller->hd_output_buffer[position] = sample;
+    if (remove_fm_station)
+      sample -=
+          hd_track_fm_station(&hd_canceller->hd_tracked_fm_station, channel[k]);
+    hd_canceller->hd_buffer[position] = sample;
+  }
+}
+
+static void hd_canceller_reset(HdCanceller *hd_canceller) {
+  HdTrackedFmStation *hd_tracked_fm_station =
+      &hd_canceller->hd_tracked_fm_station;
+  firfilt_rrrf_reset(hd_tracked_fm_station->hd_mpx_filter);
+  firfilt_crcf_reset(hd_tracked_fm_station->hd_level_filter);
+  wdelaycf_reset(hd_tracked_fm_station->hd_mpx_delay);
+  wdelaycf_reset(hd_tracked_fm_station->hd_level_delay);
+  wdelaycf_reset(hd_canceller->hd_input_delay);
+  hd_tracked_fm_station->hd_previous_sample = 0.0f;
+  hd_tracked_fm_station->hd_phase = 0.0f;
+  hd_tracked_fm_station->hd_average_level = 0.0f;
+  hd_tracked_fm_station->hd_average_power = 0.0f;
+  hd_canceller->hd_received = 0;
+  hd_canceller->hd_delivered = 0;
+  firfilt_crcf_reset(hd_canceller->hd_channel_filter);
+  msresamp_crcf_reset(hd_canceller->hd_resampler);
+  for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
+    hd_canceller->hd_sidebands[k].hd_is_locked = false;
+    hd_canceller->hd_sidebands[k].hd_next_acquisition = HD_ACQUISITION_LENGTH;
+  }
+}
+
+static void hd_canceller_init(HdCanceller *hd_canceller,
+                              float output_sample_rate) {
+  for (int k = 0; k < HD_SYMBOL_LENGTH; k++)
+    hd_canceller->hd_symbol_window[k] = 1.0f;
+  for (int k = 0; k < HD_PREFIX_LENGTH; k++) {
+    float edge = sinf((float)M_PI / 2 * (k + 0.5f) / HD_PREFIX_LENGTH);
+    hd_canceller->hd_symbol_window[k] = edge;
+    hd_canceller->hd_symbol_window[HD_SYMBOL_LENGTH - 1 - k] = edge;
+  }
+  hd_canceller->hd_forward_fft =
+      fft_create_plan(HD_FFT_SIZE, hd_canceller->hd_fft_input,
+                      hd_canceller->hd_fft_output, LIQUID_FFT_FORWARD, 0);
+  hd_canceller->hd_inverse_fft =
+      fft_create_plan(HD_FFT_SIZE, hd_canceller->hd_fft_input,
+                      hd_canceller->hd_fft_output, LIQUID_FFT_BACKWARD, 0);
+
+  float decimator_taps[HD_DECIMATOR_LENGTH];
+  liquid_firdes_kaiser(HD_DECIMATOR_LENGTH,
+                       HD_SIDEBAND_HALF_WIDTH_HZ /
+                           (float)HD_CANCELLER_SAMPLE_RATE,
+                       HD_FILTER_ATTENUATION_DB, 0.0f, decimator_taps);
+  hd_canceller->hd_decimator =
+      firdecim_crcf_create(HD_DECIMATION, decimator_taps, HD_DECIMATOR_LENGTH);
+
+  HdTrackedFmStation *hd_tracked_fm_station =
+      &hd_canceller->hd_tracked_fm_station;
+  hd_tracked_fm_station->hd_mpx_filter = firfilt_rrrf_create_kaiser(
+      2 * HD_FM_STATION_MPX_DELAY + 1,
+      HD_FM_STATION_MPX_WIDTH_HZ / (float)HD_CANCELLER_SAMPLE_RATE,
+      HD_FILTER_ATTENUATION_DB, 0.0f);
+  firfilt_rrrf_set_scale(hd_tracked_fm_station->hd_mpx_filter,
+                         2 * HD_FM_STATION_MPX_WIDTH_HZ /
+                             (float)HD_CANCELLER_SAMPLE_RATE);
+  hd_tracked_fm_station->hd_level_filter =
+      firfilt_crcf_create_rect(2 * HD_FM_STATION_LEVEL_DELAY + 1);
+  firfilt_crcf_set_scale(hd_tracked_fm_station->hd_level_filter,
+                         1.0f / (2 * HD_FM_STATION_LEVEL_DELAY + 1));
+  hd_tracked_fm_station->hd_mpx_delay =
+      wdelaycf_create(HD_FM_STATION_MPX_DELAY);
+  hd_tracked_fm_station->hd_level_delay =
+      wdelaycf_create(HD_FM_STATION_LEVEL_DELAY);
+  hd_canceller->hd_input_delay = wdelaycf_create(HD_FM_STATION_DELAY);
+
+  hd_canceller->hd_channel_filter = firfilt_crcf_create_kaiser(
+      HD_CHANNEL_FILTER_LENGTH,
+      HD_CHANNEL_HALF_WIDTH_HZ / (float)HD_CANCELLER_SAMPLE_RATE,
+      HD_FILTER_ATTENUATION_DB, 0.0f);
+  firfilt_crcf_set_scale(hd_canceller->hd_channel_filter,
+                         2 * HD_CHANNEL_HALF_WIDTH_HZ /
+                             (float)HD_CANCELLER_SAMPLE_RATE);
+  hd_canceller->hd_resampler =
+      msresamp_crcf_create(output_sample_rate / (float)HD_CANCELLER_SAMPLE_RATE,
+                           HD_FILTER_ATTENUATION_DB);
+  hd_canceller_reset(hd_canceller);
+}
+
+static void hd_canceller_destroy(HdCanceller *hd_canceller) {
+  if (!hd_canceller)
+    return;
+  fft_destroy_plan(hd_canceller->hd_forward_fft);
+  fft_destroy_plan(hd_canceller->hd_inverse_fft);
+  firdecim_crcf_destroy(hd_canceller->hd_decimator);
+  firfilt_rrrf_destroy(hd_canceller->hd_tracked_fm_station.hd_mpx_filter);
+  firfilt_crcf_destroy(hd_canceller->hd_tracked_fm_station.hd_level_filter);
+  wdelaycf_destroy(hd_canceller->hd_tracked_fm_station.hd_mpx_delay);
+  wdelaycf_destroy(hd_canceller->hd_tracked_fm_station.hd_level_delay);
+  wdelaycf_destroy(hd_canceller->hd_input_delay);
+  firfilt_crcf_destroy(hd_canceller->hd_channel_filter);
+  msresamp_crcf_destroy(hd_canceller->hd_resampler);
+}
+
+// Input is the FM channel centered on 0 Hz. Returns the number of samples
+// written, limited to the channel. They come 0.3 s later, so the first calls
+// return none.
+static size_t hd_canceller_execute(HdCanceller *hd_canceller,
+                                   const ComplexFloat *input,
+                                   ComplexFloat *output, size_t sample_count) {
+  const float complex *input_samples = (const float complex *)input;
+  float complex *output_samples = (float complex *)output;
+  size_t output_count = 0;
+  while (sample_count > 0) {
+    size_t count =
+        sample_count < HD_SYMBOL_LENGTH ? sample_count : HD_SYMBOL_LENGTH;
+    hd_receive_samples(hd_canceller, input_samples, count);
+    input_samples += count;
+    sample_count -= count;
+    for (int k = 0; k < HD_NEIGHBOR_COUNT; k++)
+      hd_process_sideband(hd_canceller, (HdNeighbor)k);
+
+    float complex channel[HD_SYMBOL_LENGTH];
+    unsigned int channel_count = 0;
+    while (hd_canceller->hd_delivered <
+           hd_canceller->hd_received - HD_OUTPUT_DELAY)
+      channel[channel_count++] =
+          hd_canceller
+              ->hd_output_buffer[hd_canceller->hd_delivered++ & HD_BUFFER_MASK];
+    unsigned int resampled_count = 0;
+    msresamp_crcf_execute(hd_canceller->hd_resampler, channel, channel_count,
+                          &output_samples[output_count], &resampled_count);
+    output_count += resampled_count;
+  }
+  return output_count;
+}
+
 // --- Module Interface Implementation ---
 
 static bool output_wfm_validate_options(AppContext *app) {
@@ -304,7 +1073,9 @@ static bool output_wfm_validate_options(AppContext *app) {
   if (config->baseband_sample_rate.rate_hz == 0.0) {
     // If the user didn't request a specific rate, ask the process_chain to give
     // us our default.
-    config->baseband_sample_rate.rate_hz = WFM_DEFAULT_MPX_RATE;
+    config->baseband_sample_rate.rate_hz = s_wfm_config.cancel_hd
+                                               ? HD_CANCELLER_SAMPLE_RATE
+                                               : WFM_DEFAULT_MPX_RATE;
     config->baseband_sample_rate.source = CONFIG_SOURCE_MODULE_DEFAULT;
   } else {
     // Case B: User specified a rate. Validate range.
@@ -314,6 +1085,11 @@ static bool output_wfm_validate_options(AppContext *app) {
       log_error("WFM: Invalid MPX rate %.15g Hz.", rate);
       log_error("Valid range is %.15g Hz to %.15g Hz.", WFM_MIN_MPX_RATE,
                 WFM_MAX_MPX_RATE);
+      return false;
+    }
+    if (s_wfm_config.cancel_hd && rate != HD_CANCELLER_SAMPLE_RATE) {
+      log_error("WFM: --wfm-cancel-hd needs an output rate of %.15g Hz.",
+                HD_CANCELLER_SAMPLE_RATE);
       return false;
     }
   }
@@ -386,7 +1162,9 @@ static bool output_wfm_initialize(ModuleContext *context) {
     return false;
 
   // 1. DSP Configuration
-  float mpx_rate = (float)context->config->baseband_sample_rate.rate_hz;
+  float mpx_rate = s_wfm_config.cancel_hd
+                       ? (float)WFM_DEFAULT_MPX_RATE
+                       : (float)context->config->baseband_sample_rate.rate_hz;
   wfm_demod->input_samplerate = mpx_rate;
   wfm_demod->gain = s_wfm_config.gain_val;
   log_info("WFM: Baseband %.15g Hz | Audio %d Hz | De-emphasis %.15g us",
@@ -488,6 +1266,21 @@ static bool output_wfm_initialize(ModuleContext *context) {
       !wfm_demod->audio_out_r || !wfm_demod->interleaved_pcm)
     return false;
 
+  if (s_wfm_config.cancel_hd) {
+    wfm_demod->hd_canceller = mem_arena_alloc(&app->process_chain.setup_arena,
+                                              sizeof(HdCanceller), true);
+    wfm_demod->hd_cancelled_iq =
+        mem_arena_alloc(&app->process_chain.setup_arena,
+                        buffer_samples * sizeof(ComplexFloat), false);
+    if (wfm_demod->hd_canceller)
+      hd_canceller_init(wfm_demod->hd_canceller, mpx_rate);
+    if (!wfm_demod->hd_canceller || !wfm_demod->hd_cancelled_iq) {
+      log_fatal("WFM: Failed to initialize the HD canceller.");
+      return false;
+    }
+    log_info("WFM: HD canceller enabled");
+  }
+
   // Optional: Allocate S16 buffer for MPX stdout if requested
   if (s_wfm_config.raw_mpx_stdout) {
     wfm_demod->mpx_s16_buffer =
@@ -547,6 +1340,8 @@ static void output_wfm_reset(ModuleContext *context) {
     nco_crcf_set_frequency(wfm_demod->nco_pilot_exact, pilot_frequency);
   }
 
+  if (wfm_demod->hd_canceller)
+    hd_canceller_reset(wfm_demod->hd_canceller);
   if (wfm_demod->fm_demod)
     freqdem_reset(wfm_demod->fm_demod);
   if (wfm_demod->fir_pilot)
@@ -572,6 +1367,25 @@ static void output_wfm_flush(ModuleContext *context) {
     audio_output_drain(wfm_demod->audio_out);
   }
 }
+
+static unsigned int cancel_adjacent_hd(WfmContext *wfm_demod,
+                                       const ComplexFloat *buffer,
+                                       unsigned int num_frames) {
+  static const char *const neighbor_names[HD_NEIGHBOR_COUNT] = {
+      [HD_NEIGHBOR_BELOW] = "below", [HD_NEIGHBOR_ABOVE] = "above"};
+  size_t num_cancelled =
+      hd_canceller_execute(wfm_demod->hd_canceller, buffer,
+                           wfm_demod->hd_cancelled_iq, num_frames);
+  for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
+    bool is_locked = wfm_demod->hd_canceller->hd_sidebands[k].hd_is_locked;
+    if (is_locked != wfm_demod->hd_was_locked[k])
+      log_info("WFM: HD canceller %s the station 200 kHz %s",
+               is_locked ? "locked to" : "lost", neighbor_names[k]);
+    wfm_demod->hd_was_locked[k] = is_locked;
+  }
+  return (unsigned int)num_cancelled;
+}
+
 static void demod_fm_to_mpx(WfmContext *wfm_demod, const ComplexFloat *buffer,
                             unsigned int num_frames) {
   liquid_float_complex *iq_ptr = (liquid_float_complex *)buffer;
@@ -1052,7 +1866,14 @@ static size_t output_wfm_write_chunk(ModuleContext *context, const void *buffer,
       input_bytes / app->module.output_bytes_per_iq_sample;
 
   // 1. Wideband FM discriminator -> composite MPX baseband
-  demod_fm_to_mpx(wfm_demod, (const ComplexFloat *)buffer, num_frames);
+  const ComplexFloat *channel_iq = (const ComplexFloat *)buffer;
+  if (wfm_demod->hd_canceller) {
+    num_frames = cancel_adjacent_hd(wfm_demod, channel_iq, num_frames);
+    channel_iq = wfm_demod->hd_cancelled_iq;
+    if (num_frames == 0)
+      return input_bytes;
+  }
+  demod_fm_to_mpx(wfm_demod, channel_iq, num_frames);
 
   // 2. 57 kHz BPSK demodulation & RDS metadata
   if (wfm_demod->rds_decoder) {
@@ -1080,6 +1901,8 @@ static void output_wfm_cleanup(ModuleContext *context) {
 
   audio_output_destroy(wfm_demod->audio_out);
 
+  hd_canceller_destroy(wfm_demod->hd_canceller);
+  wfm_demod->hd_canceller = NULL;
   if (wfm_demod->fm_demod)
     freqdem_destroy(wfm_demod->fm_demod);
   if (wfm_demod->nco_pilot_approx)
@@ -1148,6 +1971,9 @@ static const struct argparse_option output_wfm_cli_options[] = {
                 "Search for the PI code of very weak stations, over minutes. "
                 "Shows no other RDS data.",
                 NULL, 0, 0),
+    OPT_BOOLEAN(0, "wfm-cancel-hd", &s_wfm_config.cancel_hd,
+                "Remove the HD Radio sidebands of stations 200 kHz away.", NULL,
+                0, 0),
 
 };
 // clang-format on

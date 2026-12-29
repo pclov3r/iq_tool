@@ -312,6 +312,7 @@ WFM Output (wfm)
     --wfm-no-rds                              Disable RDS decoding (Enabled by default).
     --wfm-rds                                 Use World RDS standard (Default is US RBDS).
     --wfm-rds-deep-pi                         Search for the PI code of very weak stations, over minutes. Shows no other RDS data.
+    --wfm-cancel-hd                           Remove the HD Radio sidebands of stations 200 kHz away.
 
 NOAAWX Output (noaawx)
     --noaawx-gain=<flt>                       Audio gain (default: 1.0)
