@@ -186,6 +186,7 @@ static struct {
       rds_standard;   // The final, resolved standard after parsing CLI flags
   bool use_world_rds; // Temporary flag from CLI to select the non-default
                       // standard
+  bool rds_deep_pi;   // Search for the PI of very weak stations
 
 } s_wfm_config = {
     .deemph_us = 75.0f,
@@ -197,6 +198,7 @@ static struct {
     .rds_disable = 0,
     .rds_standard = RDS_STANDARD_RBDS, // Default to US standard
     .use_world_rds = 0,
+    .rds_deep_pi = 0,
 
 };
 
@@ -499,7 +501,8 @@ static bool output_wfm_initialize(ModuleContext *context) {
   if (!s_wfm_config.rds_disable) {
     bool is_rbds = (s_wfm_config.rds_standard == RDS_STANDARD_RBDS);
     wfm_demod->rds_decoder =
-        rds_decoder_create(wfm_demod->input_samplerate, is_rbds);
+        rds_decoder_create(wfm_demod->input_samplerate, is_rbds,
+                           s_wfm_config.rds_deep_pi);
     if (!wfm_demod->rds_decoder) {
       log_fatal("WFM: Failed to initialize the RDS decoder.");
       return false;
@@ -513,6 +516,8 @@ static bool output_wfm_initialize(ModuleContext *context) {
 
     log_info("WFM: RDS Decoder enabled (Standard: %s)",
              is_rbds ? "RBDS (US, Default)" : "RDS (World)");
+    if (s_wfm_config.rds_deep_pi)
+      log_info("WFM: Deep PI search enabled");
   } else {
     wfm_demod->rds_decoder = NULL;
   }
@@ -885,12 +890,28 @@ static void log_rds_data(WfmContext *wfm_demod, const RdsState *current) {
   rds_clear_events(wfm_demod->rds_decoder);
 }
 
+// Nothing but the PI can be read from stations this weak, so only that is shown.
+static void log_deep_pi_search(const RdsState *current) {
+  if (current->valid) {
+    log_rds_pi(current);
+    return;
+  }
+  log_info("%s", current->is_rbds ? "RBDS PI: | CALL:" : "RDS PI:");
+  log_info("%s PI copies: %d, confidence: %.0f%%",
+           current->is_rbds ? "RBDS" : "RDS", current->pi_copies,
+           100 * current->pi_confidence);
+}
+
 static void demod_bpsk_rds(WfmContext *wfm_demod, unsigned int num_frames) {
   rds_process_mpx(wfm_demod->rds_decoder, wfm_demod->mpx_buffer, num_frames);
   wfm_demod->rds_display_counter += num_frames;
   const RdsState *rds_state = rds_get_state(wfm_demod->rds_decoder);
-  if (wfm_demod->rds_display_counter >= wfm_demod->rds_display_threshold &&
-      rds_state->valid) {
+  if (wfm_demod->rds_display_counter < wfm_demod->rds_display_threshold)
+    return;
+  if (s_wfm_config.rds_deep_pi) {
+    wfm_demod->rds_display_counter = 0;
+    log_deep_pi_search(rds_state);
+  } else if (rds_state->valid) {
     wfm_demod->rds_display_counter = 0;
     log_rds_data(wfm_demod, rds_state);
   }
@@ -956,6 +977,8 @@ static void describe_rds_status(const RdsDecoder *rds_decoder, char *text,
       (s_wfm_config.rds_standard == RDS_STANDARD_RBDS) ? "RBDS" : "RDS";
   if (!rds_decoder)
     text[0] = '\0';
+  else if (s_wfm_config.rds_deep_pi)
+    snprintf(text, text_size, " | %s: Deep PI search", rds_std);
   else if (rds_is_synchronized(rds_decoder))
     snprintf(text, text_size, " | %s BER: %.1f%%", rds_std,
              rds_get_block_error_rate(rds_decoder));
@@ -1122,6 +1145,10 @@ static const struct argparse_option output_wfm_cli_options[] = {
                 "Disable RDS decoding (Enabled by default).", NULL, 0, 0),
     OPT_BOOLEAN(0, "wfm-rds", &s_wfm_config.use_world_rds,
                 "Use World RDS standard (Default is US RBDS).", NULL, 0, 0),
+    OPT_BOOLEAN(0, "wfm-rds-deep-pi", &s_wfm_config.rds_deep_pi,
+                "Search for the PI code of very weak stations, over minutes. "
+                "Shows no other RDS data.",
+                NULL, 0, 0),
 
 };
 // clang-format on

@@ -43,9 +43,10 @@ struct RdsDecoder {
     RdsDemodulator demodulator;
     RdsBlockSync block_sync;
     RdsGroupDecoder group_decoder;
+    RdsDeepPi *deep_pi; // NULL unless enabled
 };
 
-RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds) {
+RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds, bool deep_pi) {
     if (!isfinite(mpx_sample_rate) || mpx_sample_rate < RDS_MIN_MPX_SAMPLE_RATE)
         return NULL;
 
@@ -56,6 +57,13 @@ RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds) {
         rds_decoder_destroy(decoder);
         return NULL;
     }
+    if (deep_pi) {
+        decoder->deep_pi = rds_deep_pi_create(mpx_sample_rate);
+        if (!decoder->deep_pi) {
+            rds_decoder_destroy(decoder);
+            return NULL;
+        }
+    }
     rds_block_sync_init(&decoder->block_sync);
     rds_group_decoder_init(&decoder->group_decoder, is_rbds);
     return decoder;
@@ -65,6 +73,7 @@ void rds_decoder_destroy(RdsDecoder *decoder) {
     if (!decoder)
         return;
     rds_demodulator_free(&decoder->demodulator);
+    rds_deep_pi_destroy(decoder->deep_pi);
     free(decoder);
 }
 
@@ -80,10 +89,25 @@ static void handle_demodulated_bit(void *user_data, bool bit, float reliability)
         rds_group_decoder_set_pi(&decoder->group_decoder, folded_pi);
 }
 
+static void search_deep_pi(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count) {
+    rds_deep_pi_process(decoder->deep_pi, mpx_samples, sample_count);
+
+    RdsState *state = &decoder->group_decoder.state;
+    state->pi_copies = rds_deep_pi_copies(decoder->deep_pi);
+    state->pi_confidence = rds_deep_pi_confidence(decoder->deep_pi);
+
+    // With block sync the normal decoder reads the PI itself, and notices a new station sooner
+    uint16_t pi;
+    if (!decoder->block_sync.is_in_sync && rds_deep_pi_get(decoder->deep_pi, &pi))
+        rds_group_decoder_set_pi(&decoder->group_decoder, pi);
+}
+
 void rds_process_mpx(RdsDecoder *decoder, const float *mpx_samples, size_t sample_count) {
     if (!decoder || !mpx_samples)
         return;
     rds_demodulator_process(&decoder->demodulator, mpx_samples, sample_count, handle_demodulated_bit, decoder);
+    if (decoder->deep_pi)
+        search_deep_pi(decoder, mpx_samples, sample_count);
 }
 
 const RdsState *rds_get_state(const RdsDecoder *decoder) { return decoder ? &decoder->group_decoder.state : NULL; }

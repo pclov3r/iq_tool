@@ -2846,7 +2846,7 @@ static bool output_wfmhd_initialize(ModuleContext *context) {
   wfmhd_init_blend_parameters(wfmhd);
 
   // 5. US RBDS decoder
-  wfmhd->rds_decoder = rds_decoder_create(wfmhd->mpx_samplerate, true);
+  wfmhd->rds_decoder = rds_decoder_create(wfmhd->mpx_samplerate, true, false);
   if (!wfmhd->rds_decoder) {
     log_fatal("WFMHD: Failed to initialize the RBDS decoder.");
     return false;

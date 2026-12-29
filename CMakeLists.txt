@@ -231,6 +231,7 @@ set(COMPILE_WITH_FFAST_MATH_SOURCES
     src/core/sample_conversion_functions.c
     src/core/interleave_functions.c
     external/libredsea/rds_demodulator.c
+    external/libredsea/deep_pi.c
 )
 
 set(NETWORK_SOURCES

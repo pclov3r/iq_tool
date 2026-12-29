@@ -171,6 +171,19 @@ bool rds_block_sync_push_bit(RdsBlockSync *sync, bool bit, float reliability, Rd
 // True once folding has found the same PI enough times in a row; works below the decoding threshold
 bool rds_block_sync_get_folded_pi(const RdsBlockSync *sync, uint16_t *pi);
 
+// --- Deep PI search (deep_pi.c): MPX samples -> PI of very weak stations ---
+
+typedef struct RdsDeepPi RdsDeepPi;
+
+RdsDeepPi *rds_deep_pi_create(float mpx_sample_rate);
+void rds_deep_pi_destroy(RdsDeepPi *deep_pi);
+void rds_deep_pi_process(RdsDeepPi *deep_pi, const float *mpx_samples, size_t sample_count);
+// Returns false until a PI has been found.
+bool rds_deep_pi_get(const RdsDeepPi *deep_pi, uint16_t *pi);
+// Copies of the PI block added up so far, and how certain the best PI is, from 0 to 1
+int rds_deep_pi_copies(const RdsDeepPi *deep_pi);
+float rds_deep_pi_confidence(const RdsDeepPi *deep_pi);
+
 // --- Group decoder (group_decoder.c): groups -> RdsState ---
 
 typedef struct {

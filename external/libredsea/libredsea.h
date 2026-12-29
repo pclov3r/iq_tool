@@ -101,6 +101,10 @@ typedef struct {
     char callsign[64]; // RBDS only
     char country_code[3];
 
+    // Deep PI search, zero unless enabled
+    int pi_copies;       // Copies of the PI block added up so far
+    float pi_confidence; // How certain the best PI is, from 0 to 1
+
     // Program information
     char ps_name[9];
     char radiotext[65];
@@ -139,9 +143,10 @@ typedef struct RdsDecoder RdsDecoder;
  * @brief Create a decoder for an FM MPX stream.
  * @param mpx_sample_rate MPX sample rate in Hz; must be at least 120 kHz to carry the 57 kHz subcarrier
  * @param is_rbds True for North American RBDS, false for world RDS
+ * @param deep_pi True to also search for the PI of very weak stations over many minutes. Needs about 50 MB.
  * @return New decoder, or NULL on invalid sample rate or allocation failure
  */
-RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds);
+RdsDecoder *rds_decoder_create(float mpx_sample_rate, bool is_rbds, bool deep_pi);
 void rds_decoder_destroy(RdsDecoder *decoder);
 
 /**

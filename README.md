@@ -311,6 +311,7 @@ WFM Output (wfm)
     --wfm-raw-mpx-stdout                      Pipe raw MPX data (S16 Mono) to stdout while playing audio.
     --wfm-no-rds                              Disable RDS decoding (Enabled by default).
     --wfm-rds                                 Use World RDS standard (Default is US RBDS).
+    --wfm-rds-deep-pi                         Search for the PI code of very weak stations, over minutes. Shows no other RDS data.
 
 NOAAWX Output (noaawx)
     --noaawx-gain=<flt>                       Audio gain (default: 1.0)
