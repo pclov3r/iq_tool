@@ -42,7 +42,12 @@
 #include <complex.h>
 #include <liquid.h>
 
+#define RDS_PILOT_HZ 19000.0f // The 57 kHz subcarrier is its third harmonic
 #define RDS_MIN_MPX_SAMPLE_RATE 120000.0f // 57 kHz subcarrier + 2.4 kHz sidebands below Nyquist
+
+// FM clicks and multipath produce MPX spikes far above any legitimate level, which the RDS filter
+// would smear over several symbols. Blanking them costs a few samples of a ~100-sample symbol.
+#define RDS_SPIKE_THRESHOLD 1.2f // MPX units (90 kHz deviation), see rds_process_mpx
 
 // --- Demodulator (rds_demodulator.c): MPX samples -> data bits ---
 

@@ -44,17 +44,12 @@
 #endif
 
 #define WORKING_SAMPLE_RATE 171000.0f // 3 x 57 kHz
-#define PILOT_HZ 19000.0f             // The 57 kHz subcarrier is its third harmonic
 
 // 171 kHz / (1187.5 bit/s * 2 biphase symbols per bit * 3 samples per symbol)
 #define DECIMATION_FACTOR 24U
 #define SAMPLES_PER_SYMBOL 3U
 #define DECIMATED_SAMPLE_RATE (WORKING_SAMPLE_RATE / DECIMATION_FACTOR) // 7125 Hz
 #define SYMBOL_RATE (DECIMATED_SAMPLE_RATE / SAMPLES_PER_SYMBOL)        // 2375 biphase symbols/s
-
-// FM clicks and multipath produce MPX spikes far above any legitimate level, which the RDS filter
-// would smear over several symbols. Blanking them costs a few samples of a ~100-sample symbol.
-#define SPIKE_THRESHOLD 1.2f // MPX units (90 kHz deviation), see rds_process_mpx
 
 #define RESAMPLER_FILTER_DELAY 13U
 #define RESAMPLER_CUTOFF 0.45f
@@ -104,7 +99,7 @@ static LoopGains loop_gains(float natural_frequency_hz, float update_rate) {
 }
 
 static float pilot_angular_frequency(void) {
-    return 2.0f * (float)M_PI * PILOT_HZ / WORKING_SAMPLE_RATE;
+    return 2.0f * (float)M_PI * RDS_PILOT_HZ / WORKING_SAMPLE_RATE;
 }
 
 bool rds_demodulator_init(RdsDemodulator *demodulator, float mpx_sample_rate) {
@@ -163,7 +158,7 @@ void rds_demodulator_free(RdsDemodulator *demodulator) {
 // that many samples of it on either side.
 static float blank_spikes(RdsDemodulator *demodulator, float sample) {
     const unsigned int blanking_width = 2U * RDS_SPIKE_BLANKING_HALF_WIDTH;
-    if (fabsf(sample) > SPIKE_THRESHOLD)
+    if (fabsf(sample) > RDS_SPIKE_THRESHOLD)
         demodulator->samples_since_spike = 0;
     else if (demodulator->samples_since_spike <= blanking_width)
         demodulator->samples_since_spike++;

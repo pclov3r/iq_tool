@@ -588,6 +588,22 @@ static void demod_fm_to_mpx(WfmContext *wfm_demod, const ComplexFloat *buffer,
   }
 }
 
+static void log_rds_pi(const RdsState *current) {
+  char iso_buffer[32] = "";
+  if (current->country_code[0] != '\0' && current->country_code[0] != '-') {
+    snprintf(iso_buffer, sizeof(iso_buffer), " | ECC: %s",
+             current->country_code);
+  }
+
+  if (s_wfm_config.rds_standard == RDS_STANDARD_RBDS &&
+      current->callsign[0] != '\0') {
+    log_info("RBDS PI: %04X | CALL: %s%s", current->pi_code, current->callsign,
+             iso_buffer);
+  } else {
+    log_info("RDS PI: %04X%s", current->pi_code, iso_buffer);
+  }
+}
+
 static void log_rds_data(WfmContext *wfm_demod, const RdsState *current) {
   char clean_rt[65];
   for (int i = 0; i < 64; i++) {
@@ -660,24 +676,12 @@ static void log_rds_data(WfmContext *wfm_demod, const RdsState *current) {
     }
   }
 
-  char iso_buffer[32] = "";
-  if (current->country_code[0] != '\0' && current->country_code[0] != '-') {
-    snprintf(iso_buffer, sizeof(iso_buffer), " | ECC: %s",
-             current->country_code);
-  }
-
   char ptyn_buffer[32] = "";
   if (ptyn_length > 0) {
     snprintf(ptyn_buffer, sizeof(ptyn_buffer), " | PTYN: %s", clean_ptyn);
   }
 
-  if (s_wfm_config.rds_standard == RDS_STANDARD_RBDS &&
-      current->callsign[0] != '\0') {
-    log_info("RBDS PI: %04X | CALL: %s%s", current->pi_code, current->callsign,
-             iso_buffer);
-  } else {
-    log_info("RDS PI: %04X%s", current->pi_code, iso_buffer);
-  }
+  log_rds_pi(current);
 
   if (main_af_buffer[0] != '\0') {
     log_info("%s %s", current->is_rbds ? "RBDS" : "RDS", main_af_buffer);
@@ -945,6 +949,20 @@ static void demod_dsb_stereo(WfmContext *wfm_demod, unsigned int num_frames) {
   }
 }
 
+// The RDS part of the status line, empty when RDS is disabled
+static void describe_rds_status(const RdsDecoder *rds_decoder, char *text,
+                                size_t text_size) {
+  const char *rds_std =
+      (s_wfm_config.rds_standard == RDS_STANDARD_RBDS) ? "RBDS" : "RDS";
+  if (!rds_decoder)
+    text[0] = '\0';
+  else if (rds_is_synchronized(rds_decoder))
+    snprintf(text, text_size, " | %s BER: %.1f%%", rds_std,
+             rds_get_block_error_rate(rds_decoder));
+  else
+    snprintf(text, text_size, " | %s BER: no-sync", rds_std);
+}
+
 static void log_reception_stats(WfmContext *wfm_demod) {
   double avg_power =
       wfm_demod->accum_mag_sq_sum / (double)wfm_demod->stat_counter;
@@ -966,39 +984,15 @@ static void log_reception_stats(WfmContext *wfm_demod) {
   if (avg_stereo_pct > 1.0f)
     is_mono_station = false;
 
+  char rds_status[48];
+  describe_rds_status(wfm_demod->rds_decoder, rds_status, sizeof(rds_status));
+
   if (is_mono_station || wfm_demod->stereo_mode == WFM_STEREO_FORCE_MONO) {
-    if (wfm_demod->rds_decoder) {
-      const char *rds_std =
-          (s_wfm_config.rds_standard == RDS_STANDARD_RBDS) ? "RBDS" : "RDS";
-      if (rds_is_synchronized(wfm_demod->rds_decoder)) {
-        float bler = rds_get_block_error_rate(wfm_demod->rds_decoder);
-        log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: Mono | %s BER: %.1f%%",
-                 dbfs, snr_db, rds_std, bler);
-      } else {
-        log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: Mono | %s BER: no-sync",
-                 dbfs, snr_db, rds_std);
-      }
-    } else {
-      log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: Mono", dbfs, snr_db);
-    }
+    log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: Mono%s", dbfs, snr_db,
+             rds_status);
   } else {
-    if (wfm_demod->rds_decoder) {
-      const char *rds_std =
-          (s_wfm_config.rds_standard == RDS_STANDARD_RBDS) ? "RBDS" : "RDS";
-      if (rds_is_synchronized(wfm_demod->rds_decoder)) {
-        float bler = rds_get_block_error_rate(wfm_demod->rds_decoder);
-        log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: %.1f%% | Pilot Err: "
-                 "%.1f%% | %s BER: %.1f%%",
-                 dbfs, snr_db, avg_stereo_pct, pilot_pct, rds_std, bler);
-      } else {
-        log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: %.1f%% | Pilot Err: "
-                 "%.1f%% | %s BER: no-sync",
-                 dbfs, snr_db, avg_stereo_pct, pilot_pct, rds_std);
-      }
-    } else {
-      log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: %.1f%% | Pilot Err: %.1f%%",
-               dbfs, snr_db, avg_stereo_pct, pilot_pct);
-    }
+    log_info("dBFS: %.1f | SNR: %.1f dB | Stereo: %.1f%% | Pilot Err: %.1f%%%s",
+             dbfs, snr_db, avg_stereo_pct, pilot_pct, rds_status);
   }
   wfm_demod->stat_counter = 0;
   wfm_demod->accum_mag_sum = 0.0;
