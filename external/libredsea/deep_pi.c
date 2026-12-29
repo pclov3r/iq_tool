@@ -136,7 +136,7 @@ struct RdsDeepPi {
 
     Segment recording[RECORDING_LENGTH]; // Ring buffer
     int64_t sample_count;
-    int64_t oldest_segment; // What came before belongs to another station
+    int64_t oldest_segment; // What came before was cleared after a decode
 
     // Current search
     SearchState state;
@@ -508,13 +508,14 @@ static void start_search(RdsDeepPi *deep_pi, int64_t segments) {
 
 static void finish_search(RdsDeepPi *deep_pi) {
     float confidence = candidate_confidence(&deep_pi->best_candidate);
+    deep_pi->confidence[deep_pi->search_count++ % SEARCH_PLAN_COUNT] = confidence;
     if (confidence >= 1.0f) {
-        if (deep_pi->is_found && deep_pi->found_pi != deep_pi->best_candidate.pi)
-            deep_pi->oldest_segment = deep_pi->first_segment; // Another station took over
         deep_pi->is_found = true;
         deep_pi->found_pi = deep_pi->best_candidate.pi;
+        // Start over, so that the next station does not have to stand out from the copies of this one
+        deep_pi->oldest_segment = deep_pi->sample_count / SAMPLES_PER_SEGMENT;
+        memset(deep_pi->confidence, 0, sizeof(deep_pi->confidence));
     }
-    deep_pi->confidence[deep_pi->search_count++ % SEARCH_PLAN_COUNT] = confidence;
     set_state(deep_pi, SEARCH_IDLE);
 }
 

@@ -892,11 +892,10 @@ static void log_rds_data(WfmContext *wfm_demod, const RdsState *current) {
 
 // Nothing but the PI can be read from stations this weak, so only that is shown.
 static void log_deep_pi_search(const RdsState *current) {
-  if (current->valid) {
+  if (current->valid)
     log_rds_pi(current);
-    return;
-  }
-  log_info("%s", current->is_rbds ? "RBDS PI: | CALL:" : "RDS PI:");
+  else
+    log_info("%s", current->is_rbds ? "RBDS PI: | CALL:" : "RDS PI:");
   log_info("%s PI copies: %d, confidence: %.0f%%",
            current->is_rbds ? "RBDS" : "RDS", current->pi_copies,
            100 * current->pi_confidence);
