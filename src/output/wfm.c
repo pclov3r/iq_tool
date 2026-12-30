@@ -217,6 +217,13 @@ typedef struct {
   float complex hd_previous_gain[HD_SUBCARRIER_COUNT];
   float complex hd_gain[HD_SUBCARRIER_COUNT];
   float hd_coherence[HD_SUBCARRIER_COUNT]; // 1 for clean QPSK, 0 for noise
+  float hd_power[HD_SUBCARRIER_COUNT];     // Received, signal and noise
+
+  // Statistics, summed up since they were last shown
+  double hd_signal_power;
+  double hd_noise_power;
+  double hd_removed_power; // From the channel
+  int64_t hd_removed_samples;
 } HdSideband;
 
 typedef struct {
@@ -237,6 +244,10 @@ typedef struct {
   wdelaycf hd_input_delay;
   int64_t hd_received;
   int64_t hd_delivered;
+
+  // Statistics, summed up since they were last shown
+  double hd_output_power;
+  int64_t hd_output_samples;
 
   float hd_symbol_window[HD_SYMBOL_LENGTH];
   float complex hd_fft_input[HD_FFT_SIZE];
@@ -470,8 +481,15 @@ static void hd_subtract_sample(HdCanceller *hd_canceller,
                                float complex sample) {
   if (hd_neighbor == HD_NEIGHBOR_ABOVE)
     sample = conjf(sample);
-  hd_canceller->hd_output_buffer[position & HD_BUFFER_MASK] -= sample;
+  float complex *output =
+      &hd_canceller->hd_output_buffer[position & HD_BUFFER_MASK];
+  float power = crealf(*output * conjf(*output));
+  *output -= sample;
   hd_canceller->hd_buffer[position & HD_BUFFER_MASK] -= sample;
+
+  HdSideband *hd_sideband = &hd_canceller->hd_sidebands[hd_neighbor];
+  hd_sideband->hd_removed_power += power - crealf(*output * conjf(*output));
+  hd_sideband->hd_removed_samples++;
 }
 
 static float complex hd_fourth_power_phase(float complex value) {
@@ -635,7 +653,7 @@ static float hd_subcarrier_mer(float coherence) {
 static void hd_measure_gain(HdSideband *hd_sideband) {
   const HdSymbol *hd_symbols = &hd_sideband->hd_symbols[HD_BLOCK_SYMBOLS];
   float complex fourth_powers[HD_SUBCARRIER_COUNT];
-  float power[HD_SUBCARRIER_COUNT];
+  float *power = hd_sideband->hd_power;
   for (int k = 0; k < HD_SUBCARRIER_COUNT; k++) {
     fourth_powers[k] = 0.0f;
     power[k] = 0.0f;
@@ -799,6 +817,17 @@ static bool hd_check_lock(const HdSideband *hd_sideband) {
   return sum > HD_MIN_TRACKING_COHERENCE * HD_MAIN_SUBCARRIER_COUNT;
 }
 
+// The main subcarriers only, since not every station has the others
+static void hd_measure_mer(HdSideband *hd_sideband) {
+  for (int k = HD_FIRST_MAIN_SUBCARRIER - HD_FIRST_SUBCARRIER;
+       k <= HD_LAST_MAIN_SUBCARRIER - HD_FIRST_SUBCARRIER; k++) {
+    float mer = hd_subcarrier_mer(hd_sideband->hd_coherence[k]);
+    float noise_power = hd_sideband->hd_power[k] / (1.0f + mer);
+    hd_sideband->hd_noise_power += noise_power;
+    hd_sideband->hd_signal_power += mer * noise_power;
+  }
+}
+
 // Subtracts from the middle of the previous block to the middle of the current
 // one, with the channel gain interpolated between the two.
 static void hd_subtract_block(HdCanceller *hd_canceller,
@@ -850,6 +879,7 @@ static void hd_process_sideband(HdCanceller *hd_canceller,
     hd_sideband->hd_next_acquisition = hd_canceller->hd_received;
     return;
   }
+  hd_measure_mer(hd_sideband);
   hd_track_clock(hd_sideband);
   hd_subtract_block(hd_canceller, hd_neighbor);
 }
@@ -927,6 +957,18 @@ static void hd_receive_samples(HdCanceller *hd_canceller,
   }
 }
 
+static void hd_reset_statistics(HdCanceller *hd_canceller) {
+  hd_canceller->hd_output_power = 0.0;
+  hd_canceller->hd_output_samples = 0;
+  for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
+    HdSideband *hd_sideband = &hd_canceller->hd_sidebands[k];
+    hd_sideband->hd_signal_power = 0.0;
+    hd_sideband->hd_noise_power = 0.0;
+    hd_sideband->hd_removed_power = 0.0;
+    hd_sideband->hd_removed_samples = 0;
+  }
+}
+
 static void hd_canceller_reset(HdCanceller *hd_canceller) {
   HdTrackedFmStation *hd_tracked_fm_station =
       &hd_canceller->hd_tracked_fm_station;
@@ -941,6 +983,7 @@ static void hd_canceller_reset(HdCanceller *hd_canceller) {
   hd_tracked_fm_station->hd_average_power = 0.0f;
   hd_canceller->hd_received = 0;
   hd_canceller->hd_delivered = 0;
+  hd_reset_statistics(hd_canceller);
   firfilt_crcf_reset(hd_canceller->hd_channel_filter);
   msresamp_crcf_reset(hd_canceller->hd_resampler);
   for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
@@ -1041,10 +1084,13 @@ static size_t hd_canceller_execute(HdCanceller *hd_canceller,
     float complex channel[HD_SYMBOL_LENGTH];
     unsigned int channel_count = 0;
     while (hd_canceller->hd_delivered <
-           hd_canceller->hd_received - HD_OUTPUT_DELAY)
-      channel[channel_count++] =
-          hd_canceller
-              ->hd_output_buffer[hd_canceller->hd_delivered++ & HD_BUFFER_MASK];
+           hd_canceller->hd_received - HD_OUTPUT_DELAY) {
+      int64_t position = hd_canceller->hd_delivered++ & HD_BUFFER_MASK;
+      float complex sample = hd_canceller->hd_output_buffer[position];
+      hd_canceller->hd_output_power += crealf(sample * conjf(sample));
+      hd_canceller->hd_output_samples++;
+      channel[channel_count++] = sample;
+    }
     unsigned int resampled_count = 0;
     msresamp_crcf_execute(hd_canceller->hd_resampler, channel, channel_count,
                           &output_samples[output_count], &resampled_count);
@@ -1366,24 +1412,6 @@ static void output_wfm_flush(ModuleContext *context) {
   } else {
     audio_output_drain(wfm_demod->audio_out);
   }
-}
-
-static unsigned int cancel_adjacent_hd(WfmContext *wfm_demod,
-                                       const ComplexFloat *buffer,
-                                       unsigned int num_frames) {
-  static const char *const neighbor_names[HD_NEIGHBOR_COUNT] = {
-      [HD_NEIGHBOR_BELOW] = "below", [HD_NEIGHBOR_ABOVE] = "above"};
-  size_t num_cancelled =
-      hd_canceller_execute(wfm_demod->hd_canceller, buffer,
-                           wfm_demod->hd_cancelled_iq, num_frames);
-  for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
-    bool is_locked = wfm_demod->hd_canceller->hd_sidebands[k].hd_is_locked;
-    if (is_locked != wfm_demod->hd_was_locked[k])
-      log_info("WFM: HD canceller %s the station 200 kHz %s",
-               is_locked ? "locked to" : "lost", neighbor_names[k]);
-    wfm_demod->hd_was_locked[k] = is_locked;
-  }
-  return (unsigned int)num_cancelled;
 }
 
 static void demod_fm_to_mpx(WfmContext *wfm_demod, const ComplexFloat *buffer,
@@ -1797,6 +1825,35 @@ static void describe_rds_status(const RdsDecoder *rds_decoder, char *text,
     snprintf(text, text_size, " | %s BER: no-sync", rds_std);
 }
 
+// The reduction of a station is what its HD adds to the power of the channel
+static void log_hd_canceller_stats(WfmContext *wfm_demod) {
+  static const char *const neighbor_names[HD_NEIGHBOR_COUNT] = {
+      [HD_NEIGHBOR_BELOW] = "lower adjacent",
+      [HD_NEIGHBOR_ABOVE] = "upper adjacent"};
+  HdCanceller *hd_canceller = wfm_demod->hd_canceller;
+  double output_power =
+      hd_canceller->hd_output_power / (double)hd_canceller->hd_output_samples;
+  for (int k = 0; k < HD_NEIGHBOR_COUNT; k++) {
+    const HdSideband *hd_sideband = &hd_canceller->hd_sidebands[k];
+    if (hd_sideband->hd_is_locked != wfm_demod->hd_was_locked[k])
+      log_info("HD Canceller: %s (%s)",
+               hd_sideband->hd_is_locked ? "Synchronized"
+                                         : "Lost synchronization",
+               neighbor_names[k]);
+    wfm_demod->hd_was_locked[k] = hd_sideband->hd_is_locked;
+    if (!hd_sideband->hd_is_locked || hd_sideband->hd_signal_power <= 0.0)
+      continue;
+    double removed_power = hd_sideband->hd_removed_power /
+                           (double)hd_sideband->hd_removed_samples;
+    log_info("HD Canceller: MER: %.1f dB | Reduction: %.1f dB (%s)",
+             10.0 * log10(hd_sideband->hd_signal_power /
+                          hd_sideband->hd_noise_power),
+             10.0 * log10(1.0 + removed_power / output_power),
+             neighbor_names[k]);
+  }
+  hd_reset_statistics(hd_canceller);
+}
+
 static void log_reception_stats(WfmContext *wfm_demod) {
   double avg_power =
       wfm_demod->accum_mag_sq_sum / (double)wfm_demod->stat_counter;
@@ -1866,7 +1923,9 @@ static size_t output_wfm_write_chunk(ModuleContext *context, const void *buffer,
   // 1. Wideband FM discriminator -> composite MPX baseband
   const ComplexFloat *channel_iq = (const ComplexFloat *)buffer;
   if (wfm_demod->hd_canceller) {
-    num_frames = cancel_adjacent_hd(wfm_demod, channel_iq, num_frames);
+    num_frames = (unsigned int)hd_canceller_execute(
+        wfm_demod->hd_canceller, channel_iq, wfm_demod->hd_cancelled_iq,
+        num_frames);
     channel_iq = wfm_demod->hd_cancelled_iq;
     if (num_frames == 0)
       return input_bytes;
@@ -1884,6 +1943,8 @@ static size_t output_wfm_write_chunk(ModuleContext *context, const void *buffer,
   // 4. Periodic signal and reception statistics
   if (wfm_demod->stat_counter >= wfm_demod->stat_rate_threshold) {
     log_reception_stats(wfm_demod);
+    if (wfm_demod->hd_canceller)
+      log_hd_canceller_stats(wfm_demod);
   }
 
   // 5. Resample stereo L/R to 48 kHz and write to audio buffer
