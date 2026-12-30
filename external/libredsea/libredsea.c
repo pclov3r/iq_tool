@@ -93,6 +93,7 @@ static void search_deep_pi(RdsDecoder *decoder, const float *mpx_samples, size_t
     rds_deep_pi_process(decoder->deep_pi, mpx_samples, sample_count);
 
     RdsState *state = &decoder->group_decoder.state;
+    state->pi_decodes = rds_deep_pi_decodes(decoder->deep_pi);
     state->pi_copies = rds_deep_pi_copies(decoder->deep_pi);
     state->pi_confidence = rds_deep_pi_confidence(decoder->deep_pi);
 

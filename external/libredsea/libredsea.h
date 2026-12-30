@@ -102,7 +102,8 @@ typedef struct {
     char country_code[3];
 
     // Deep PI search, zero unless enabled
-    int pi_copies;       // Copies of the PI block added up so far
+    int pi_decodes;      // The search starts over after each one
+    int pi_copies;       // Copies of the PI block added up since then
     float pi_confidence; // How certain the best PI is, from 0 to 1
 
     // Program information

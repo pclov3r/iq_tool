@@ -1708,11 +1708,9 @@ static void log_rds_data(WfmContext *wfm_demod, const RdsState *current) {
 static void log_deep_pi_search(const RdsState *current) {
   if (current->valid)
     log_rds_pi(current);
-  else
-    log_info("%s", current->is_rbds ? "RBDS PI: | CALL:" : "RDS PI:");
-  log_info("%s PI copies: %d, confidence: %.0f%%",
-           current->is_rbds ? "RBDS" : "RDS", current->pi_copies,
-           100 * current->pi_confidence);
+  log_info("%s PI search: %d, copies: %d, confidence: %.0f%%",
+           current->is_rbds ? "RBDS" : "RDS", current->pi_decodes + 1,
+           current->pi_copies, 100 * current->pi_confidence);
 }
 
 static void demod_bpsk_rds(WfmContext *wfm_demod, unsigned int num_frames) {

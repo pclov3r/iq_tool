@@ -201,8 +201,8 @@ struct RdsDeepPi {
     Candidate best_candidate;
 
     float plan_confidences[SEARCH_PLAN_COUNT];
-    bool is_found;
-    uint16_t found_pi;
+    int decode_count;
+    uint16_t decoded_pi; // The last one
 
     // For each bit of the PI block after differential coding: the PI bits that invert it, and its sign for PI 0
     uint16_t pi_masks[MAX_LAG + 1];
@@ -718,8 +718,8 @@ static void finish_search(RdsDeepPi *deep_pi) {
     float confidence = calculate_confidence(&deep_pi->best_candidate);
     deep_pi->plan_confidences[deep_pi->search_count++ % SEARCH_PLAN_COUNT] = confidence;
     if (confidence >= 1.0f) {
-        deep_pi->is_found = true;
-        deep_pi->found_pi = deep_pi->best_candidate.pi;
+        deep_pi->decode_count++;
+        deep_pi->decoded_pi = deep_pi->best_candidate.pi;
         // Start over, so that the next station does not have to stand out from the copies of this one
         deep_pi->oldest_segment = count_recorded_segments(deep_pi);
         memset(deep_pi->plan_confidences, 0, sizeof(deep_pi->plan_confidences));
@@ -803,9 +803,11 @@ void rds_deep_pi_process(RdsDeepPi *deep_pi, const float *mpx_samples, size_t sa
 }
 
 bool rds_deep_pi_get(const RdsDeepPi *deep_pi, uint16_t *pi) {
-    *pi = deep_pi->found_pi;
-    return deep_pi->is_found;
+    *pi = deep_pi->decoded_pi;
+    return deep_pi->decode_count > 0;
 }
+
+int rds_deep_pi_decodes(const RdsDeepPi *deep_pi) { return deep_pi->decode_count; }
 
 int rds_deep_pi_copies(const RdsDeepPi *deep_pi) {
     int64_t segments = count_recorded_segments(deep_pi) - deep_pi->oldest_segment;

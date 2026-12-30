@@ -180,7 +180,9 @@ void rds_deep_pi_destroy(RdsDeepPi *deep_pi);
 void rds_deep_pi_process(RdsDeepPi *deep_pi, const float *mpx_samples, size_t sample_count);
 // Returns false until a PI has been found.
 bool rds_deep_pi_get(const RdsDeepPi *deep_pi, uint16_t *pi);
-// Copies of the PI block added up so far, and how certain the best PI is, from 0 to 1
+// PIs found so far. The search starts over after each one.
+int rds_deep_pi_decodes(const RdsDeepPi *deep_pi);
+// Copies of the PI block added up since then, and how certain the best PI is, from 0 to 1
 int rds_deep_pi_copies(const RdsDeepPi *deep_pi);
 float rds_deep_pi_confidence(const RdsDeepPi *deep_pi);
 
