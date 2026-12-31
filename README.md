@@ -497,7 +497,7 @@ The tool features a fully modular architecture designed to support additional da
 
 A massive thank you to Benjamin of **[HydraSDR](https://hydrasdr.com/)** for generously providing a HydraSDR unit.
 
-Thank you to the **[GNU Radio](https://github.com/gnuradio/gnuradio)** project: its ATSC receiver was the reference for the one here, which also uses a Reed-Solomon decoder derived from Phil Karn's libfec.
+Thank you to the **[GNU Radio](https://github.com/gnuradio/gnuradio)** project: its ATSC receiver was the reference for the one here, which also uses a Reed-Solomon decoder derived from Phil Karn's libfec and a logarithm adapted from **[FreeBSD](https://www.freebsd.org/)**.
 
 ### Contributing
 

@@ -327,6 +327,51 @@ static void common_end(CommonByte rest[PACKET_DATA]) {
   rest[1].value = 0x00;
 }
 
+// --- Logarithm ---
+
+/*
+ * Adapted from lib/msun/src/e_logf.c of FreeBSD,
+ * https://github.com/freebsd/freebsd-src. Changed for speed: no special cases,
+ * the exponent split off in one step, a shorter sum without the last term Lg4.
+ *
+ * e_logf.c -- float version of e_log.c.
+ * Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+ *
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+
+// This is needed many millions of times per second, and the logf() that MinGW
+// comes with is too slow for that. For positive numbers only, so that the
+// compiler can work out several at once. The fast_log() of the trellis decoder
+// is too rough here.
+static inline float fast_logf(float x) {
+  static const float ln2 = 0.693147181f,
+                     Lg1 = 0xaaaaaa.0p-24, // 0.66666662693
+                     Lg2 = 0xccce13.0p-25, // 0.40000972152
+                     Lg3 = 0x91e9ee.0p-25; // 0.28498786688
+  float f, s, z, R, dk;
+  int32_t k, ix;
+
+  // x = 2^k * (1+f), with 1+f between sqrt(1/2), 0x3f3504f3, and sqrt(2)
+  memcpy(&ix, &x, sizeof ix);
+  k = (ix - 0x3f3504f3) >> 23;
+  ix -= k * (1 << 23);
+  memcpy(&x, &ix, sizeof x);
+  f = x - 1.0f;
+  s = f / (2.0f + f);
+  dk = (float)k;
+  z = s * s;
+  R = z * (Lg1 + z * (Lg2 + z * Lg3));
+  return dk * ln2 + s * (2.0f + R);
+}
+
 // --- Matching a packet ---
 
 // A packet as it was received, or as its copies together have it
@@ -366,7 +411,7 @@ void atsc_background_llr(const float confidence[CODEWORD_BITS],
     }
     for (int kind = 0; kind < KINDS; kind++)
       probabilities[kind] = next[kind] / sum;
-    background[byte + 1] = background[byte] + logf(sum);
+    background[byte + 1] = background[byte] + fast_logf(sum);
   }
 }
 
@@ -385,7 +430,7 @@ static float match_expected(const SoftPacket *packet, const float *expected,
                                 confidence[row * 8 + bit];
     while (++row < to - from && row % ROWS != 0);
     for (int bit = 0; bit < 8; bit++)
-      sum += logf(product[bit]);
+      sum += fast_logf(product[bit]);
   }
   return sum;
 }
@@ -930,9 +975,10 @@ static float match_copy(const AtscPsip *psip, const CombinedPacket *combined,
   for (int counter = 0; counter < COUNTERS; counter++) {
     float llr = 0;
     for (int k = 0; k < VARYING_BITS; k++)
-      llr += logf(1 + KNOWN_CONFIDENCE * combined->expected[varying_bit(k)] *
-                          psip->counter_signs[counter][k] *
-                          packet->confidence[varying_bit(k)]);
+      llr +=
+          fast_logf(1 + KNOWN_CONFIDENCE * combined->expected[varying_bit(k)] *
+                            psip->counter_signs[counter][k] *
+                            packet->confidence[varying_bit(k)]);
     sum = counter == 0 ? llr : add_logs(sum, llr);
   }
   return sum - logf(COUNTERS) +
