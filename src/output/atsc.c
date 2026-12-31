@@ -203,12 +203,11 @@ static void report_packets(const AtscStatus *status, const AtscStatus *last) {
            status->bad_packets - last->bad_packets);
 }
 
-// How far the channel names are, until all of them are known.
+// How far the search for the channels is. It starts over after each decode.
 static void report_psip(const AtscStatus *status) {
-  const AtscStation *station = &status->station;
-  if (station->channel_count == 0 || station->missing_channels > 0)
-    log_info("ATSC: PSIP copies: %d, confidence: %.0f%%", status->psip_copies,
-             100 * status->psip_confidence);
+  log_info("ATSC: PSIP search: %d, copies: %d, confidence: %.0f%%",
+           status->psip_decodes + 1, status->psip_copies,
+           100 * status->psip_confidence);
 }
 
 static void add_power(AtscOutputContext *data, const float complex *samples,

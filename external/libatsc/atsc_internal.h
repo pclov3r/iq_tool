@@ -186,7 +186,7 @@ typedef struct {
   _Atomic float carrier_hz, clock_ppm, mer_db;
   atomic_uint_least64_t good_packets, corrected_packets, bad_packets;
   atomic_uint_least64_t decoded_bits, corrected_bits, lock_losses;
-  atomic_int psip_copies;
+  atomic_int psip_decodes, psip_copies;
   _Atomic float psip_confidence;
 } AtscStats;
 

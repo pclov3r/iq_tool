@@ -41,6 +41,7 @@ enum {
   PAYLOAD_UNIT_START = 0x40, // flag in the first of these: a section starts
   PROGRAM_TABLE_PID = 0,
   PROGRAM_TABLE_ID = 0, // program association table
+  NO_STREAM_ID = -1,
 
   STREAM_ID_START = SECTION_START + 3, // in the first packet of either table
   LAST_START = PACKET_DATA - 40, // of a payload that is not too short to tell
@@ -106,11 +107,20 @@ typedef struct {
   // come in before it was clear what to look for. It has not been missed in the
   // others.
   int64_t searched, search_end;
+  // How many were kept before the first copy of the packet a table starts in:
+  // the one being collected, and that of the table being read. Those may belong
+  // to another station.
+  int64_t count_before_first, count_before_table;
   int64_t latest_first_packet; // of a table: the number of its last copy
   int64_t after_last_part;     // as in AtscPsip, but among these
 } KeptPackets;
 
 struct AtscPsip {
+  // The present search. It starts over once the whole table has been read, as
+  // another station may come in.
+  int64_t search_start; // number of its first packet
+  AtscStation station;  // what it has found so far
+
   uint8_t table[MAX_SECTION]; // as far as it has been read, then a guess
   int table_bytes;            // read so far
   int first_bytes;            // of those, from the packet it starts in
@@ -139,6 +149,7 @@ struct AtscPsip {
   // also in the channel table. Its checksum tells if it is right, so the
   // counters do not matter and it counts no copies.
   CombinedPacket program_table;
+  int program_table_stream_id; // of the station that has been published
   // They read the same tables, by when they come.
   AtscIdReader *id_reader;
   AtscChannelReader *channel_reader;
@@ -865,12 +876,14 @@ static void expect_next(AtscPsip *psip) {
   psip->known_count = psip->parts_read;
   psip->next_bytes = 0;
   memset(psip->next_prior, 0, sizeof psip->next_prior);
-  psip->kept.searched = psip->kept.search_end = 0;
+  KeptPackets *kept = &psip->kept;
   if (psip->complete || psip->table_bytes < SECTION_HEADER) {
-    psip->kept.count = 0;
+    kept->count = kept->searched = kept->search_end = 0;
+    kept->count_before_first = kept->count_before_table = 0;
     return;
   }
-  psip->kept.search_end = psip->kept.count;
+  kept->searched = kept->count_before_table;
+  kept->search_end = kept->count;
   int length = section_length(psip->table);
   int end = guess_rest(psip->table, psip->table_bytes);
   if (end > length - TABLE_END)
@@ -889,10 +902,38 @@ static void expect_next(AtscPsip *psip) {
 
 // --- Intact packets ---
 
-static void set_station(AtscReceiver *receiver, AtscStation station) {
+static void publish_station(AtscReceiver *receiver) {
   pthread_mutex_lock(&receiver->station_lock);
-  receiver->station = station;
+  receiver->station = receiver->psip->station;
   pthread_mutex_unlock(&receiver->station_lock);
+}
+
+// The long name of a channel comes last, so it may still be missing.
+static bool is_same_channel(const AtscChannel *channel,
+                            const AtscChannel *published) {
+  return channel->major == published->major &&
+         channel->minor == published->minor &&
+         strcmp(channel->name, published->name) == 0 &&
+         (!channel->long_name[0] ||
+          strcmp(channel->long_name, published->long_name) == 0);
+}
+
+// Whether all of this has been published before, as far as it is known yet.
+static bool is_published(const AtscStation *station,
+                         const AtscStation *published) {
+  if (!published->id_known ||
+      station->transport_stream_id != published->transport_stream_id ||
+      station->channel_count > published->channel_count ||
+      station->missing_channels < published->missing_channels)
+    return false;
+  if (station->missing_channels == 0 &&
+      station->channel_count < published->channel_count)
+    return false; // the others are gone
+  for (int index = 0; index < station->channel_count; index++)
+    if (!is_same_channel(&station->channels[index],
+                         &published->channels[index]))
+      return false;
+  return true;
 }
 
 // Whether a whole table starts and ends in this packet, so that its checksum
@@ -908,19 +949,26 @@ static bool has_checksum(const uint8_t *section) {
 }
 
 // From the program association table. The channels come with the ID too, but
-// not as often.
+// not as often. Some stations have a different ID in each table, so only a
+// change in the same one tells that this is another station.
 static void read_stream_id(AtscReceiver *receiver,
                            const uint8_t packet[PACKET_DATA]) {
+  AtscPsip *psip = receiver->psip;
   const uint8_t *section = packet + SECTION_START;
-  if (receiver->station.id_known || !holds_whole_table(packet) ||
+  if (psip->station.id_known || !holds_whole_table(packet) ||
       section[0] != PROGRAM_TABLE_ID || !has_checksum(section))
     return;
-  set_station(receiver,
-              (AtscStation){.id_known = true,
-                            .transport_stream_id = stream_id(section)});
+  const uint16_t id = stream_id(section);
+  const int previous_id = psip->program_table_stream_id;
+  psip->program_table_stream_id = id;
+  psip->station = (AtscStation){.id_known = true, .transport_stream_id = id};
+  if (!receiver->station.id_known ||
+      (previous_id != NO_STREAM_ID && id != previous_id))
+    publish_station(receiver);
 }
 
 static void discard_table(AtscPsip *psip) {
+  psip->complete = false;
   psip->table_bytes = 0;
   psip->parts_read = 0;
 }
@@ -943,8 +991,17 @@ static bool extend_table(AtscReceiver *receiver, const uint8_t *bytes,
   psip->complete = total == length;
   expect_next(psip);
 
-  if (total >= SECTION_HEADER)
-    set_station(receiver, read_station(psip->table, total));
+  if (total >= SECTION_HEADER) {
+    psip->station = read_station(psip->table, total);
+    if (!is_published(&psip->station, &receiver->station)) {
+      if (psip->station.transport_stream_id !=
+          receiver->station.transport_stream_id)
+        psip->program_table_stream_id = NO_STREAM_ID;
+      publish_station(receiver);
+    }
+  }
+  if (psip->complete && atomic_load(&receiver->stats.below_video_threshold))
+    atomic_fetch_add(&receiver->stats.psip_decodes, 1);
   return true;
 }
 
@@ -960,6 +1017,7 @@ static bool start_table(AtscReceiver *receiver, const uint8_t *bytes,
   if (known > 0)
     psip->finished_copies = 0; // those were of another table
   discard_table(psip);
+  psip->kept.count_before_table = psip->kept.count_before_first;
   bool fits = extend_table(receiver, bytes, count);
   psip->first_bytes = count;
   return fits;
@@ -1390,7 +1448,7 @@ static bool look_for_program_table(AtscReceiver *receiver,
     clear_combined(program_table);
     expect_program_table(psip);
   }
-  if (receiver->station.id_known) // which helps to read the channels
+  if (psip->station.id_known) // which helps to read the channels
     for (int byte = STREAM_ID_START; byte < STREAM_ID_START + 2; byte++)
       expect_byte(program_table->sum, byte, codeword[byte], 0xff,
                   KNOWN_CONFIDENCE);
@@ -1422,6 +1480,8 @@ static bool look_for_first(AtscReceiver *receiver, int64_t number,
       return true;
     clear_combined(first);
   }
+  if (first->copies == 0)
+    psip->kept.count_before_first = psip->kept.count;
   add_copy(psip, first, bit_llrs, llr);
   psip->kept.latest_first_packet = number;
   bool is_table = expect_first(psip);
@@ -1636,14 +1696,15 @@ static void report_progress(AtscReceiver *receiver) {
 }
 
 // Returns whether there are more copies of the table now.
-static bool read_channels(AtscReceiver *receiver, int64_t number,
+static bool read_channels(AtscReceiver *receiver, int64_t number_in_search,
                           const SoftPacket *packet) {
   AtscChannelReader *reader = receiver->psip->channel_reader;
-  const AtscStation *station = &receiver->station;
+  const AtscStation *station = &receiver->psip->station;
   uint8_t section[MAX_SECTION];
-  if (atsc_channel_reader_add(
-          reader, number, packet->confidence,
-          station->id_known ? station->transport_stream_id : -1, section))
+  const int id =
+      station->id_known ? station->transport_stream_id : NO_STREAM_ID;
+  if (atsc_channel_reader_add(reader, number_in_search, packet->confidence, id,
+                              section))
     start_table(receiver, section, section_length(section));
   int copies;
   float confidence;
@@ -1700,24 +1761,47 @@ static bool search_kept(AtscReceiver *receiver) {
   return found;
 }
 
+// Forgets all that has been collected. What has been published stays.
+static void start_search(AtscReceiver *receiver, int64_t number) {
+  AtscPsip *psip = receiver->psip;
+  psip->search_start = number;
+  psip->station = (AtscStation){0};
+  discard_table(psip);
+  expect_next(psip);
+  clear_combined(&psip->first);
+  clear_combined(&psip->program_table);
+  expect_first(psip);
+  expect_program_table(psip);
+  psip->finished_copies = 0;
+  atomic_store(&receiver->stats.psip_copies, 0);
+  atomic_store(&receiver->stats.psip_confidence, 0);
+}
+
 static void read_damaged_packet(AtscReceiver *receiver, int64_t number,
                                 const int8_t bit_llrs[CODEWORD_BITS]) {
   AtscPsip *psip = receiver->psip;
+  if (psip->complete && atomic_load(&receiver->stats.below_video_threshold))
+    start_search(receiver, number);
+  if (number < psip->search_start) // the numbers start again with each lock
+    psip->search_start = 0;
+  // The two readers start over when this does.
+  const int64_t number_in_search = number - psip->search_start;
   SoftPacket packet;
   unpack(psip, bit_llrs, &packet);
-  if (!psip->complete && read_channels(receiver, number, &packet))
+  if (!psip->complete && read_channels(receiver, number_in_search, &packet))
     report_progress(receiver);
   if (psip->next_bytes > 0 && number % SEARCH_INTERVAL == 0 &&
       search_kept(receiver))
     report_progress(receiver);
   prepare_to_match(&packet);
   uint8_t table[PACKET_DATA];
-  if (!receiver->station.id_known &&
-      atsc_id_reader_add(psip->id_reader, number, packet.confidence, table))
+  if (!psip->station.id_known &&
+      atsc_id_reader_add(psip->id_reader, number_in_search, packet.confidence,
+                         table))
     read_packet(receiver, table);
   if (is_empty(&packet))
     return;
-  if (!receiver->station.id_known &&
+  if (!psip->station.id_known &&
       look_for_program_table(receiver, bit_llrs, &packet))
     return;
   const bool is_next_part =
@@ -1775,6 +1859,7 @@ AtscPsip *atsc_psip_create(void) {
     atsc_psip_destroy(psip);
     return NULL;
   }
+  psip->program_table_stream_id = NO_STREAM_ID;
   init_confidences(psip);
   atsc_init_counter_signs(psip->counter_signs);
   find_fixed_bits(psip);

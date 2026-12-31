@@ -46,7 +46,8 @@ typedef struct {
 } AtscChannel;
 
 /// What the station says about itself. All zeros at first; on a weak signal the
-/// channels come in one group after another.
+/// channels come in one group after another. Stays until something else is
+/// decoded.
 typedef struct {
   bool id_known; ///< On a weak signal, long before any channel
   /// Tells stations apart, though small ones may leave it at 0 or 1.
@@ -68,8 +69,9 @@ typedef struct {
   uint64_t decoded_bits;      ///< In packets that came out right
   uint64_t corrected_bits;    ///< Of those, wrong before error correction
   uint64_t lock_losses;       ///< Times the lock was lost
-  // On a weak signal, until all channels are decoded
-  int psip_copies;       ///< Damaged copies of the channel data, found so far
+  // On a weak signal; the search starts over when all channels are decoded
+  int psip_decodes;      ///< Times that all of them have been
+  int psip_copies;       ///< Damaged copies of their data, found since then
   float psip_confidence; ///< How much of that data is known, from 0 to 1
   AtscStation station;
 } AtscStatus;
