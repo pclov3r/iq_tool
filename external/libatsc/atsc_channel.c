@@ -16,10 +16,6 @@
 #include <string.h>
 
 enum {
-  // Delays measured, in symbols from the main path (15 and 48 us)
-  MAX_PRE_ECHO = 160,
-  MAX_POST_ECHO = 512,
-  DELAYS = MAX_PRE_ECHO + MAX_POST_ECHO,
   ROWS = SYNC_KNOWN / 8 * 8,
   ROUNDS = 3,
 
@@ -42,11 +38,6 @@ _Static_assert(MOST_EQUATIONS >= (int)ROWS &&
 // Of the signal in the output: with less, which is a MER of 9 dB, too many
 // decisions are wrong for feedback.
 #define FEEDBACK_SHARE 0.89f
-
-typedef struct {
-  float i[DELAYS], q[DELAYS]; // the main path is at MAX_PRE_ECHO
-  float noise;                // power in each of i and q
-} Channel;
 
 // The received samples and known symbols, from the start of the field sync
 typedef struct {
@@ -207,20 +198,25 @@ static bool fit(Channel *channel, Training training, const float *profile,
   return true;
 }
 
+// Starts from the last estimate, if there is one: then one round is enough.
 static bool estimate_channel(Channel *channel, Training training,
                              float *matrix) {
   float power = (dot_product(training.i, training.i, SYNC_KNOWN) +
                  dot_product(training.q, training.q, SYNC_KNOWN)) /
                 SYNC_KNOWN;
-  correlate(channel, training);
-  channel->noise = 0.05f * power; // to begin with
+  const int first_round = channel->valid ? ROUNDS - 1 : 0;
+  if (!channel->valid) {
+    correlate(channel, training);
+    channel->noise = 0.05f * power; // to begin with
+  }
   bool ok = power > 0;
-  for (int round = 0; ok && round < ROUNDS; round++) {
+  for (int round = first_round; ok && round < ROUNDS; round++) {
     float profile[DELAYS];
     estimate_delay_profile(channel, round == 0 ? FIRST_FLOOR : FLOOR, profile);
     ok = fit(channel, training, profile, matrix);
     channel->noise = fmaxf(channel->noise, 1e-4f * power);
   }
+  channel->valid = ok;
   return ok;
 }
 
@@ -309,28 +305,27 @@ static void use_taps(AtscFilter *filter, AtscFilter new_filter,
   *filter = new_filter;
 }
 
-bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
+bool atsc_channel_train(AtscFilter *filter, FilterInput sync, Channel *estimate,
                         TrainingMemory *memory) {
-  Channel channel;
   // A copy, so that a failure leaves the old one intact
   AtscFilter new_filter = *filter;
-  if (!estimate_channel(&channel, (Training){sync.i, sync.q, sync.decisions},
+  if (!estimate_channel(estimate, (Training){sync.i, sync.q, sync.decisions},
                         memory->matrix))
     return false;
-  choose_filter_length(&new_filter, &channel);
-  if (compute_taps(&new_filter, &channel, true, memory) <= 0)
+  choose_filter_length(&new_filter, estimate);
+  if (compute_taps(&new_filter, estimate, true, memory) <= 0)
     return false;
   use_taps(filter, new_filter, memory);
   return true;
 }
 
 bool atsc_channel_train_weak(AtscFilter *filter, FilterInput sync, float syncs,
-                             TrainingMemory *memory) {
-  Channel channel;
+                             Channel *estimate, TrainingMemory *memory) {
   AtscFilter new_filter = *filter;
-  if (!estimate_channel(&channel, (Training){sync.i, sync.q, sync.decisions},
+  if (!estimate_channel(estimate, (Training){sync.i, sync.q, sync.decisions},
                         memory->matrix))
     return false;
+  Channel channel = *estimate;
   choose_filter_length(&new_filter, &channel);
   channel.noise *= syncs; // as in the data, which is not averaged
   float share = compute_taps(&new_filter, &channel, true, memory);

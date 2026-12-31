@@ -161,17 +161,31 @@ typedef struct {
   _Alignas(64) float taps[MOST_TAPS];
 } TrainingMemory;
 
+enum {
+  // Delays measured, in symbols from the main path (15 and 48 us)
+  MAX_PRE_ECHO = 160,
+  MAX_POST_ECHO = 512,
+  DELAYS = MAX_PRE_ECHO + MAX_POST_ECHO
+};
+// The impulse response of the channel
+typedef struct {
+  bool valid;                 // it holds an estimate
+  float i[DELAYS], q[DELAYS]; // the main path is at MAX_PRE_ECHO
+  float noise;                // power in each of i and q
+} Channel;
+
 // Measures the channel in a field sync and sets the filter's length and taps
 // accordingly. `sync` points to its first symbol, with the known symbols as the
-// decisions.
-bool atsc_channel_train(AtscFilter *filter, FilterInput sync,
+// decisions. `estimate` is that of the last time, if there is one, and is
+// brought up to date. Returns false and leaves the filter alone if it fails.
+bool atsc_channel_train(AtscFilter *filter, FilterInput sync, Channel *estimate,
                         TrainingMemory *memory);
 
 // The same from the average of so many field syncs, for a signal so weak that
 // feedback would do harm: it is left out. Returns false and leaves the filter
 // alone if the signal is not that weak.
 bool atsc_channel_train_weak(AtscFilter *filter, FilterInput sync, float syncs,
-                             TrainingMemory *memory);
+                             Channel *estimate, TrainingMemory *memory);
 
 // Forward part of ADAPT_BLOCK outputs from the input on.
 static inline void filter_forward(const AtscFilter *filter, FilterInput input,

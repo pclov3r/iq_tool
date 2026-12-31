@@ -38,6 +38,11 @@ enum { NOT_DECODED = -1 };
 #define KNOWN_BIT_COST 1e6f
 #define MIN_NOISE 1.0f // no signal is trusted more than at a MER of 13 dB
 
+// The field syncs of a station come a whole number of fields apart, also after
+// a dropout. Those of another station hardly ever fit in.
+#define FIELD_PHASE_TOLERANCE 0.02 // fields
+#define CLOCK_TOLERANCE 50e-6      // more, for each field of the dropout
+
 struct AtscFec {
   int64_t first_packet; // the number of the first one since then
   double time;          // when the last segment came, in fields
@@ -329,14 +334,25 @@ static void flush(AtscReceiver *receiver) {
     fec->last_run[pass] = -RING_GROUPS;
 }
 
+// From the first packet since the last field sync was acquired until `time`.
+static double elapsed_fields(const AtscFec *fec, double time) {
+  return (double)fec->end / FIELD_SEGMENTS + time - fec->time;
+}
+
 // The number of the first packet after a dropout, as if those in between had
 // come too.
 static int64_t next_first_packet(const AtscFec *fec, double time) {
-  double missed = time - fec->time;
-  if (missed > LONGEST_DROPOUT)
+  if (time - fec->time > LONGEST_DROPOUT)
     return 0;
-  double fields = (double)fec->end / FIELD_SEGMENTS + missed;
-  return fec->first_packet + FIELD_SEGMENTS * (int64_t)lrint(fields);
+  return fec->first_packet +
+         FIELD_SEGMENTS * (int64_t)lrint(elapsed_fields(fec, time));
+}
+
+static bool detect_station_change(const AtscFec *fec, double time) {
+  const double dropout = time - fec->time, fields = elapsed_fields(fec, time);
+  return dropout <= LONGEST_DROPOUT &&
+         fabs(fields - round(fields)) >
+             FIELD_PHASE_TOLERANCE + CLOCK_TOLERANCE * dropout;
 }
 
 void *atsc_fec_run(void *arg) {
@@ -348,7 +364,10 @@ void *atsc_fec_run(void *arg) {
     if (!atomic_load(&receiver->stop)) {
       if (input->restart) {
         int64_t first_packet = next_first_packet(fec, input->time);
+        bool station_changed = detect_station_change(fec, input->time);
         flush(receiver);
+        if (station_changed)
+          atsc_psip_send_station_change(receiver, first_packet);
         fec->first_packet = first_packet;
         fec->checked = fec->checked_bad = 0;
         // Until it is known

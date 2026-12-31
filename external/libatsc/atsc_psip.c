@@ -1819,7 +1819,7 @@ void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]) {
   if (packet_pid(packet) != PROGRAM_TABLE_PID && packet_pid(packet) != PSIP_PID)
     return;
   PsipPacket *output = atsc_queue_begin_write(&receiver->packets);
-  output->intact = true;
+  output->kind = INTACT_PACKET;
   memcpy(output->bytes, packet, sizeof output->bytes);
   atsc_queue_end_write(&receiver->packets);
 }
@@ -1827,9 +1827,16 @@ void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]) {
 void atsc_psip_send_damaged(AtscReceiver *receiver, int64_t number,
                             const int8_t bit_llrs[CODEWORD_BITS]) {
   PsipPacket *output = atsc_queue_begin_write(&receiver->packets);
-  output->intact = false;
+  output->kind = DAMAGED_PACKET;
   output->number = number;
   memcpy(output->bit_llrs, bit_llrs, sizeof output->bit_llrs);
+  atsc_queue_end_write(&receiver->packets);
+}
+
+void atsc_psip_send_station_change(AtscReceiver *receiver, int64_t number) {
+  PsipPacket *output = atsc_queue_begin_write(&receiver->packets);
+  output->kind = STATION_CHANGE;
+  output->number = number;
   atsc_queue_end_write(&receiver->packets);
 }
 
@@ -1839,10 +1846,12 @@ void *atsc_psip_run(void *arg) {
   while ((input = atsc_queue_begin_read(&receiver->packets))) {
     // Once stopped, only keep the queue moving so the other stages can end.
     if (!atomic_load(&receiver->stop)) {
-      if (input->intact)
+      if (input->kind == INTACT_PACKET)
         read_packet(receiver, input->bytes);
-      else
+      else if (input->kind == DAMAGED_PACKET)
         read_damaged_packet(receiver, input->number, input->bit_llrs);
+      else
+        start_search(receiver, input->number);
     }
     atsc_queue_end_read(&receiver->packets);
   }

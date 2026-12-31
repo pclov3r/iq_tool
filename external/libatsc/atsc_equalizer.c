@@ -8,7 +8,8 @@
  * every symbol its best path rewrites that coder's recent decisions. LMS
  * adaptation runs a little behind the output, where those decisions have
  * settled, and never stops, so moving echoes are tracked between field syncs.
- * The initial taps come from the echoes measured in one field sync.
+ * The initial taps come from the echoes measured in one field sync, and so do
+ * new ones where the channel changes faster than that.
  *
  * The second pass works a segment later, on settled decisions. So it can cancel
  * echoes with the decisions on both sides of a symbol instead of only the
@@ -21,8 +22,9 @@
  *
  * So are they on a very weak signal, where most decisions are wrong and only do
  * harm. Then nothing uses them: the first pass has no feedback, and new taps
- * now and then instead of LMS, from the average of many field syncs. That is no
- * use for the picture, but enough for the names of the channels.
+ * now and then instead of LMS, from the average of many field syncs, or of a
+ * few where the channel changes. That is no use for the picture, but enough for
+ * the names of the channels.
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -62,6 +64,13 @@ static void send_taps(DecidedSegment *output, const AtscFilter *filter) {
   memcpy(output->taps, filter->taps, (size_t)output->tap_count * sizeof(float));
 }
 
+static void copy_taps(AtscFilter *to, const AtscFilter *from) {
+  to->forward_taps = from->forward_taps;
+  to->main_tap = from->main_tap;
+  to->past_taps = from->past_taps;
+  atsc_filter_load(to, from->taps, filter_length(from));
+}
+
 static void receive_taps(AtscFilter *filter, const DecidedSegment *input) {
   filter->forward_taps = input->forward_taps;
   filter->main_tap = input->main_tap;
@@ -84,10 +93,15 @@ _Static_assert(HISTORY >= MAX_TAPS + ADAPT_DELAY + ADAPT_BLOCK &&
 
 // Normalised correlation that counts as a field sync.
 #define MIN_SYNC_CORRELATION 0.24f
+
+// The channel has changed, and the equalizer is trained again, where a field
+// sync has a lower MER than this, or has lost this much since the last
+// training. A smaller loss may be a noise burst: then the old taps are better.
 #define RETRAIN_MER_DB 10.0f
-// Training takes about as long as a field. Where it does not help, wait twice
-// as long each time before trying again, up to this many fields.
-#define MAX_RETRAIN_WAIT 32
+#define RETRAIN_LOSS_DB 2.0f
+// Training that starts from the last channel estimate takes a third of the
+// time. But a poor one, with a lower MER than this, would stay poor.
+#define MIN_ESTIMATE_MER_DB 5.0f
 
 // Where the signal is too weak to decode, so many decisions are wrong that
 // adapting to them can ruin the taps. That shows in the field sync: then start
@@ -101,14 +115,24 @@ _Static_assert(HISTORY >= MAX_TAPS + ADAPT_DELAY + ADAPT_BLOCK &&
 #define STRONG_MARGIN_DB 2.0f
 
 enum {
-  MOST_SYNC_MISSES = 3, // in a row, before looking for the field sync again
-  // On a very weak signal
-  MOST_WEAK_SYNC_MISSES = 40,
-  WEAK_INTERVAL = 8, // fields between new taps
-  WEAK_SYNCS = 16,   // of each kind that are averaged for those: 0.8 s
+  // In a row, before looking for the field sync again: 1 s, as it may only have
+  // faded
+  MOST_SYNC_MISSES = 40,
   // The part of a segment that counts for training, with room for echoes
   SYNC_BEFORE = 160,
   SYNC_AFTER = 1216
+};
+
+// On a very weak signal, the taps come from averaged field syncs. A long
+// average suits a static channel, a short one follows dynamic multipath. Taps
+// are trained from both, and those with the higher MER are used.
+enum { LONG_AVERAGE, SHORT_AVERAGE, AVERAGE_TYPES };
+// In field syncs of each of the two kinds: 0.8 and 0.1 s
+static const int average_lengths[AVERAGE_TYPES] = {16, 2};
+enum {
+  TRAINING_INTERVAL = 8,      // fields between new taps
+  FAST_TRAINING_INTERVAL = 1, // ... for the short average while it is in use
+  MOST_MEASURED_FIELDS = 8    // that the MER of the taps is averaged over
 };
 
 // Field syncs, averaged with their surroundings
@@ -117,6 +141,16 @@ typedef struct {
   int count;
   float noise; // the power that is left of it
 } SyncAverage;
+
+// The training from a long or a short average
+typedef struct {
+  SyncAverage averages[2]; // for each of the two kinds of field sync
+  Channel channel;
+  AtscFilter filter;
+  bool trained; // the filter has taps for a very weak signal
+  int taps_age; // in fields
+  float mer;    // over field syncs that came after the taps, in dB
+} AveragedTraining;
 
 // GCC/Clang vector types.
 typedef float Float4 __attribute__((vector_size(16)));
@@ -143,18 +177,19 @@ typedef struct {
   double time; // of the latest segment, in fields
   int field;
   int sync_misses;
-  int retrain_wait, fields_to_wait;
+  Channel channel;          // estimate of the last training
   float trained_mer;        // in dB, with new taps
   int training_fields;      // fields left to adapt to known symbols only
   int last_training_fields; // how many it was last time
 
   Trellis trellis[TRELLIS_CODERS];
-  int processed;           // segments since field sync was acquired, up to 2
-  bool has_new_taps;       // the later passes have yet to get the taps
-  bool strong;             // the later passes are not needed
-  bool weak;               // without feedback
-  int weak_fields;         // until new taps
-  SyncAverage averages[2]; // for each of the two kinds of field sync
+  int processed;     // segments since field sync was acquired, up to 2
+  bool has_new_taps; // the later passes have yet to get the taps
+  bool strong;       // the later passes are not needed
+  bool weak;         // without feedback
+  AveragedTraining averaged_training[AVERAGE_TYPES];
+  bool channel_is_dynamic; // so the short average is in use
+  int measured_fields;     // in the MER of the taps
   TrainingMemory training;
 } FirstPass;
 
@@ -290,27 +325,28 @@ static void decide_field_sync(FirstPass *pass, int field) {
          sizeof atsc_tables.field_sync[0]);
 }
 
-// Modulation error ratio of the output over the known field sync with the
-// present taps.
-static float field_sync_mer(FirstPass *pass, int field) {
+// Modulation error ratio of a filter's output over the known field sync.
+static float field_sync_mer(FirstPass *pass, const AtscFilter *filter,
+                            int field) {
   decide_field_sync(pass, field);
   float error_sum = 0;
   for (int k = 0; k < SYNC_KNOWN; k++) {
-    float error =
-        filter_output(&pass->filter, window_at(&pass->window, HISTORY + k)) -
-        atsc_tables.field_sync[field][k];
+    float error = filter_output(filter, window_at(&pass->window, HISTORY + k)) -
+                  atsc_tables.field_sync[field][k];
     error_sum += error * error;
   }
   return decibels(ATSC_DATA_POWER * SYNC_KNOWN / (error_sum + 1e-6f));
 }
 
 static bool train(FirstPass *pass, int field) {
+  if (pass->trained_mer < MIN_ESTIMATE_MER_DB)
+    pass->channel.valid = false;
   decide_field_sync(pass, field);
   if (!atsc_channel_train(&pass->filter, window_at(&pass->window, HISTORY),
-                          &pass->training))
+                          &pass->channel, &pass->training))
     return false;
   pass->has_new_taps = true;
-  pass->trained_mer = field_sync_mer(pass, field);
+  pass->trained_mer = field_sync_mer(pass, &pass->filter, field);
   return true;
 }
 
@@ -321,22 +357,8 @@ static void lose_sync(FirstPass *pass) {
   atomic_store(&pass->receiver->stats.field_locked, false);
 }
 
-// Returns false if training failed.
-static bool retrain(FirstPass *pass, int field) {
-  if (pass->fields_to_wait > 0) {
-    pass->fields_to_wait--;
-    return true;
-  }
-  pass->fields_to_wait = pass->retrain_wait;
-  pass->retrain_wait = pass->retrain_wait ? 2 * pass->retrain_wait : 1;
-  if (pass->retrain_wait > MAX_RETRAIN_WAIT)
-    pass->retrain_wait = MAX_RETRAIN_WAIT;
-  return train(pass, field);
-}
-
-static void average_sync(FirstPass *pass) {
-  SyncAverage *average = &pass->averages[pass->field];
-  average->count += average->count < WEAK_SYNCS;
+static void update_average(FirstPass *pass, SyncAverage *average, int length) {
+  average->count += average->count < length;
   const float rate = 1.0f / (float)average->count;
   const float *i = pass->window.i + HISTORY - SYNC_BEFORE;
   const float *q = pass->window.q + HISTORY - SYNC_BEFORE;
@@ -347,23 +369,79 @@ static void average_sync(FirstPass *pass) {
   average->noise = (1 - rate) * (1 - rate) * average->noise + rate * rate;
 }
 
-// Keeps up the taps for a very weak signal. Returns whether it is one.
-static bool train_weak(FirstPass *pass) {
-  if (!atomic_load(&pass->receiver->stats.below_video_threshold))
-    return false;
-  if (pass->weak_fields > 0) {
-    pass->weak_fields--;
-    return pass->weak;
+static void update_averages(FirstPass *pass) {
+  for (int type = 0; type < AVERAGE_TYPES; type++)
+    update_average(pass, &pass->averaged_training[type].averages[pass->field],
+                   average_lengths[type]);
+}
+
+static void reset_averaged_training(FirstPass *pass) {
+  for (int type = 0; type < AVERAGE_TYPES; type++) {
+    AveragedTraining *training = &pass->averaged_training[type];
+    training->channel.valid = training->trained = false;
+    training->taps_age = TRAINING_INTERVAL; // so that new ones are due
+    training->mer = 0;
   }
-  pass->weak_fields = WEAK_INTERVAL;
-  const SyncAverage *average = &pass->averages[pass->field];
+  pass->channel_is_dynamic = false;
+  pass->measured_fields = 0;
+}
+
+// Measures the taps from both averages on a new field sync, which is not part
+// of the averages yet.
+static void measure_taps_mer(FirstPass *pass) {
+  // Old taps from the short average say nothing about how good new ones are.
+  if (!pass->weak ||
+      pass->averaged_training[SHORT_AVERAGE].taps_age > FAST_TRAINING_INTERVAL)
+    return;
+  pass->measured_fields += pass->measured_fields < MOST_MEASURED_FIELDS;
+  for (int type = 0; type < AVERAGE_TYPES; type++) {
+    AveragedTraining *training = &pass->averaged_training[type];
+    float mer = field_sync_mer(pass, &training->filter, pass->field);
+    training->mer += (mer - training->mer) / (float)pass->measured_fields;
+  }
+}
+
+static void train_from_average(FirstPass *pass, AveragedTraining *training,
+                               int interval) {
+  if (training->taps_age++ < interval)
+    return;
+  training->taps_age = 0;
+  const SyncAverage *average = &training->averages[pass->field];
   FilterInput sync = {average->i + SYNC_BEFORE, average->q + SYNC_BEFORE,
                       atsc_tables.field_sync[pass->field]};
-  return atsc_channel_train_weak(&pass->filter, sync, 1.0f / average->noise,
-                                 &pass->training);
+  training->trained =
+      atsc_channel_train_weak(&training->filter, sync, 1.0f / average->noise,
+                              &training->channel, &pass->training);
+}
+
+// Keeps up the taps for a very weak signal. Returns whether it is one.
+static bool train_weak(FirstPass *pass) {
+  if (!atomic_load(&pass->receiver->stats.below_video_threshold)) {
+    reset_averaged_training(pass);
+    return false;
+  }
+  AveragedTraining *long_average = &pass->averaged_training[LONG_AVERAGE];
+  AveragedTraining *short_average = &pass->averaged_training[SHORT_AVERAGE];
+  train_from_average(pass, long_average, TRAINING_INTERVAL);
+  train_from_average(pass, short_average,
+                     pass->channel_is_dynamic ? FAST_TRAINING_INTERVAL
+                                              : TRAINING_INTERVAL);
+  if (!long_average->trained)
+    return false;
+  pass->channel_is_dynamic =
+      short_average->trained && short_average->mer > long_average->mer;
+  copy_taps(&pass->filter, pass->channel_is_dynamic ? &short_average->filter
+                                                    : &long_average->filter);
+  return true;
+}
+
+static bool detect_channel_change(const FirstPass *pass, float mer) {
+  return mer < RETRAIN_MER_DB ||
+         (mer < STRONG_MER_DB && mer < pass->trained_mer - RETRAIN_LOSS_DB);
 }
 
 static void acquire_sync(FirstPass *pass, int field) {
+  pass->channel.valid = false;
   if (!train(pass, field))
     return;
   pass->synced = true;
@@ -372,15 +450,17 @@ static void acquire_sync(FirstPass *pass, int field) {
   pass->sync_misses = 0;
   pass->processed = 0;
   pass->weak = false;
-  pass->weak_fields = 0;
-  memset(pass->averages, 0, sizeof pass->averages);
-  average_sync(pass);
+  for (int type = 0; type < AVERAGE_TYPES; type++)
+    memset(pass->averaged_training[type].averages, 0,
+           sizeof pass->averaged_training[type].averages);
+  reset_averaged_training(pass);
+  update_averages(pass);
   reset_trellises(pass);
   atomic_store(&pass->receiver->stats.field_locked, true);
 }
 
-static void miss_sync(FirstPass *pass, int most_misses) {
-  if (++pass->sync_misses >= most_misses)
+static void miss_sync(FirstPass *pass) {
+  if (++pass->sync_misses >= MOST_SYNC_MISSES)
     lose_sync(pass);
 }
 
@@ -396,25 +476,29 @@ static void check_field_sync(FirstPass *pass) {
   if (pass->segment != -1)
     return;
 
-  average_sync(pass);
+  measure_taps_mer(pass);
+  update_averages(pass);
   bool was_weak = pass->weak;
   pass->weak = train_weak(pass);
   if (pass->weak) {
     decide_field_sync(pass, pass->field);
     // Where a single one drowns in the noise, the average still tells.
-    const float *average = pass->averages[pass->field].i + SYNC_BEFORE;
-    if (found || correlate_sync(average) >= MIN_SYNC_CORRELATION)
+    const SyncAverage *average =
+        &pass->averaged_training[LONG_AVERAGE].averages[pass->field];
+    if (found ||
+        correlate_sync(average->i + SYNC_BEFORE) >= MIN_SYNC_CORRELATION)
       pass->sync_misses = 0;
     else
-      miss_sync(pass, MOST_WEAK_SYNC_MISSES);
+      miss_sync(pass);
     return;
   }
   if (was_weak) {
     reset_trellises(pass); // they have not run since the signal got weak
+    pass->channel.valid = false;
     train(pass, pass->field);
   }
 
-  float mer = field_sync_mer(pass, pass->field);
+  float mer = field_sync_mer(pass, &pass->filter, pass->field);
   bool strong = mer > STRONG_MER_DB - (pass->strong ? STRONG_MARGIN_DB : 0);
   if (pass->strong && !strong)
     pass->has_new_taps = true; // the later passes start from the present taps
@@ -432,15 +516,16 @@ static void check_field_sync(FirstPass *pass) {
     pass->training_fields = pass->last_training_fields;
     return;
   }
-  if (mer >= RETRAIN_MER_DB) {
-    pass->sync_misses = 0;
-    pass->retrain_wait = pass->fields_to_wait = 0;
-  } else if (found && retrain(pass, field)) {
+  if (found && mer < RETRAIN_MER_DB)
     pass->field = field;
+  // Train even if the field sync was not found: where the main path fades, the
+  // others are still there, and its position is known.
+  bool training_failed =
+      detect_channel_change(pass, mer) && !train(pass, pass->field);
+  if (mer >= RETRAIN_MER_DB || (found && !training_failed))
     pass->sync_misses = 0;
-  } else {
-    miss_sync(pass, MOST_SYNC_MISSES);
-  }
+  else
+    miss_sync(pass);
 }
 
 // --- Segment processing ---
@@ -732,6 +817,10 @@ AtscEqualizer *atsc_equalizer_create(AtscReceiver *receiver) {
       !atsc_queue_init(&equalizer->to_third_pass, 256, 16,
                        sizeof(DecidedSegment)) ||
       !atsc_filter_init(&equalizer->first.filter, 0) ||
+      !atsc_filter_init(
+          &equalizer->first.averaged_training[LONG_AVERAGE].filter, 0) ||
+      !atsc_filter_init(
+          &equalizer->first.averaged_training[SHORT_AVERAGE].filter, 0) ||
       !atsc_filter_init(&equalizer->second.filter, FUTURE_TAPS) ||
       !atsc_filter_init(&equalizer->third.filter, FUTURE_TAPS)) {
     atsc_equalizer_destroy(equalizer);
@@ -746,6 +835,8 @@ void atsc_equalizer_destroy(AtscEqualizer *equalizer) {
   atsc_queue_free(&equalizer->to_second_pass);
   atsc_queue_free(&equalizer->to_third_pass);
   atsc_filter_free(&equalizer->first.filter);
+  for (int type = 0; type < AVERAGE_TYPES; type++)
+    atsc_filter_free(&equalizer->first.averaged_training[type].filter);
   atsc_filter_free(&equalizer->second.filter);
   atsc_filter_free(&equalizer->third.filter);
   atsc_aligned_free(equalizer);

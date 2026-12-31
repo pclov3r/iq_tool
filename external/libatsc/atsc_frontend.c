@@ -63,6 +63,8 @@ enum {
   SEARCH_SEGMENTS = 16,  // before the first decision
   PULL_IN_SEGMENTS = 96, // for the timing loop to settle
   FAILED_CHECKS = 16,    // in a row before giving up
+  // A signal too weak for video gets longer, 0.5 s, as it may only have faded.
+  WEAK_FAILED_CHECKS = 808,
   SEARCH_AVERAGE = 8,
   AVERAGE = 16,
   // If the search takes longer than usual, the signal is very weak.
@@ -118,6 +120,7 @@ struct AtscFrontEnd {
   // segment sync
   SyncState sync_state;
   int segment_count, segment_position, symbols_to_skip, failed_checks;
+  bool sync_faded;        // the symbol clock runs on at its last speed
   bool weak;              // average everything for longer
   float timing_error_sum; // in symbols, over `timing_error_count` segments
   int timing_error_count;
@@ -224,6 +227,7 @@ static void lose_segment_sync(AtscFrontEnd *front_end) {
   front_end->sync_state = SYNC_SEARCH;
   front_end->segment_count = 0;
   front_end->failed_checks = 0;
+  front_end->sync_faded = false;
   front_end->restart = true;
   memset(front_end->segment_mean, 0, sizeof front_end->segment_mean);
   front_end->clock_error = 0;
@@ -262,7 +266,15 @@ static void locate_sync(const float *mean, float *peak, int *peak_offset,
   *rms = sqrtf(sum / SEGMENT_SYMBOLS);
 }
 
+static void set_weak_tracking(AtscFrontEnd *front_end, bool weak) {
+  front_end->weak = weak;
+  front_end->timing_error_sum = 0;
+  front_end->timing_error_count = 0;
+}
+
 static void track_timing(AtscFrontEnd *front_end) {
+  if (front_end->sync_faded)
+    return;
   const float *sync = front_end->segment_i;
   front_end->timing_error_sum +=
       (sync[2] + sync[3] - sync[0] - sync[1]) / TIMING_SLOPE; // symbols
@@ -332,9 +344,8 @@ static void finish_segment(AtscFrontEnd *front_end) {
   case SYNC_SEARCH:
     if (front_end->segment_count >= SEARCH_SEGMENTS &&
         peak > SYNC_ACQUIRE_RATIO * rms) {
-      front_end->weak = front_end->segment_count > USUAL_SEARCH_SEGMENTS;
-      front_end->timing_error_sum = 0;
-      front_end->timing_error_count = 0;
+      set_weak_tracking(front_end,
+                        front_end->segment_count > USUAL_SEARCH_SEGMENTS);
       front_end->sync_state = SYNC_PULL_IN;
       shift_boundary(front_end, peak_offset);
     } else if (front_end->segment_count >= LONGEST_SEARCH_SEGMENTS) {
@@ -365,10 +376,14 @@ static void finish_segment(AtscFrontEnd *front_end) {
     bool multipath_dominates = peak > MULTIPATH_RATIO * tracked;
     bool below_video_threshold =
         atomic_load(&front_end->receiver->stats.below_video_threshold);
+    front_end->sync_faded = below_video_threshold && !sync_detected;
     if (sync_detected && (below_video_threshold || !multipath_dominates)) {
       front_end->failed_checks = 0;
-    } else if (++front_end->failed_checks >= FAILED_CHECKS) {
+    } else if (++front_end->failed_checks >=
+               (below_video_threshold ? WEAK_FAILED_CHECKS : FAILED_CHECKS)) {
       lose_segment_sync(front_end);
+    } else if (front_end->failed_checks >= FAILED_CHECKS) {
+      set_weak_tracking(front_end, true); // it may still find the sync
     }
     break;
   }

@@ -172,9 +172,10 @@ typedef struct {
 
 // error correction -> station data: a packet that may hold some
 typedef struct {
-  bool intact;
+  enum { INTACT_PACKET, DAMAGED_PACKET, STATION_CHANGE } kind;
   uint8_t bytes[PACKET_DATA]; // of an intact one
-  // And of a damaged one, see atsc_psip_send_damaged()
+  // And of a damaged one, see atsc_psip_send_damaged(). With a change of
+  // station, the number of the first packet from there.
   int64_t number;
   int8_t bit_llrs[CODEWORD_BITS];
 } PsipPacket;
@@ -246,6 +247,8 @@ void atsc_psip_send(AtscReceiver *receiver, const uint8_t packet[PACKET_DATA]);
 // input they start again from 0.
 void atsc_psip_send_damaged(AtscReceiver *receiver, int64_t number,
                             const int8_t bit_llrs[CODEWORD_BITS]);
+// From this packet on, they come from another station.
+void atsc_psip_send_station_change(AtscReceiver *receiver, int64_t number);
 
 // --- Tables in the transport stream ---
 
