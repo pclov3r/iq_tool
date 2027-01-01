@@ -19,7 +19,6 @@
 #define ATSC_NAME_CHARS 7
 #define ATSC_LONG_NAME_CHARS 63
 #define ATSC_MAX_UTF8_BYTES 3 // of one character
-#define ATSC_AUDIO_SERVICE 3  // type of a channel without a picture
 
 typedef struct AtscReceiver AtscReceiver;
 
@@ -43,8 +42,8 @@ typedef enum {
 /// A channel as the viewer knows it, such as 8.1 KSBW. The names are in UTF-8.
 typedef struct {
   uint16_t major, minor;
-  uint8_t service_type; ///< Such as ATSC_AUDIO_SERVICE
-  bool hidden;          ///< Not meant for viewers, such as a test signal
+  bool audio_only; ///< Sound without a picture
+  bool hidden;     ///< Not meant for viewers, such as a test signal
   char name[ATSC_NAME_CHARS * ATSC_MAX_UTF8_BYTES + 1];
   /// Empty if the station sends none
   char long_name[ATSC_LONG_NAME_CHARS * ATSC_MAX_UTF8_BYTES + 1];

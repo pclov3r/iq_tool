@@ -43,6 +43,9 @@ enum {
   PROGRAM_TABLE_ID = 0, // program association table
   NO_STREAM_ID = -1,
 
+  STREAM_LIST_TAG = 0xa1, // descriptor with the streams of a channel
+  AUDIO_STREAM = 0x81,    // type of a stream in it
+
   STREAM_ID_START = SECTION_START + 3, // in the first packet of either table
   LAST_START = PACKET_DATA - 40, // of a payload that is not too short to tell
 
@@ -210,29 +213,61 @@ static void remove_final_spaces(char *name) {
     name[--length] = '\0';
 }
 
+// Finds the descriptor of a channel that has this tag. Returns its length, or 0
+// if there is none.
+static int find_descriptor(const uint8_t *channel, uint8_t tag,
+                           const uint8_t **descriptor) {
+  enum { TAG, LENGTH, HEADER_BYTES };
+  const uint8_t *next = channel + CHANNEL_BYTES;
+  int left = channel_length(channel) - CHANNEL_BYTES;
+  while (left >= HEADER_BYTES) {
+    const int length = HEADER_BYTES + next[LENGTH];
+    if (next[TAG] == tag) {
+      *descriptor = next;
+      return length < left ? length : left;
+    }
+    next += length;
+    left -= length;
+  }
+  return 0;
+}
+
+// Whether a channel has sound but no picture. Its stream list always has the
+// picture if there is one, while the service type may be television without it.
+static bool is_audio_only(const uint8_t *channel) {
+  enum { AUDIO_SERVICE = 0x03 };
+  if ((channel[27] & 0x3f) == AUDIO_SERVICE)
+    return true;
+  const uint8_t *list;
+  const int length = find_descriptor(channel, STREAM_LIST_TAG, &list);
+  if (length < STREAM_LIST_START + STREAM_BYTES)
+    return false;
+  for (int k = STREAM_LIST_START; k < length; k += STREAM_BYTES)
+    if (list[k] != AUDIO_STREAM)
+      return false;
+  return true;
+}
+
 // The long name of a channel, if it has one: in the first language it comes in,
 // and only if it is not compressed or in a format of one country.
 static void read_long_name(const uint8_t *channel, char *name) {
   enum { LONG_NAME_TAG = 0xa0 };
   // Bytes of the descriptor with the name
-  enum { TAG, LENGTH, COMPRESSION = 7, MODE, TEXT_LENGTH, TEXT };
+  enum { COMPRESSION = 7, MODE, TEXT_LENGTH, TEXT };
   // The mode: the high byte that all characters share, or UTF-16
   enum { LAST_HIGH_BYTE = 0x33, UTF_16 = 0x3f };
-  const uint8_t *descriptor = channel + CHANNEL_BYTES;
-  int left = channel_length(channel) - CHANNEL_BYTES;
-  while (left >= TEXT && descriptor[TAG] != LONG_NAME_TAG) {
-    left -= 2 + descriptor[LENGTH];
-    descriptor += 2 + descriptor[LENGTH];
-  }
-  if (left < TEXT || descriptor[COMPRESSION] != 0)
+  const uint8_t *descriptor;
+  const int descriptor_length =
+      find_descriptor(channel, LONG_NAME_TAG, &descriptor);
+  if (descriptor_length < TEXT || descriptor[COMPRESSION] != 0)
     return;
   const unsigned mode = descriptor[MODE];
   const bool is_utf16 = mode == UTF_16;
   if (mode > LAST_HIGH_BYTE && !is_utf16)
     return;
   int length = descriptor[TEXT_LENGTH];
-  if (length > left - TEXT)
-    length = left - TEXT;
+  if (length > descriptor_length - TEXT)
+    length = descriptor_length - TEXT;
   int characters = is_utf16 ? length / 2 : length;
   if (characters > ATSC_LONG_NAME_CHARS)
     characters = ATSC_LONG_NAME_CHARS;
@@ -256,7 +291,6 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
     AtscChannel channel = {
         .major = (uint16_t)((entry[14] & 0x0f) << 6 | entry[15] >> 2),
         .minor = (uint16_t)((entry[15] & 0x03) << 8 | entry[16]),
-        .service_type = entry[27] & 0x3f,
         .hidden = entry[26] & 0x10};
     char *next = channel.name;
     for (int k = 0; k < ATSC_NAME_CHARS; k++) { // UTF-16, padded with zeros
@@ -267,8 +301,10 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
     }
     remove_final_spaces(channel.name); // some stations pad with those
     int length = channel_length(entry);
-    if (offset + length <= bytes)
+    if (offset + length <= bytes) {
       read_long_name(entry, channel.long_name);
+      channel.audio_only = is_audio_only(entry);
+    }
     station.channels[station.channel_count++] = channel;
     station.missing_channels--;
     offset += length;
@@ -354,9 +390,9 @@ static const CommonByte NEXT_PART_START[PACKET_HEADER] = {
 static const CommonByte COMMON_PICTURE[] = {{0x02, 0xe6}, {0xe0, 0xf0},
                                             {0, 0},       {0x00, 0x90},
                                             {0x00, 0x90}, {0x00, 0x90}};
-static const CommonByte COMMON_SOUND[] = {{0x81, 0xff}, {0xe0, 0xf0},
-                                          {0, 0},       {0x60, 0xe0},
-                                          {0x60, 0xe0}, {0x60, 0xe0}};
+static const CommonByte COMMON_SOUND[] = {
+    {AUDIO_STREAM, 0xff}, {0xe0, 0xf0}, {0, 0},
+    {0x60, 0xe0},         {0x60, 0xe0}, {0x60, 0xe0}};
 const CommonByte atsc_program_table_start[PROGRAM_LIST_START] = {
     {0x40, 0xdf}, {0x00, 0xff}, {0x10, 0xf0}, {0x00, 0xff}, // packet, pointer
     {0x00, 0xff}, {0xb0, 0xfc}, {0, 0},                     // table, length
@@ -370,7 +406,7 @@ static const CommonByte COMMON_PROGRAM[PROGRAM_BYTES] = {
 
 int atsc_common_streams(int streams, CommonByte bytes[MOST_STREAM_LIST]) {
   const uint8_t list_bytes = (uint8_t)(3 + streams * STREAM_BYTES);
-  const CommonByte start[STREAM_LIST_START] = {{0xa1, 0xff},
+  const CommonByte start[STREAM_LIST_START] = {{STREAM_LIST_TAG, 0xff},
                                                {list_bytes, 0xff},
                                                {0xe0, 0xf0},
                                                {0, 0},
@@ -946,12 +982,12 @@ static void publish_station(AtscReceiver *receiver) {
   pthread_mutex_unlock(&receiver->station_lock);
 }
 
-// The long name of a channel comes last, so it may still be missing.
+// The descriptors of a channel come last, so they may still be missing.
 static bool is_same_channel(const AtscChannel *channel,
                             const AtscChannel *published) {
   return channel->major == published->major &&
          channel->minor == published->minor &&
-         channel->service_type == published->service_type &&
+         (!channel->audio_only || published->audio_only) &&
          channel->hidden == published->hidden &&
          strcmp(channel->name, published->name) == 0 &&
          (!channel->long_name[0] ||
