@@ -141,14 +141,16 @@ static void show_station(AtscOutputContext *data, const AtscStation *station) {
            station->transport_stream_id, station->transport_stream_id);
   for (int index = 0; index < station->channel_count; index++) {
     const AtscChannel *channel = &station->channels[index];
-    const char *marker =
+    const char *audio_marker =
         channel->service_type == ATSC_AUDIO_SERVICE ? " (AUDIO ONLY)" : "";
+    const char *hidden_marker = channel->hidden ? " (HIDDEN)" : "";
     if (channel->long_name[0])
-      log_info("ATSC: Channel %d.%d: %s (%s)%s", channel->major, channel->minor,
-               channel->name, channel->long_name, marker);
+      log_info("ATSC: Channel %d.%d: %s (%s)%s%s", channel->major,
+               channel->minor, channel->name, channel->long_name, audio_marker,
+               hidden_marker);
     else
-      log_info("ATSC: Channel %d.%d: %s%s", channel->major, channel->minor,
-               channel->name, marker);
+      log_info("ATSC: Channel %d.%d: %s%s%s", channel->major, channel->minor,
+               channel->name, audio_marker, hidden_marker);
   }
   for (int index = 0; index < station->missing_channels; index++)
     log_info("ATSC: Channel ?.?: unknown");

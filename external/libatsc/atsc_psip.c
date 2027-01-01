@@ -256,7 +256,8 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
     AtscChannel channel = {
         .major = (uint16_t)((entry[14] & 0x0f) << 6 | entry[15] >> 2),
         .minor = (uint16_t)((entry[15] & 0x03) << 8 | entry[16]),
-        .service_type = entry[27] & 0x3f};
+        .service_type = entry[27] & 0x3f,
+        .hidden = entry[26] & 0x10};
     char *next = channel.name;
     for (int k = 0; k < ATSC_NAME_CHARS; k++) { // UTF-16, padded with zeros
       const unsigned character = read_utf16(entry + 2 * k);
@@ -268,9 +269,7 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
     int length = channel_length(entry);
     if (offset + length <= bytes)
       read_long_name(entry, channel.long_name);
-    bool hidden = entry[26] & 0x10;
-    if (!hidden)
-      station.channels[station.channel_count++] = channel;
+    station.channels[station.channel_count++] = channel;
     station.missing_channels--;
     offset += length;
   }
@@ -953,6 +952,7 @@ static bool is_same_channel(const AtscChannel *channel,
   return channel->major == published->major &&
          channel->minor == published->minor &&
          channel->service_type == published->service_type &&
+         channel->hidden == published->hidden &&
          strcmp(channel->name, published->name) == 0 &&
          (!channel->long_name[0] ||
           strcmp(channel->long_name, published->long_name) == 0);
