@@ -44,6 +44,9 @@
 // --- Default Configuration ---
 #define SDRPLAY_TARGET_VERSION 3.15f
 
+// The SDRplay headers have no constant for the RSP1.
+#define RSP1_NUM_LNA_STATES 4
+
 #if defined(_WIN32)
 #include <shlwapi.h> // For PathAppendW
 #endif
@@ -368,45 +371,53 @@ static const char *get_sdrplay_device_name(uint8_t hwVer) {
 static int get_num_lna_states(uint8_t hwVer, double rfFreqHz,
                               bool isHizPortActive) {
   double rfFreqMHz = rfFreqHz / 1e6;
+  // The counts are from the SDRplay headers, the frequency bands from the gain
+  // reduction tables in chapter 5 of the SDRplay API specification. A frequency
+  // on a band edge belongs to the upper band.
   switch (hwVer) {
   case SDRPLAY_RSP1_ID:
-    return 4;
+    return RSP1_NUM_LNA_STATES;
   case SDRPLAY_RSP1A_ID:
-  case SDRPLAY_RSP1B_ID:
-    if (rfFreqMHz <= 60.0)
-      return 7;
-    if (rfFreqMHz <= 1000.0)
-      return 10;
-    return 9;
+    if (rfFreqMHz < 60.0)
+      return RSPIA_NUM_LNA_STATES_AM;
+    if (rfFreqMHz < 1000.0)
+      return RSPIA_NUM_LNA_STATES;
+    return RSPIA_NUM_LNA_STATES_LBAND;
+  case SDRPLAY_RSP1B_ID: // As the RSP1A, but its AM band ends at 50 MHz
+    if (rfFreqMHz < 50.0)
+      return RSPIA_NUM_LNA_STATES_AM;
+    if (rfFreqMHz < 1000.0)
+      return RSPIA_NUM_LNA_STATES;
+    return RSPIA_NUM_LNA_STATES_LBAND;
   case SDRPLAY_RSP2_ID:
-    if (isHizPortActive && rfFreqMHz <= 60.0)
-      return 5;
-    if (rfFreqMHz <= 420.0)
-      return 9;
-    return 6;
+    if (isHizPortActive && rfFreqMHz < 60.0)
+      return RSPII_NUM_LNA_STATES_AMPORT;
+    if (rfFreqMHz < 420.0)
+      return RSPII_NUM_LNA_STATES;
+    return RSPII_NUM_LNA_STATES_420MHZ;
   case SDRPLAY_RSPduo_ID:
-    if (isHizPortActive && rfFreqMHz <= 60.0)
-      return 5;
-    if (rfFreqMHz <= 60.0)
-      return 7;
-    if (rfFreqMHz <= 1000.0)
-      return 10;
-    return 9;
+    if (isHizPortActive && rfFreqMHz < 60.0)
+      return RSPDUO_NUM_LNA_STATES_AMPORT;
+    if (rfFreqMHz < 60.0)
+      return RSPDUO_NUM_LNA_STATES_AM;
+    if (rfFreqMHz < 1000.0)
+      return RSPDUO_NUM_LNA_STATES;
+    return RSPDUO_NUM_LNA_STATES_LBAND;
   case SDRPLAY_RSPdx_ID:
   case SDRPLAY_RSPdxR2_ID:
-    if (rfFreqMHz <= 12.0)
-      return 14;
-    if (rfFreqMHz <= 50.0)
-      return 14;
-    if (rfFreqMHz <= 60.0)
-      return 28;
-    if (rfFreqMHz <= 250.0)
-      return 27;
-    if (rfFreqMHz <= 420.0)
-      return 27;
-    if (rfFreqMHz <= 1000.0)
-      return 21;
-    return 19;
+    if (rfFreqMHz < 12.0)
+      return RSPDX_NUM_LNA_STATES_AMPORT2_0_12;
+    if (rfFreqMHz < 50.0)
+      return RSPDX_NUM_LNA_STATES_AMPORT2_12_50;
+    if (rfFreqMHz < 60.0)
+      return RSPDX_NUM_LNA_STATES_AMPORT2_50_60;
+    if (rfFreqMHz < 250.0)
+      return RSPDX_NUM_LNA_STATES_VHF_BAND3;
+    if (rfFreqMHz < 420.0)
+      return RSPDX_NUM_LNA_STATES;
+    if (rfFreqMHz < 1000.0)
+      return RSPDX_NUM_LNA_STATES_420MHZ;
+    return RSPDX_NUM_LNA_STATES_LBAND;
   default:
     log_warn("get_num_lna_states: Unknown device hwVer %d. Returning a default "
              "safe value.",
@@ -695,6 +706,9 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
     log_fatal("Failed to select SDRplay device %d: %s",
               s_sdrplay_config.device_index,
               sdrplay_api_GetErrorString(api_error));
+    if (!private_data->sdr_device->valid)
+      log_error("The device is not ready to use yet. Wait a few seconds and try "
+                "again, or reconnect it.");
     private_data->sdr_device = NULL;
     goto cleanup;
   }
