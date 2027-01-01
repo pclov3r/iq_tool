@@ -454,7 +454,7 @@ This section provides a high-level overview of the tool's internal design for th
 
 #### The Data Flow Pipeline
 
-`iq_tool` processes data through a pipeline of concurrent, decoupled stages. Each major task runs in its own dedicated thread, using thread-safe lock-free ring buffers and queues to hand off data from one stage to the next. To maximize throughput and minimize latency, the pipeline utilizes a pre-allocated memory arena of `SampleChunk` structures, allowing for high-speed data flow without the overhead of dynamic memory allocation.
+`iq_tool` processes data through a pipeline of concurrent, decoupled stages. Each major task runs in its own dedicated thread, using lock-free ring buffers and thread-safe queues to hand off data from one stage to the next. To maximize throughput and minimize latency, the pipeline utilizes a pre-allocated memory arena of `SampleChunk` structures, allowing for high-speed data flow without the overhead of dynamic memory allocation.
 
 The sequence of threads and their responsibilities are as follows:
 
@@ -468,12 +468,12 @@ The sequence of threads and their responsibilities are as follows:
     Once a `SampleChunk` is filled, the Chunker thread pushes it into the DSP queue (`chunker_output_queue`).
 
 3.  **Dynamic DSP Thread(s):**
-    The core mathematical engine. Rather than a hardcoded pipeline, `iq_tool` uses a Dynamic DSP Process Chain. During initialization, the orchestrator evaluates the user's config and constructs an array of active `DspModuleInterface` blocks (e.g. AGC, DC Block, Resampler, Filter). The DSP thread rapidly passes the `SampleChunk` through this chain. Disabled modules are physically excluded from the chain, resulting in zero-overhead routing.
+    The core mathematical engine. Rather than a hardcoded pipeline, `iq_tool` uses a Dynamic DSP Process Chain. During initialization, the orchestrator evaluates the user's config and constructs an array of active `DspModuleInterface` blocks (e.g. AGC, DC Block, Resampler, Filter). Each active block runs in a thread of its own and passes the `SampleChunk` on to the next one through a queue. Disabled modules are physically excluded from the chain, resulting in zero-overhead routing.
 
 4.  **Output Thread:**
     The final stage in the pipeline. It dequeues formatted buffers from `output_queue` and delivers them to the destination.
     *   **Synchronous Output (File/Stdout):** It manages backpressure; if the destination is slow, the output thread will block the pipeline to ensure no data is lost.
-    *   **ATSC Output:** It hands samples to the receiver in `external/libatsc`, which runs five threads of its own (synchronization and removal of narrow interference, three equalizer passes, trellis decoder/error correction) and writes the transport stream. Where the signal is too weak to decode, it adds up the damaged copies of the channel list, which stations repeat about three times a second, until the names can be read.
+    *   **ATSC Output:** It hands samples to the receiver in `external/libatsc`, which runs six threads of its own (synchronization and removal of narrow interference, three equalizer passes, trellis decoder/error correction, channel list reader) and writes the transport stream. Where the signal is too weak to decode, it adds up the damaged copies of the channel list, which stations repeat about three times a second, until the names can be read.
     *   **Real-time Output (Audio/Live):** For demodulator and audio modules (AM, NFM, WFM, NOAAWX, NRSC5), the output thread interacts with the OS sound driver or decoders. If the pipeline runs faster than real-time, the output thread manages timing to synchronize playback.
 
 #### The Modular System
@@ -489,8 +489,8 @@ The tool features a fully modular architecture designed to support additional da
 *   **Adding a New Module:**
     1.  **Create the Source File:** Add a `.c` file to the appropriate directory (`src/input/`, `src/dsp/`, `src/output/`).
     2.  **Implement the Interface:** Fulfill the required function pointers in the matching `*ModuleInterface` struct (e.g., `InputModuleInterface`).
-    3.  **Define CLI Options:** Define any unique command-line flags within a `static const struct argparse_option` array and expose it via the `get_cli_options` interface method.
-    4.  **Register the Module:** Use the `__attribute__((constructor))` compiler directive to dynamically register the module API with the registry during program initialization (e.g., via `module_register_input()`).
+    3.  **Define CLI Options:** Define any unique command-line flags within a `static const struct argparse_option` array and expose it via the `get_cli_options` member of the `Module` struct.
+    4.  **Register the Module:** Use the `__attribute__((constructor))` compiler directive to dynamically register the module API with the registry during program initialization (via `module_registry_add()`).
     5.  **Update the Build System:** Append the source file to `CMakeLists.txt` using the `register_module` macro to handle optional dependencies and linking.
 
 ### Acknowledgements
@@ -498,6 +498,8 @@ The tool features a fully modular architecture designed to support additional da
 A massive thank you to Benjamin of **[HydraSDR](https://hydrasdr.com/)** for generously providing a HydraSDR unit.
 
 Thank you to the **[GNU Radio](https://github.com/gnuradio/gnuradio)** project: its ATSC receiver was the reference for the one here, which also uses a Reed-Solomon decoder derived from Phil Karn's libfec and a logarithm adapted from **[FreeBSD](https://www.freebsd.org/)**.
+
+Thank you to Oona Räisänen for **[Redsea](https://github.com/windytan/redsea)**: the RDS/RBDS decoder here is based on it.
 
 ### Contributing
 
