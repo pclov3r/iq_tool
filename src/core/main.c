@@ -64,6 +64,7 @@ static void close_output_module(AppConfig *config, AppContext *app);
 
 int main(int argc, char *argv[]) {
   setlocale(LC_NUMERIC, "C");
+  platform_use_utf8_console();
 
   int exit_status = EXIT_FAILURE;
   AppContext app;

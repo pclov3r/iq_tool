@@ -213,6 +213,12 @@ bool platform_is_fd_valid(int fd);
 void platform_write_stderr(const char *buffer, size_t len);
 
 /**
+ * @brief Makes the Windows console show UTF-8 text until the program ends.
+ * Other systems already do.
+ */
+void platform_use_utf8_console(void);
+
+/**
  * @brief Opens a file for reading text or binary data.
  *
  * Automatically handles UTF-8 path conversion across Windows and POSIX.

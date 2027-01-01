@@ -242,6 +242,22 @@ void platform_write_stderr(const char *buffer, size_t len) {
 #endif
 }
 
+#ifdef _WIN32
+static UINT s_original_console_code_page = 0;
+
+static void restore_console_code_page(void) {
+  SetConsoleOutputCP(s_original_console_code_page);
+}
+#endif
+
+void platform_use_utf8_console(void) {
+#ifdef _WIN32
+  s_original_console_code_page = GetConsoleOutputCP(); // 0 without a console
+  if (s_original_console_code_page != 0 && SetConsoleOutputCP(CP_UTF8))
+    atexit(restore_console_code_page);
+#endif
+}
+
 // Opens a UTF-8 path (_wfopen on Windows, fopen elsewhere).
 static FILE *platform_fopen(const char *path, const char *mode) {
   if (!path || !mode)

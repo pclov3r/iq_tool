@@ -174,38 +174,73 @@ static int channel_count(const uint8_t *section) {
   return section[SECTION_HEADER - 1];
 }
 
-static char printable(unsigned character) {
-  return character >= ' ' && character <= '~' ? (char)character : '?';
+static unsigned read_utf16(const uint8_t *bytes) {
+  return (unsigned)bytes[0] << 8 | bytes[1];
 }
 
-static void remove_final_spaces(char name[ATSC_NAME_CHARS + 1]) {
-  size_t length = strnlen(name, ATSC_NAME_CHARS);
+// Surrogates are the halves of a character that needs more than 16 bits, such
+// as an emoji.
+static bool is_printable(unsigned character) {
+  const bool control =
+      character < 0x20 || (character >= 0x7f && character < 0xa0);
+  const bool surrogate = character >= 0xd800 && character < 0xe000;
+  return !control && !surrogate;
+}
+
+// Writes a UTF-16 character as UTF-8. Returns where the next one goes.
+static char *write_character(char *text, unsigned character) {
+  if (!is_printable(character))
+    character = '?';
+  if (character < 0x80) {
+    *text++ = (char)character;
+  } else if (character < 0x800) {
+    *text++ = (char)(0xc0 | character >> 6);
+    *text++ = (char)(0x80 | (character & 0x3f));
+  } else {
+    *text++ = (char)(0xe0 | character >> 12);
+    *text++ = (char)(0x80 | (character >> 6 & 0x3f));
+    *text++ = (char)(0x80 | (character & 0x3f));
+  }
+  return text;
+}
+
+static void remove_final_spaces(char *name) {
+  size_t length = strlen(name);
   while (length > 0 && name[length - 1] == ' ')
     name[--length] = '\0';
 }
 
 // The long name of a channel, if it has one: in the first language it comes in,
-// and only if it is not compressed.
-static void read_long_name(const uint8_t *channel,
-                           char name[ATSC_LONG_NAME_CHARS + 1]) {
+// and only if it is not compressed or in a format of one country.
+static void read_long_name(const uint8_t *channel, char *name) {
   enum { LONG_NAME_TAG = 0xa0 };
   // Bytes of the descriptor with the name
-  enum { TAG, LENGTH, COMPRESSION = 7, ALPHABET, TEXT_LENGTH, TEXT };
+  enum { TAG, LENGTH, COMPRESSION = 7, MODE, TEXT_LENGTH, TEXT };
+  // The mode: the high byte that all characters share, or UTF-16
+  enum { LAST_HIGH_BYTE = 0x33, UTF_16 = 0x3f };
   const uint8_t *descriptor = channel + CHANNEL_BYTES;
   int left = channel_length(channel) - CHANNEL_BYTES;
   while (left >= TEXT && descriptor[TAG] != LONG_NAME_TAG) {
     left -= 2 + descriptor[LENGTH];
     descriptor += 2 + descriptor[LENGTH];
   }
-  if (left < TEXT || descriptor[COMPRESSION] != 0 || descriptor[ALPHABET] != 0)
+  if (left < TEXT || descriptor[COMPRESSION] != 0)
+    return;
+  const unsigned mode = descriptor[MODE];
+  const bool is_utf16 = mode == UTF_16;
+  if (mode > LAST_HIGH_BYTE && !is_utf16)
     return;
   int length = descriptor[TEXT_LENGTH];
   if (length > left - TEXT)
     length = left - TEXT;
-  if (length > ATSC_LONG_NAME_CHARS)
-    length = ATSC_LONG_NAME_CHARS;
-  for (int k = 0; k < length; k++)
-    name[k] = printable(descriptor[TEXT + k]);
+  int characters = is_utf16 ? length / 2 : length;
+  if (characters > ATSC_LONG_NAME_CHARS)
+    characters = ATSC_LONG_NAME_CHARS;
+  const uint8_t *text = descriptor + TEXT;
+  char *next = name;
+  for (int k = 0; k < characters; k++)
+    next = write_character(next, is_utf16 ? read_utf16(text + 2 * k)
+                                          : mode << 8 | text[k]);
 }
 
 // Reads channels until the end of the section, or of what there is of it.
@@ -221,9 +256,12 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
     AtscChannel channel = {
         .major = (uint16_t)((entry[14] & 0x0f) << 6 | entry[15] >> 2),
         .minor = (uint16_t)((entry[15] & 0x03) << 8 | entry[16])};
+    char *next = channel.name;
     for (int k = 0; k < ATSC_NAME_CHARS; k++) { // UTF-16, padded with zeros
-      unsigned character = (unsigned)entry[2 * k] << 8 | entry[2 * k + 1];
-      channel.name[k] = character == 0 ? '\0' : printable(character);
+      const unsigned character = read_utf16(entry + 2 * k);
+      if (character == 0)
+        break;
+      next = write_character(next, character);
     }
     remove_final_spaces(channel.name); // some stations pad with those
     int length = channel_length(entry);

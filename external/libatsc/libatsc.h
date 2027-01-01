@@ -18,6 +18,7 @@
 #define ATSC_MAX_CHANNELS 32
 #define ATSC_NAME_CHARS 7
 #define ATSC_LONG_NAME_CHARS 63
+#define ATSC_MAX_UTF8_BYTES 3 // of one character
 
 typedef struct AtscReceiver AtscReceiver;
 
@@ -38,11 +39,12 @@ typedef enum {
   ATSC_STATE_LOCKED
 } AtscState;
 
-/// A channel as the viewer knows it, such as 8.1 KSBW.
+/// A channel as the viewer knows it, such as 8.1 KSBW. The names are in UTF-8.
 typedef struct {
   uint16_t major, minor;
-  char name[ATSC_NAME_CHARS + 1];
-  char long_name[ATSC_LONG_NAME_CHARS + 1]; ///< Empty if the station sends none
+  char name[ATSC_NAME_CHARS * ATSC_MAX_UTF8_BYTES + 1];
+  /// Empty if the station sends none
+  char long_name[ATSC_LONG_NAME_CHARS * ATSC_MAX_UTF8_BYTES + 1];
 } AtscChannel;
 
 /// What the station says about itself. All zeros at first; on a weak signal the
