@@ -207,12 +207,6 @@ static char *write_character(char *text, unsigned character) {
   return text;
 }
 
-static void remove_final_spaces(char *name) {
-  size_t length = strlen(name);
-  while (length > 0 && name[length - 1] == ' ')
-    name[--length] = '\0';
-}
-
 // Finds the descriptor of a channel that has this tag. Returns its length, or 0
 // if there is none.
 static int find_descriptor(const uint8_t *channel, uint8_t tag,
@@ -299,7 +293,9 @@ static AtscStation read_station(const uint8_t *section, int bytes) {
         break;
       next = write_character(next, character);
     }
-    remove_final_spaces(channel.name); // some stations pad with those
+    // Some stations pad with spaces
+    while (next > channel.name && next[-1] == ' ')
+      *--next = '\0';
     int length = channel_length(entry);
     if (offset + length <= bytes) {
       read_long_name(entry, channel.long_name);
