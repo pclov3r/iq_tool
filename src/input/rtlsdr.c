@@ -47,6 +47,8 @@ typedef struct {
   char manufact[256];
   char product[256];
   char serial[256];
+  int ppm_correction; // In use on the device, 0 if none
+  bool ppm_from_serial;
   atomic_int state;
 } RtlSdrContext;
 
@@ -285,7 +287,6 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   }
 
   int resolved_ppm = 0;
-  bool ppm_from_serial = false;
 
   if (s_rtlsdr_config.ppm_provided) {
     resolved_ppm = s_rtlsdr_config.ppm;
@@ -293,7 +294,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
              resolved_ppm);
   } else {
     if (rtlsdr_ppm_from_serial(private_data->serial, &resolved_ppm)) {
-      ppm_from_serial = true;
+      private_data->ppm_from_serial = true;
       log_info("RTL-SDR: Auto-detected PPM correction from serial: %d",
                resolved_ppm);
     }
@@ -302,7 +303,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   if (resolved_ppm != 0) {
     result = rtlsdr_set_freq_correction(private_data->dev, resolved_ppm);
     if (result < 0) {
-      if (ppm_from_serial) {
+      if (private_data->ppm_from_serial) {
         log_warn("RTL-SDR: Failed to set automatic PPM correction from serial "
                  "(%d), error %d.",
                  resolved_ppm, result);
@@ -310,8 +311,10 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
         log_warn("RTL-SDR: Failed to set manual PPM correction (%d), error %d.",
                  resolved_ppm, result);
       }
+      resolved_ppm = 0;
     }
   }
+  private_data->ppm_correction = resolved_ppm;
 
   if (config->sdr_general.bias_t_enable) {
     result = rtlsdr_set_bias_tee(private_data->dev, 1);
@@ -322,8 +325,11 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   }
 
   if (s_rtlsdr_config.direct_sampling_provided) {
-    rtlsdr_set_direct_sampling(private_data->dev,
-                               s_rtlsdr_config.direct_sampling_mode);
+    result = rtlsdr_set_direct_sampling(private_data->dev,
+                                        s_rtlsdr_config.direct_sampling_mode);
+    if (result < 0) {
+      log_warn("RTL-SDR: Failed to enable direct sampling (error %d).", result);
+    }
   }
 
   result = rtlsdr_reset_buffer(private_data->dev);
@@ -436,8 +442,12 @@ static void input_rtlsdr_get_summary_info(const ModuleContext *context,
   utility_add_summary_item(info, "Bias-T", "%s",
                            config->sdr_general.bias_t_enable ? "Enabled"
                                                              : "Disabled");
-  if (s_rtlsdr_config.ppm_provided) {
-    utility_add_summary_item(info, "PPM Correction", "%d", s_rtlsdr_config.ppm);
+  if (s_rtlsdr_config.ppm_provided || private_data->ppm_correction != 0) {
+    utility_add_summary_item(info, "PPM Correction", "%d%s",
+                             private_data->ppm_correction,
+                             private_data->ppm_from_serial
+                                 ? " (From Serial Number)"
+                                 : "");
   }
 }
 

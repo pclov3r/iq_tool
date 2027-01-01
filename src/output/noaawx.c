@@ -44,6 +44,10 @@ static int SAME_ALERT_REPEAT_DELAY_SEC =
     10; // Delay between extra prints in seconds
 
 
+// Stands for a character that was received as 0, which would end the string. The
+// voting ignores the top bit, so it still counts as the seven zero bits received.
+#define SAME_ZERO_CHARACTER 0x80
+
 // --- Context ---
 typedef struct {
   // ProcessChain
@@ -4238,7 +4242,8 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
                   // Maintain character alignment within this burst
                   if (decoder->same_msg_length <
                       (int)sizeof(decoder->same_msg) - 1) {
-                    decoder->same_msg[decoder->same_msg_length++] = (char)byte;
+                    decoder->same_msg[decoder->same_msg_length++] =
+                        (char)(byte != 0 ? byte : SAME_ZERO_CHARACTER);
                     decoder->same_msg[decoder->same_msg_length] = '\0';
                   }
                 }

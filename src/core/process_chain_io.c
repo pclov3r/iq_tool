@@ -20,6 +20,17 @@
 #include <stdatomic.h>
 #include <string.h>
 
+// Samples lost to a full input ring buffer that the user was not told of yet
+static _Atomic size_t s_unreported_dropped_samples = 0;
+
+static void report_dropped_samples(void) {
+  size_t dropped_samples = atomic_exchange_explicit(
+      &s_unreported_dropped_samples, 0, memory_order_relaxed);
+  if (dropped_samples > 0) {
+    log_warn("Input buffer overrun! Dropped %zu samples.", dropped_samples);
+  }
+}
+
 // --- ProcessChain Thread Function Implementations (Private to this module) ---
 // Universal Ingest Callback
 static bool process_chain_queue_samples(void *context, const void *data,
@@ -45,9 +56,8 @@ static bool process_chain_queue_samples(void *context, const void *data,
     return false;
   } else if (write_result == PACKET_WRITE_DROPPED) {
     static _Atomic int64_t last_drop_log_ms = 0;
-    static _Atomic size_t accumulated_drops = 0;
 
-    atomic_fetch_add_explicit(&accumulated_drops, num_samples,
+    atomic_fetch_add_explicit(&s_unreported_dropped_samples, num_samples,
                               memory_order_relaxed);
     int64_t now_ms = (int64_t)(platform_get_time() * 1000.0);
     int64_t interval_ms = (int64_t)(CONSOLE_UPDATE_INTERVAL_SEC * 1000.0);
@@ -58,11 +68,7 @@ static bool process_chain_queue_samples(void *context, const void *data,
         atomic_compare_exchange_strong_explicit(
             &last_drop_log_ms, &prev_ms, now_ms, memory_order_acq_rel,
             memory_order_relaxed)) {
-      size_t drops = atomic_exchange_explicit(&accumulated_drops, 0,
-                                              memory_order_relaxed);
-      if (drops > 0) {
-        log_warn("Input buffer overrun! Dropped %zu samples.", drops);
-      }
+      report_dropped_samples();
     }
     return false;
   }
@@ -75,6 +81,7 @@ void *process_chain_thread_input(void *arg) {
 
   app->module.input_api->push_samples_to_queue(
       &context, process_chain_queue_samples, app);
+  report_dropped_samples();
 
   if (app->process_chain.input_ring_buffer) {
     ring_buffer_drain(app->process_chain.input_ring_buffer);

@@ -429,6 +429,8 @@ static void print_configuration_summary(const AppConfig *config,
                                config->rf_freq_hz);
     }
   }
+  utility_add_summary_item(&input_info, "Input Gain", "%.5f",
+                           config->dsp.input_gain);
   utility_add_summary_item(&input_info, "I/Q Correction", "%s",
                            config->dsp.iq_correction.enable ? "Enabled"
                                                             : "Disabled");
@@ -456,8 +458,6 @@ static void print_configuration_summary(const AppConfig *config,
                              app->dsp.process_chain_sample_rate_hz);
   }
 
-  utility_add_summary_item(&output_info, "Input Gain", "%.5f",
-                           config->dsp.input_gain);
   if (config->dsp.output_gain != 1.0f)
     utility_add_summary_item(&output_info, "Output Gain", "%.5f",
                              config->dsp.output_gain);
@@ -478,7 +478,8 @@ static void print_configuration_summary(const AppConfig *config,
                                app->dsp.process_chain_agc.target_level);
     } else {
       utility_add_summary_item(&output_info, agc_label,
-                               "Enabled (Target: -18.0 dBFS)");
+                               "Enabled (Target: %.1f dBFS)",
+                               AGC_DEFAULT_TARGET_DBFS);
     }
   } else {
     utility_add_summary_item(&output_info, agc_label, "Disabled");
@@ -558,7 +559,7 @@ static void print_final_summary(const AppConfig *config, const AppContext *app,
     avg_write_speed_mbps =
         (double)atomic_load_explicit(&app->stats.final_output_size_bytes,
                                      memory_order_relaxed) /
-        (1024.0 * 1024.0) / duration_secs;
+        BYTES_PER_MEGABYTE / duration_secs;
   }
 
   StreamState stream_state = (StreamState)atomic_load_explicit(
@@ -678,7 +679,7 @@ static void application_progress_callback(
               : 0;
       double time_delta = current_time - last_progress_log_time;
       if (time_delta > 0) {
-        rate_mb_per_sec = (double)bytes_delta / (1024.0 * 1024.0) / time_delta;
+        rate_mb_per_sec = (double)bytes_delta / BYTES_PER_MEGABYTE / time_delta;
       }
     }
 

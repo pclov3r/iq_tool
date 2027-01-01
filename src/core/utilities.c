@@ -26,7 +26,7 @@ const char *utility_format_size(long long size_bytes, char *buffer,
   }
   double size_d = (double)size_bytes;
   const long long kilo = 1000;
-  const long long mega = 1000 * 1000;
+  const long long mega = (long long)BYTES_PER_MEGABYTE;
   const long long giga = 1000 * 1000 * 1000;
   if (size_bytes < kilo) {
     snprintf(buffer, buffer_size, "%lld B", size_bytes);

@@ -23,6 +23,9 @@
 // throttles to the console.
 #define CONSOLE_UPDATE_INTERVAL_SEC 1.0
 
+// The megabyte in which sizes and write speeds are shown to the user.
+#define BYTES_PER_MEGABYTE 1000000.0
+
 // =============================================================================
 // == Tier 2: Core Memory & ProcessChain Architecture
 // =============================================================================
@@ -173,6 +176,10 @@
 // == Tier 3: DSP Algorithm Quality & Tuning
 // =============================================================================
 
+// The level that the AGC holds without a target from the user. -18 dBFS leaves
+// 18 dB linear headroom for high-PAPR signals (OFDM / HD Radio).
+#define AGC_DEFAULT_TARGET_DBFS -18.0f
+
 // Defines the default sharpness of user-defined FIR filters.
 #define DEFAULT_FILTER_TRANSITION_FACTOR 0.25f
 
@@ -191,7 +198,7 @@
 #define FILTER_MAX_CHAIN 5
 #define PRESETS_MAX_COUNT 128
 #define PRESETS_MAX_LINE_LENGTH 1024
-#define APP_MAX_SUMMARY_ITEMS 16
+#define APP_MAX_SUMMARY_ITEMS 24
 
 // The absolute maximum number of samples allowed in a single process_chain
 // chunk. Prevents OOM crashes if user requests extreme upsampling + extreme

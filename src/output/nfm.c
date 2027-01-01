@@ -40,6 +40,7 @@
 // Squelch Settings
 #define SQ_HYSTERESIS_DB 2.0f
 #define SQ_HANG_TIME_MS 250
+#define SQUELCH_SETTING_MAX_LENGTH 32 // As text for the console
 
 // --- Context ---
 typedef struct {
@@ -115,10 +116,19 @@ static bool output_nfm_validate_options(AppContext *app) {
   return true;
 }
 
+static void format_squelch_setting(char *buffer, size_t buffer_size) {
+  if (s_nfm_config.squelch_disabled)
+    snprintf(buffer, buffer_size, "Disabled");
+  else
+    snprintf(buffer, buffer_size, "%.15g dB", s_nfm_config.squelch_snr);
+}
+
 static bool output_nfm_initialize(ModuleContext *context) {
   AppContext *app = context->app;
   NfmContext *nfm_decoder = (NfmContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(NfmContext), true);
+  if (!nfm_decoder)
+    return false;
   app->module.output_private_data = nfm_decoder;
 
   nfm_decoder->audio_out =
@@ -156,11 +166,13 @@ static bool output_nfm_initialize(ModuleContext *context) {
   nfm_decoder->squelch_hang_max =
       (int)(nfm_decoder->input_samplerate * (SQ_HANG_TIME_MS / 1000.0f));
 
-  log_info("NFM: Baseband %.15g Hz | Mode: %s | Squelch: %.15g dB | "
+  char squelch_setting[SQUELCH_SETTING_MAX_LENGTH];
+  format_squelch_setting(squelch_setting, sizeof(squelch_setting));
+  log_info("NFM: Baseband %.15g Hz | Mode: %s | Squelch: %s | "
            "Discriminator Filter: %s",
            nfm_decoder->input_samplerate,
            s_nfm_config.is_narrow ? "Narrow (2.5k)" : "Standard (5k)",
-           s_nfm_config.squelch_snr,
+           squelch_setting,
            s_nfm_config.disable_discriminator_filter ? "Disabled" : "Enabled");
 
   // 2. Buffers
@@ -175,6 +187,10 @@ static bool output_nfm_initialize(ModuleContext *context) {
   nfm_decoder->pcm_out =
       mem_arena_alloc(&app->process_chain.setup_arena,
                       out_samples * 2 * sizeof(int16_t), false);
+  if (!nfm_decoder->mono_buffer || !nfm_decoder->resamp_buffer ||
+      !nfm_decoder->pcm_out) {
+    return false;
+  }
 
   nfm_decoder->stat_rate_threshold =
       (size_t)(nfm_decoder->input_samplerate * CONSOLE_UPDATE_INTERVAL_SEC);
@@ -348,8 +364,9 @@ static void output_nfm_get_summary_info(const ModuleContext *context,
   utility_add_summary_item(info, "Output Type", "NFM");
   utility_add_summary_item(info, "Mode", "%s", mode);
   utility_add_summary_item(info, "Audio", "%s", type);
-  utility_add_summary_item(info, "Squelch", "%.15g dB",
-                           s_nfm_config.squelch_snr);
+  char squelch_setting[SQUELCH_SETTING_MAX_LENGTH];
+  format_squelch_setting(squelch_setting, sizeof(squelch_setting));
+  utility_add_summary_item(info, "Squelch", "%s", squelch_setting);
 }
 
 // clang-format off

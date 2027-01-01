@@ -235,9 +235,9 @@ DC Block Options
 
 AGC Options
     --baseband-agc                            Enable automatic gain control on the baseband signal before demodulation.
-    --baseband-agc-target=<flt>               AGC target magnitude (0.0 - 1.0). (Default: 0.12)
+    --baseband-agc-target=<flt>               AGC target magnitude (0.0 - 1.0). (Default: 0.126, which is -18 dBFS)
     --output-agc                              Enable automatic gain control on the output signal before saving.
-    --output-agc-target=<flt>                 AGC target magnitude (0.0 - 1.0). (Default: 0.12)
+    --output-agc-target=<flt>                 AGC target magnitude (0.0 - 1.0). (Default: 0.126, which is -18 dBFS)
 
 BladeRF Input (bladerf)
     --bladerf-device-index=<int>              Select specific BladeRF device by index (0-indexed). (Default: 0)
@@ -300,7 +300,7 @@ RTL-SDR Input (rtlsdr)
 SpyServer Client Input (spyserver-client)
     --spyserver-client-host=<str>             Hostname or IP of the spyserver instance (Required).
     --spyserver-client-port=<int>             Port number of the spyserver instance (Required).
-    --spyserver-client-gain=<int>             Set manual gain. Disables AGC. (Ignored on servers without gain control)
+    --spyserver-client-gain=<int>             Set manual gain. (Default: the gain set on the server. Ignored on servers without gain control)
     --spyserver-client-sample-format=<str>    Select sample format {cu8|cs16|cs24|cf32}. Default is cu8.
 
 WFM Output (wfm)

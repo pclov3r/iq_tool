@@ -821,8 +821,9 @@ static void input_bladerf_get_summary_info(const ModuleContext *context,
                              "12-bit Signed Complex Q4.11 (sc16q11)");
 
   if (strcmp(private_data->board_name, "bladerf2") == 0)
-    utility_add_summary_item(info, "Channel", "%d (RXA)",
-                             s_bladerf_config.channel);
+    utility_add_summary_item(info, "Channel", "%d (%s)",
+                             s_bladerf_config.channel,
+                             (s_bladerf_config.channel == 0) ? "RXA" : "RXB");
   else
     utility_add_summary_item(info, "Antenna Port", "Automatic");
 

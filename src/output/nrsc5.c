@@ -670,6 +670,13 @@ static bool output_nrsc5_validate_options(AppContext *app) {
     return false;
   }
 
+  if (s_nrsc5_config.aas_dir_arg &&
+      !platform_is_directory(s_nrsc5_config.aas_dir_arg)) {
+    log_error("NRSC5: AAS directory '%s' is invalid or not a directory.",
+              s_nrsc5_config.aas_dir_arg);
+    return false;
+  }
+
   return true;
 }
 
@@ -737,14 +744,6 @@ static bool output_nrsc5_initialize(ModuleContext *context) {
 
   log_debug("NRSC5: Starting decoder thread...");
   nrsc5_start(nrsc5_decoder->nrsc5_instance);
-
-  if (s_nrsc5_config.aas_dir_arg) {
-    if (!platform_is_directory(s_nrsc5_config.aas_dir_arg)) {
-      log_error("NRSC5: AAS directory '%s' is invalid or not a directory.",
-                s_nrsc5_config.aas_dir_arg);
-      return false;
-    }
-  }
 
   return true;
 }

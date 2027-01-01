@@ -188,6 +188,7 @@ typedef struct {
   NetworkingContext *net_context;
   SpyServerDeviceInfo device_info;
   bool device_info_ok;
+  uint32_t gain_index; // In use on the server, 0 if it has no gain control
   SampleFormat active_format;
   RingBuffer *stream_buffer;
 
@@ -202,7 +203,7 @@ static const struct argparse_option input_spyserver_client_cli_options[] = {
         OPT_GROUP("SpyServer Client Input (spyserver-client)"),
         OPT_STRING(0, "spyserver-client-host", &s_spyserver_client_config.hostname, "Hostname or IP of the spyserver instance (Required).", NULL, 0, 0),
         OPT_INTEGER(0, "spyserver-client-port", &s_spyserver_client_config.port, "Port number of the spyserver instance (Required).", NULL, 0, 0),
-        OPT_INTEGER(0, "spyserver-client-gain", &s_spyserver_client_config.gain, "Set manual gain. Disables AGC. (Ignored on servers without " "gain control)", NULL, 0, 0),
+        OPT_INTEGER(0, "spyserver-client-gain", &s_spyserver_client_config.gain, "Set manual gain. (Default: the gain set on the server. Ignored on " "servers without gain control)", NULL, 0, 0),
         OPT_STRING(0, "spyserver-client-sample-format", &s_spyserver_client_config.sample_format_str, "Select sample format {cu8|cs16|cs24|cf32}. Default is cu8.", NULL, 0, 0),
 };
 // clang-format on
@@ -573,7 +574,7 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
 
   // Without --gain the server keeps its current gain, which the digital gain
   // below has to match.
-  uint32_t effective_gain_index =
+  client->gain_index =
       (sync_info.Gain <= client->device_info.MaximumGainIndex) ? sync_info.Gain
                                                                : 0;
 
@@ -597,14 +598,14 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
 
       // Store the successfully applied gain for the digital gain calculation
       // below
-      effective_gain_index = requested_gain;
+      client->gain_index = requested_gain;
 
     } else {
       // If the server simply doesn't support gain (e.g. Airspy HF+ or fixed
       // config), warn but proceed.
       log_warn(
           "Manual gain requested, but not supported by this server. Ignoring.");
-      // effective_gain_index remains 0
+      // gain_index remains 0
     }
   }
 
@@ -615,7 +616,7 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
     // Airspy One specific formula requires the Gain Index we just
     // determined/validated
     digital_gain_float =
-        (float)(client->device_info.MaximumGainIndex - effective_gain_index) +
+        (float)(client->device_info.MaximumGainIndex - client->gain_index) +
         ((float)dec_index_to_send * 3.01f);
   } else {
     // Airspy HF+, RTL-SDR, and others do NOT use the Gain Index in this
@@ -954,11 +955,12 @@ input_spyserver_client_get_summary_info(const ModuleContext *context,
     utility_add_summary_item(info, "Input Sample Rate", "%.15g Hz",
                              config->input_sample_rate_hz);
 
-    if (s_spyserver_client_config.gain_provided) {
-      utility_add_summary_item(info, "Gain", "%d (Manual)",
-                               s_spyserver_client_config.gain);
+    if (client->device_info.MaximumGainIndex == 0) {
+      utility_add_summary_item(info, "Gain", "Not Adjustable");
     } else {
-      utility_add_summary_item(info, "Gain", "Automatic (AGC)");
+      utility_add_summary_item(
+          info, "Gain", "%u (%s)", client->gain_index,
+          s_spyserver_client_config.gain_provided ? "Manual" : "Set on Server");
     }
   }
 }

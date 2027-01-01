@@ -51,6 +51,7 @@
  */
 
 #include "app_context.h"
+#include "config/constants.h"
 #include "log.h"
 #include "mem_arena.h"
 #include "module.h"
@@ -61,8 +62,6 @@
 
 // --- Default Configuration ---
 
-// -18 dBFS leaves 18 dB linear headroom for high-PAPR signals (OFDM / HD Radio).
-#define AGC_TARGET_DBFS          -18.0f
 #define AGC_DEADBAND_DB           1.0f
 // Symmetric 200 ms time constant (~0.8 Hz corner, safe for OFDM symbols & AM).
 #define AGC_TIME_CONSTANT_SEC     0.200
@@ -199,7 +198,7 @@ static void *dsp_agc_init(ModuleContext *context, double input_rate,
   agc->gain_linear_previous = 1.0f;
   agc->target_db = (app->dsp.process_chain_agc.target_level > 0.0f)
                        ? 20.0f * log10f(app->dsp.process_chain_agc.target_level)
-                       : AGC_TARGET_DBFS;
+                       : AGC_DEFAULT_TARGET_DBFS;
   agc->deadband_db = AGC_DEADBAND_DB;
   agc->gain_min_db = AGC_GAIN_MIN_DB;
   agc->gain_max_db = AGC_GAIN_MAX_DB;
@@ -290,9 +289,9 @@ static float s_output_agc_target = 0.0f;
 static const struct argparse_option cli_options[] = {
         OPT_GROUP("AGC Options"),
         OPT_BOOLEAN(0, "baseband-agc", &s_baseband_agc, "Enable automatic gain control on the baseband signal before " "demodulation.", NULL, 0, 0),
-        OPT_FLOAT(0, "baseband-agc-target", &s_baseband_agc_target, "AGC target magnitude (0.0 - 1.0). (Default: 0.12)", NULL, 0, 0),
+        OPT_FLOAT(0, "baseband-agc-target", &s_baseband_agc_target, "AGC target magnitude (0.0 - 1.0). (Default: 0.126, which is -18 dBFS)", NULL, 0, 0),
         OPT_BOOLEAN( 0, "output-agc", &s_output_agc, "Enable automatic gain control on the output signal before saving.", NULL, 0, 0),
-        OPT_FLOAT(0, "output-agc-target", &s_output_agc_target, "AGC target magnitude (0.0 - 1.0). (Default: 0.12)", NULL, 0, 0),
+        OPT_FLOAT(0, "output-agc-target", &s_output_agc_target, "AGC target magnitude (0.0 - 1.0). (Default: 0.126, which is -18 dBFS)", NULL, 0, 0),
 };
 // clang-format on
 
