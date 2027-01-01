@@ -266,8 +266,8 @@ static void iq_correction_apply(IqState *state, ComplexFloat *samples,
   if (!state || num_samples <= 0)
     return;
 
-  // Lock briefly to read shared values.
-  // This allows the optimizer to update them safely without tearing.
+  // One atomic load reads both values, so the phase and the amplitude always
+  // come from the same update of the optimizer.
   uint64_t packed =
       atomic_load_explicit(&state->packed_state, memory_order_relaxed);
   float current_phase, current_amplitude;

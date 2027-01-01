@@ -38,11 +38,14 @@
 
 // --- Alert Printing Configuration ---
 // Total Prints = 1 (Initial Decode) + SAME_ALERT_EXTRA_REPEATS
-static int SAME_ALERT_EXTRA_REPEATS =
-    4; // How many ADDITIONAL times to print the alert
-static int SAME_ALERT_REPEAT_DELAY_SEC =
-    10; // Delay between extra prints in seconds
+// How many ADDITIONAL times to print the alert
+#define SAME_ALERT_EXTRA_REPEATS 4
+// Delay between extra prints in seconds
+#define SAME_ALERT_REPEAT_DELAY_SEC 10
 
+// --- Alert Tone ---
+#define ALERT_TONE_DELAY_SEC 1
+#define ALERT_TONE_DURATION_SEC 6
 
 // Stands for a character that was received as 0, which would end the string. The
 // voting ignores the top bit, so it still counts as the seven zero bits received.
@@ -90,7 +93,6 @@ typedef struct {
   float alert_tone_phase_1;
   float alert_tone_phase_2;
   bool is_unmuted;
-  int num_eom_bursts;
 
   // Statistics & Metrics
   size_t stat_counter;
@@ -102,7 +104,6 @@ typedef struct {
   char same_alert_saved_header[256];
   int same_alert_repeat_counter;
   int same_alert_samples_until_next_print;
-  bool same_alert_is_repeat;
 } NoaawxContext;
 
 // --- Config ---
@@ -135,11 +136,11 @@ static bool output_noaawx_validate_options(AppContext *app) {
   config->baseband_sample_format.format = CF32;
 
   if (config->baseband_sample_rate.rate_hz != 0.0 &&
-      config->baseband_sample_rate.rate_hz != 24000.0) {
-    log_warn("NOAAWX: Requested baseband rate %.0f Hz ignored. Using 24000 Hz.",
-             config->baseband_sample_rate.rate_hz);
+      config->baseband_sample_rate.rate_hz != NOAAWX_SAMPLE_RATE) {
+    log_warn("NOAAWX: Requested baseband rate %.0f Hz ignored. Using %d Hz.",
+             config->baseband_sample_rate.rate_hz, NOAAWX_SAMPLE_RATE);
   }
-  config->baseband_sample_rate.rate_hz = 24000.0;
+  config->baseband_sample_rate.rate_hz = NOAAWX_SAMPLE_RATE;
   config->baseband_sample_rate.source = CONFIG_SOURCE_MODULE_DEFAULT;
   return true;
 }
@@ -4047,21 +4048,20 @@ static void run_bit_wise_voting(NoaawxContext *decoder) {
   }
 
   log_info("Error corrected SAME Header: %s", final_msg);
-  if (!decoder->same_alert_is_repeat) {
-    strncpy(decoder->same_alert_saved_header, final_msg,
-            sizeof(decoder->same_alert_saved_header) - 1);
-    decoder->same_alert_saved_header[255] = '\0';
-    decoder->same_alert_repeat_counter = SAME_ALERT_EXTRA_REPEATS;
-    decoder->same_alert_samples_until_next_print =
-        SAME_ALERT_REPEAT_DELAY_SEC * NOAAWX_SAMPLE_RATE;
-  }
+  strncpy(decoder->same_alert_saved_header, final_msg,
+          sizeof(decoder->same_alert_saved_header) - 1);
+  decoder->same_alert_saved_header[255] = '\0';
+  decoder->same_alert_repeat_counter = SAME_ALERT_EXTRA_REPEATS;
+  decoder->same_alert_samples_until_next_print =
+      SAME_ALERT_REPEAT_DELAY_SEC * NOAAWX_SAMPLE_RATE;
   parse_same_header(final_msg);
 
   if (!s_noaawx_config.no_alert_tone) {
     log_info("Playing alert tone...");
-    // Delay for 1.0 second, then trigger a 6.0-second alert tone signal
-    decoder->alert_tone_delay_samples = 1 * 24000;
-    decoder->alert_tone_samples_remaining = (int)(6.00f * 24000);
+    decoder->alert_tone_delay_samples =
+        ALERT_TONE_DELAY_SEC * NOAAWX_SAMPLE_RATE;
+    decoder->alert_tone_samples_remaining =
+        ALERT_TONE_DURATION_SEC * NOAAWX_SAMPLE_RATE;
     decoder->alert_tone_phase_1 = 0.0f;
     decoder->alert_tone_phase_2 = 0.0f;
   }
@@ -4073,7 +4073,6 @@ static void run_bit_wise_voting(NoaawxContext *decoder) {
 
   // Reset
   decoder->num_bursts = 0;
-  decoder->num_eom_bursts = 0;
   decoder->samples_since_last_burst = 0;
   memset(decoder->same_bursts, 0, sizeof(decoder->same_bursts));
 }
@@ -4265,11 +4264,6 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
                   if (strncmp(decoder->same_msg, "ZCZC", 4) == 0) {
                     log_info("SAME Decoder: %s", decoder->same_msg);
 
-                    if (decoder->num_bursts == 0) {
-                      decoder->num_eom_bursts =
-                          0; // Reset EOM counter for new message
-                    }
-
                     if (decoder->num_bursts < 3) {
                       strncpy(decoder->same_bursts[decoder->num_bursts],
                               decoder->same_msg, 255);
@@ -4285,7 +4279,6 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
                     }
                   } else if (strncmp(decoder->same_msg, "NNNN", 4) == 0) {
                     log_info("SAME Decoder: %s", decoder->same_msg);
-                    decoder->num_eom_bursts++;
                     if (s_noaawx_config.standby && decoder->is_unmuted) {
                       decoder->is_unmuted = false;
                       log_info("Standby Mode: EOM received, audio muted.");
@@ -4310,9 +4303,7 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
     if (decoder->same_alert_repeat_counter > 0) {
       decoder->same_alert_samples_until_next_print -= (int)frame_count;
       if (decoder->same_alert_samples_until_next_print <= 0) {
-        decoder->same_alert_is_repeat = true;
         parse_same_header(decoder->same_alert_saved_header);
-        decoder->same_alert_is_repeat = false;
 
         decoder->same_alert_repeat_counter--;
         decoder->same_alert_samples_until_next_print =
@@ -4330,10 +4321,9 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
         }
 
         if (decoder->alert_tone_samples_remaining > 0) {
-          float total_sec = 6.00f;
-          float time_sec =
-              (total_sec * 24000 - decoder->alert_tone_samples_remaining) /
-              24000.0f;
+          float time_sec = (float)(ALERT_TONE_DURATION_SEC * NOAAWX_SAMPLE_RATE -
+                                   decoder->alert_tone_samples_remaining) /
+                           (float)NOAAWX_SAMPLE_RATE;
           bool is_on = false;
           float current_freq = 0.0f;
 
@@ -4358,7 +4348,8 @@ static size_t output_noaawx_write_chunk(ModuleContext *context,
           }
 
           if (is_on) {
-            int half_period_samples = (int)(24000.0f / (2.0f * current_freq));
+            int half_period_samples =
+                (int)((float)NOAAWX_SAMPLE_RATE / (2.0f * current_freq));
             int counter = (int)decoder->alert_tone_phase_1;
 
             if (counter <= 0) {
@@ -4459,17 +4450,7 @@ static const struct argparse_option *output_noaawx_get_cli_options(int *count) {
   return output_noaawx_cli_options;
 }
 
-static void output_noaawx_get_pipeline_requirements(
-    const struct AppConfig *config, double *rate, SampleFormat *format,
-    float *gain, struct OutputAgcConfig *agc) {
-  *rate = config->baseband_sample_rate.rate_hz;
-  *format = config->baseband_sample_format.format;
-  *gain = config->dsp.baseband_gain;
-  *agc = config->dsp.baseband_agc;
-}
-
 static OutputModuleInterface s_output_noaawx_api = {
-    .get_pipeline_requirements = output_noaawx_get_pipeline_requirements,
     .initialize = output_noaawx_initialize,
     .write_chunk = output_noaawx_write_chunk,
     .reset = output_noaawx_reset,

@@ -41,7 +41,6 @@
 // --- Default Configuration ---
 #define AIRSPY_DEFAULT_FILTER_ATTENUATION_DB 80.0f
 #define AIRSPY_DEFAULT_SAMPLE_RATE 2500000.0
-#define AIRSPY_DEFAULT_SAMPLE_FORMAT CS16
 #define AIRSPY_DEFAULT_GAIN_VALUE 10
 #define AIRSPY_DEFAULT_LNA_GAIN 5
 #define AIRSPY_DEFAULT_MIXER_GAIN 5
@@ -376,7 +375,6 @@ static bool input_airspy_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
   int result;
-  bool success = false;
 
   AirspyContext *private_data = (AirspyContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(AirspyContext), true);
@@ -394,7 +392,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
   if (result != AIRSPY_SUCCESS) {
     log_error("airspy_init() failed: %s (%d)", airspy_error_name(result),
               result);
-    goto cleanup;
+    return false;
   }
 
   // Open device
@@ -408,7 +406,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
     log_error("airspy_open() failed: %s (%d)", airspy_error_name(result),
               result);
     private_data->dev = NULL;
-    goto cleanup;
+    return false;
   }
 
   // --- Identify Board ---
@@ -443,20 +441,20 @@ static bool input_airspy_initialize(ModuleContext *context) {
   if (result != AIRSPY_SUCCESS) {
     log_error("Failed to get number of supported sample rates: %s (%d)",
               airspy_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   uint32_t *rates = (uint32_t *)mem_arena_alloc(
       &app->process_chain.setup_arena, num_rates * sizeof(uint32_t), false);
   if (!rates) {
-    goto cleanup;
+    return false;
   }
 
   result = airspy_get_samplerates(private_data->dev, rates, num_rates);
   if (result != AIRSPY_SUCCESS) {
     log_error("Failed to get supported sample rates: %s (%d)",
               airspy_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   // Find if requested rate is supported
@@ -477,7 +475,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
     for (uint32_t rate_index = 0; rate_index < num_rates; rate_index++) {
       log_error("  %u Hz", rates[rate_index]);
     }
-    goto cleanup;
+    return false;
   }
 
   // Set sample rate
@@ -485,7 +483,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
   if (result != AIRSPY_SUCCESS) {
     log_error("airspy_set_samplerate() failed: %s (%d)",
               airspy_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   // Set frequency
@@ -493,7 +491,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
   if (result != AIRSPY_SUCCESS) {
     log_error("airspy_set_freq() failed: %s (%d)", airspy_error_name(result),
               result);
-    goto cleanup;
+    return false;
   }
 
   // Determine sample format and packing
@@ -535,7 +533,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
   if (result != AIRSPY_SUCCESS) {
     log_error("airspy_set_sample_type() failed: %s (%d)",
               airspy_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   // Configure gain
@@ -550,13 +548,13 @@ static bool input_airspy_initialize(ModuleContext *context) {
     if (result != AIRSPY_SUCCESS) {
       log_error("airspy_set_lna_agc() failed: %s (%d)",
                 airspy_error_name(result), result);
-      goto cleanup;
+      return false;
     }
     result = airspy_set_mixer_agc(private_data->dev, 1);
     if (result != AIRSPY_SUCCESS) {
       log_error("airspy_set_mixer_agc() failed: %s (%d)",
                 airspy_error_name(result), result);
-      goto cleanup;
+      return false;
     }
   } else {
     // Disable AGC
@@ -564,13 +562,13 @@ static bool input_airspy_initialize(ModuleContext *context) {
     if (result != AIRSPY_SUCCESS) {
       log_error("airspy_set_lna_agc() failed: %s (%d)",
                 airspy_error_name(result), result);
-      goto cleanup;
+      return false;
     }
     result = airspy_set_mixer_agc(private_data->dev, 0);
     if (result != AIRSPY_SUCCESS) {
       log_error("airspy_set_mixer_agc() failed: %s (%d)",
                 airspy_error_name(result), result);
-      goto cleanup;
+      return false;
     }
 
     // Apply gain settings
@@ -581,7 +579,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
         if (result != AIRSPY_SUCCESS) {
           log_error("airspy_set_linearity_gain() failed: %s (%d)",
                     airspy_error_name(result), result);
-          goto cleanup;
+          return false;
         }
       } else if (strcasecmp(s_airspy_config.gain_mode, "sensitivity") == 0) {
         result = airspy_set_sensitivity_gain(private_data->dev,
@@ -589,7 +587,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
         if (result != AIRSPY_SUCCESS) {
           log_error("airspy_set_sensitivity_gain() failed: %s (%d)",
                     airspy_error_name(result), result);
-          goto cleanup;
+          return false;
         }
       } else if (strcasecmp(s_airspy_config.gain_mode, "manual") == 0) {
         result =
@@ -597,21 +595,21 @@ static bool input_airspy_initialize(ModuleContext *context) {
         if (result != AIRSPY_SUCCESS) {
           log_error("airspy_set_lna_gain() failed: %s (%d)",
                     airspy_error_name(result), result);
-          goto cleanup;
+          return false;
         }
         result = airspy_set_mixer_gain(private_data->dev,
                                        s_airspy_config.mixer_gain);
         if (result != AIRSPY_SUCCESS) {
           log_error("airspy_set_mixer_gain() failed: %s (%d)",
                     airspy_error_name(result), result);
-          goto cleanup;
+          return false;
         }
         result =
             airspy_set_vga_gain(private_data->dev, s_airspy_config.vga_gain);
         if (result != AIRSPY_SUCCESS) {
           log_error("airspy_set_vga_gain() failed: %s (%d)",
                     airspy_error_name(result), result);
-          goto cleanup;
+          return false;
         }
       }
     }
@@ -624,7 +622,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
     if (result != AIRSPY_SUCCESS) {
       log_error("airspy_set_rf_bias() failed: %s (%d)",
                 airspy_error_name(result), result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -632,13 +630,7 @@ static bool input_airspy_initialize(ModuleContext *context) {
       get_bytes_per_iq_sample(app->module.input_format);
   app->module.input_info.frames = -1;
 
-  success = true;
-
-cleanup:
-  if (!success) {
-    // Cleanup will be handled by input_airspy_cleanup()
-  }
-  return success;
+  return true;
 }
 
 static void input_airspy_stop_sample_queue_push(ModuleContext *context);

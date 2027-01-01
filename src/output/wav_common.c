@@ -43,7 +43,7 @@ bool output_wav_common_validate_options(AppContext *app) {
 
   // The file is only opened in initialize(): opening it here would truncate an
   // existing file even if a later option check rejects the command line.
-  return utility_verify_output_path(config, path);
+  return utility_verify_output_path(path);
 }
 
 bool output_wav_common_initialize(ModuleContext *context, int sf_format_flag) {

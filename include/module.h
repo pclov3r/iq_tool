@@ -35,7 +35,6 @@ struct AppContext;
 struct SummaryInfo;
 struct ModuleContext;
 struct SampleChunk;
-struct OutputAgcConfig;
 struct ThreadManager;
 
 // --- Data Structures ---
@@ -157,12 +156,6 @@ typedef struct OutputModuleInterface {
   // Validates module-specific options (e.g., WAV only supports cs16/cu8)
   bool (*validate_options)(struct AppContext *app);
 
-  // Returns any CLI options specific to this output format
-
-  void (*get_pipeline_requirements)(const struct AppConfig *config,
-                                    double *rate, SampleFormat *format,
-                                    float *gain, struct OutputAgcConfig *agc);
-
   // Performs all one-time setup for the output module (opens files, etc.)
   bool (*initialize)(struct ModuleContext *context);
 
@@ -170,8 +163,7 @@ typedef struct OutputModuleInterface {
   void (*flush)(struct ModuleContext *context);
 
   /**
-   * @brief Writes a single chunk of data directly to the output.
-   * This is used for special cases like raw_passthrough mode.
+   * @brief Writes a single chunk of data to the output.
    * @param context The application context.
    * @param buffer Pointer to the data to write.
    * @param bytes_to_write The number of bytes to write.
@@ -184,7 +176,6 @@ typedef struct OutputModuleInterface {
   void (*cleanup)(struct ModuleContext *context);
 
   // Populates a summary struct with output details
-
   void (*get_summary_info)(const ModuleContext *context,
                            struct SummaryInfo *info);
   void (*on_keypress)(ModuleContext *context, int key);
@@ -228,11 +219,8 @@ typedef struct DspModuleInterface {
   // or modify the chunk metadata (like sample_rate or frames_read).
   struct SampleChunk *(*process)(void *state, struct SampleChunk *chunk);
 
-
   // Validates module-specific options
   bool (*validate_options)(struct AppContext *app);
-
-  // Returns any CLI options specific to this DSP module
 
   // Appends to the summary info block before processing starts (optional)
   void (*get_summary_info)(void *state, struct SummaryInfo *info);

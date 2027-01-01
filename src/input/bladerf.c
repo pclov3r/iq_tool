@@ -314,12 +314,11 @@ static bool input_bladerf_initialize(ModuleContext *context) {
   AppContext *app = context->app;
   int status;
   char device_identifier[32];
-  bool success = false; // Assume failure until the very end.
 
   BladerfContext *private_data = (BladerfContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(BladerfContext), true);
   if (!private_data)
-    goto cleanup; // mem_arena_alloc logs the error
+    return false; // mem_arena_alloc logs the error
 
   // Initialize state variables that the main cleanup function will check.
   private_data->dev = NULL;
@@ -329,9 +328,9 @@ static bool input_bladerf_initialize(ModuleContext *context) {
 
 #if defined(_WIN32) && defined(WITH_BLADERF)
   if (!bladerf_load_api())
-    goto cleanup;
+    return false;
   if (is_shutdown_requested())
-    goto cleanup;
+    return false;
 #endif
 
   if (s_bladerf_config.device_index > 0) {
@@ -346,12 +345,12 @@ static bool input_bladerf_initialize(ModuleContext *context) {
   status = bladerf_open(&private_data->dev,
                         device_identifier[0] ? device_identifier : NULL);
   if (is_shutdown_requested())
-    goto cleanup;
+    return false;
   if (status != 0 && status != BLADERF_ERR_UPDATE_FPGA) {
     bladerf_log_set_verbosity(BLADERF_LOG_LEVEL_INFO);
     log_error("Failed to open BladeRF device: %s", bladerf_strerror(status));
     private_data->dev = NULL; // Ensure dev is NULL on failure
-    goto cleanup;
+    return false;
   }
 
   if (s_bladerf_config.fpga_file_path) {
@@ -359,27 +358,27 @@ static bool input_bladerf_initialize(ModuleContext *context) {
     status =
         bladerf_load_fpga(private_data->dev, s_bladerf_config.fpga_file_path);
     if (is_shutdown_requested())
-      goto cleanup;
+      return false;
     if (status != 0) {
       log_error("Failed to load specified BladeRF FPGA: %s",
                 bladerf_strerror(status));
-      goto cleanup;
+      return false;
     }
     log_info("Manual FPGA loaded successfully.");
   } else {
     status = bladerf_is_fpga_configured(private_data->dev);
     if (is_shutdown_requested())
-      goto cleanup;
+      return false;
     if (status < 0) {
       log_error("Failed to query BladeRF FPGA state: %s",
                 bladerf_strerror(status));
-      goto cleanup;
+      return false;
     }
     if (status == 0) {
       log_info("BladeRF FPGA not configured. Attempting to find and load it "
                "automatically...");
       if (!bladerf_find_and_load_fpga_automatically(private_data->dev)) {
-        goto cleanup;
+        return false;
       }
     } else {
       log_info("BladeRF FPGA is already configured. Proceeding.");
@@ -397,7 +396,7 @@ static bool input_bladerf_initialize(ModuleContext *context) {
   if (s_bladerf_config.active_bit_depth == 8 && !is_bladerf2) {
     log_error("Invalid configuration: 8-bit mode is only supported on BladeRF "
               "2.0 devices.");
-    goto cleanup;
+    return false;
   }
 
   struct bladerf_serial serial_struct;
@@ -440,19 +439,19 @@ static bool input_bladerf_initialize(ModuleContext *context) {
     if (!is_bladerf2) {
       log_error("Invalid configuration: Sample rates above 61440000 Hz are "
                 "only supported on BladeRF 2.0 devices.");
-      goto cleanup;
+      return false;
     }
     if (!bladerf_configure_high_speed_rate_and_rf(context, rx_channel))
-      goto cleanup;
+      return false;
   } else {
     if (!bladerf_configure_standard_rate_and_rf(context, rx_channel))
-      goto cleanup;
+      return false;
   }
 
   if (config->input_sample_rate_hz <= 0.0) {
     log_fatal("BladeRF failed to set the sample rate. The actual rate was "
               "reported as 0 Hz.");
-    goto cleanup;
+    return false;
   }
 
   if (s_bladerf_config.gain_provided) {
@@ -466,21 +465,21 @@ static bool input_bladerf_initialize(ModuleContext *context) {
                                    BLADERF_GAIN_DEFAULT);
   }
   if (is_shutdown_requested())
-    goto cleanup;
+    return false;
   if (status != 0) {
     log_error("Failed to set BladeRF gain: %s", bladerf_strerror(status));
-    goto cleanup;
+    return false;
   }
 
   if (config->sdr_general.bias_t_enable) {
     if (is_bladerf2) {
       status = bladerf_set_bias_tee(private_data->dev, rx_channel, true);
       if (is_shutdown_requested())
-        goto cleanup;
+        return false;
       if (status != 0) {
         log_error("Failed to enable BladeRF Bias-T: %s",
                   bladerf_strerror(status));
-        goto cleanup;
+        return false;
       }
     } else {
       log_warn("Bias-T is not supported on this BladeRF model (%s) and will be "
@@ -497,10 +496,7 @@ static bool input_bladerf_initialize(ModuleContext *context) {
   private_data->rx_stream = NULL;
   private_data->stream_buffers = NULL;
   private_data->next_buffer_index = 0;
-  success = true;
-
-cleanup:
-  return success;
+  return true;
 }
 
 static bool

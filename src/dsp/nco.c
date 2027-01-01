@@ -16,18 +16,13 @@
 #include <string.h>
 
 typedef struct NcoState {
-  nco_crcf pre_resample_nco;
-  nco_crcf post_resample_nco;
+  nco_crcf nco;
   double nco_shift_hz;
+  bool shift_after_resample;
 } NcoState;
 
-static void nco_destroy_ncos(NcoState *state);
-static void nco_reset(nco_crcf nco);
-static void nco_apply(nco_crcf nco, double shift_hz, ComplexFloat *input,
-                      ComplexFloat *output, unsigned int num_samples);
-
 /**
- * @brief Creates and configures the NCOs based on user arguments.
+ * @brief Creates and configures the NCO based on user arguments.
  */
 static void *nco_create(AppConfig *config, AppContext *app) {
   if (!config || !app)
@@ -37,9 +32,6 @@ static void *nco_create(AppConfig *config, AppContext *app) {
                                                 sizeof(NcoState), true);
   if (!state)
     return NULL;
-
-  state->pre_resample_nco = NULL;
-  state->post_resample_nco = NULL;
 
   state->nco_shift_hz = app->dsp.nco_shift_hz;
   if (state->nco_shift_hz == 0.0 && config->dsp.frequency_shift_hz != 0.0) {
@@ -63,96 +55,49 @@ static void *nco_create(AppConfig *config, AppContext *app) {
     return NULL;
   }
 
-  // --- Create Pre-Resample NCO ---
-  if (!config->dsp.shift_after_resample) {
-    double rate_for_nco = config->input_sample_rate_hz;
-    double nyquist_limit = rate_for_nco / 2.0;
-    if (fabs(state->nco_shift_hz) > nyquist_limit) {
-      log_error("Requested frequency shift %.1f Hz exceeds the Nyquist limit "
-                "of %.1f Hz for the input sample rate of %.1f Hz.",
-                state->nco_shift_hz, nyquist_limit, rate_for_nco);
-      log_error("This will cause aliasing and images.");
-      return NULL;
-    }
-    state->pre_resample_nco = nco_crcf_create(LIQUID_VCO);
-    if (!state->pre_resample_nco) {
-      log_error("Failed to create pre-resample NCO.");
-      return NULL;
-    }
-    float nco_freq_rad_per_sample =
-        (float)(2.0 * M_PI * fabs(state->nco_shift_hz) / rate_for_nco);
-    nco_crcf_set_frequency(state->pre_resample_nco, nco_freq_rad_per_sample);
+  state->shift_after_resample = config->dsp.shift_after_resample;
+  double rate_for_nco = state->shift_after_resample
+                            ? app->dsp.process_chain_sample_rate_hz
+                            : config->input_sample_rate_hz;
+  double nyquist_limit = rate_for_nco / 2.0;
+  if (fabs(state->nco_shift_hz) > nyquist_limit) {
+    log_error("Requested frequency shift %.1f Hz exceeds the Nyquist limit "
+              "of %.1f Hz for the %s of %.1f Hz.",
+              state->nco_shift_hz, nyquist_limit,
+              state->shift_after_resample ? "post-resample rate"
+                                          : "input sample rate",
+              rate_for_nco);
+    log_error("This will cause aliasing and images.");
+    return NULL;
   }
-
-  // --- Create Post-Resample NCO ---
-  if (config->dsp.shift_after_resample) {
-    double rate_for_nco = app->dsp.process_chain_sample_rate_hz;
-    double nyquist_limit = rate_for_nco / 2.0;
-    if (fabs(state->nco_shift_hz) > nyquist_limit) {
-      log_error("Requested frequency shift %.1f Hz exceeds the Nyquist limit "
-                "of %.1f Hz for the post-resample rate of %.1f Hz.",
-                state->nco_shift_hz, nyquist_limit, rate_for_nco);
-      log_error("This will cause aliasing and images.");
-      nco_destroy_ncos(state);
-      return NULL;
-    }
-    state->post_resample_nco = nco_crcf_create(LIQUID_VCO);
-    if (!state->post_resample_nco) {
-      log_error("Failed to create post-resample NCO.");
-      nco_destroy_ncos(state);
-      return NULL;
-    }
-    float nco_freq_rad_per_sample =
-        (float)(2.0 * M_PI * fabs(state->nco_shift_hz) / rate_for_nco);
-    nco_crcf_set_frequency(state->post_resample_nco, nco_freq_rad_per_sample);
+  state->nco = nco_crcf_create(LIQUID_VCO);
+  if (!state->nco) {
+    log_error("Failed to create NCO.");
+    return NULL;
   }
+  float nco_freq_rad_per_sample =
+      (float)(2.0 * M_PI * fabs(state->nco_shift_hz) / rate_for_nco);
+  nco_crcf_set_frequency(state->nco, nco_freq_rad_per_sample);
 
   app->dsp.nco_shift_hz = state->nco_shift_hz;
   return state;
 }
 
 /**
- * @brief Applies the frequency shift to a block of complex samples using a
- * specific NCO.
+ * @brief Applies the frequency shift to a block of complex samples in place.
  */
-static void nco_apply(nco_crcf nco, double shift_hz, ComplexFloat *input_buffer,
-                      ComplexFloat *output_buffer, unsigned int num_frames) {
-  if (!nco || num_frames == 0) {
+static void nco_apply(NcoState *state, ComplexFloat *samples,
+                      unsigned int num_samples) {
+  if (num_samples == 0) {
     return;
   }
 
-  if (shift_hz >= 0) {
-    nco_crcf_mix_block_up(nco, (liquid_float_complex *)input_buffer,
-                          (liquid_float_complex *)output_buffer, num_frames);
+  if (state->nco_shift_hz >= 0) {
+    nco_crcf_mix_block_up(state->nco, (liquid_float_complex *)samples,
+                          (liquid_float_complex *)samples, num_samples);
   } else {
-    nco_crcf_mix_block_down(nco, (liquid_float_complex *)input_buffer,
-                            (liquid_float_complex *)output_buffer, num_frames);
-  }
-}
-
-/**
- * @brief Resets the NCO's phase accumulator without destroying its frequency.
- * This is the safe way to handle stream discontinuities from SDRs.
- */
-static void nco_reset(nco_crcf nco) {
-  if (nco) {
-    nco_crcf_set_phase(nco, 0.0f);
-  }
-}
-
-/**
- * @brief Destroys the NCO objects if they were created.
- */
-static void nco_destroy_ncos(NcoState *state) {
-  if (state) {
-    if (state->pre_resample_nco) {
-      nco_crcf_destroy(state->pre_resample_nco);
-      state->pre_resample_nco = NULL;
-    }
-    if (state->post_resample_nco) {
-      nco_crcf_destroy(state->post_resample_nco);
-      state->post_resample_nco = NULL;
-    }
+    nco_crcf_mix_block_down(state->nco, (liquid_float_complex *)samples,
+                            (liquid_float_complex *)samples, num_samples);
   }
 }
 
@@ -176,27 +121,23 @@ static SampleChunk *dsp_nco_process(void *state, SampleChunk *chunk) {
   if (!nco_state)
     return chunk;
 
+  // After a gap in the stream only the phase starts again, not the frequency
   if (chunk->state == CHUNK_STATE_STREAM_RESET) {
-    if (nco_state->pre_resample_nco)
-      nco_reset(nco_state->pre_resample_nco);
-    if (nco_state->post_resample_nco)
-      nco_reset(nco_state->post_resample_nco);
+    nco_crcf_set_phase(nco_state->nco, 0.0f);
   }
 
-  if (nco_state->pre_resample_nco) {
-    nco_apply(nco_state->pre_resample_nco, nco_state->nco_shift_hz,
-              chunk->current_buffer, chunk->current_buffer, chunk->frames_read);
-  }
-  if (nco_state->post_resample_nco) {
-    nco_apply(nco_state->post_resample_nco, nco_state->nco_shift_hz,
-              chunk->current_buffer, chunk->current_buffer,
-              chunk->frames_to_write);
-  }
+  nco_apply(nco_state, chunk->current_buffer,
+            nco_state->shift_after_resample ? chunk->frames_to_write
+                                            : chunk->frames_read);
   return chunk;
 }
 
 static void dsp_nco_cleanup(void *state) {
-  nco_destroy_ncos((NcoState *)state);
+  NcoState *nco_state = (NcoState *)state;
+  if (nco_state && nco_state->nco) {
+    nco_crcf_destroy(nco_state->nco);
+    nco_state->nco = NULL;
+  }
 }
 
 static double s_frequency_shift_hz = 0.0;

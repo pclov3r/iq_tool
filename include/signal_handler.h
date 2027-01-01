@@ -13,7 +13,13 @@
 #define SIGNAL_HANDLER_H_
 
 #include "app_context.h" // Provides the full definition for AppContext
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
+
+// Held while a thread writes to the console. Defined and initialized in main.c.
+extern pthread_mutex_t g_console_mutex;
+extern atomic_bool g_console_mutex_initialized;
 
 // --- Function Declarations ---
 

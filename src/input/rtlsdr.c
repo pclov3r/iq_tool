@@ -201,7 +201,6 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   int result;
   uint32_t device_count;
   uint32_t device_index = s_rtlsdr_config.device_index;
-  bool success = false; // Assume failure until the very end
 
   RtlSdrContext *private_data = (RtlSdrContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(RtlSdrContext), true);
@@ -217,20 +216,20 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   device_count = rtlsdr_get_device_count();
   if (device_count == 0) {
     log_error("No RTL-SDR devices found.");
-    goto cleanup;
+    return false;
   }
   log_info("Found %d RTL-SDR device(s).", device_count);
 
   if (device_index >= device_count) {
     log_error("Device index %u is out of range. Found %u devices.",
               device_index, device_count);
-    goto cleanup;
+    return false;
   }
   if (rtlsdr_get_device_usb_strings(device_index, private_data->manufact,
                                     private_data->product,
                                     private_data->serial) < 0) {
     log_fatal("Failed to read USB device strings for device %d.", device_index);
-    goto cleanup;
+    return false;
   }
 
   log_info("Opening device %d: %s %s, S/N: %s", device_index,
@@ -239,7 +238,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
   if (result < 0) {
     log_fatal("Failed to open RTL-SDR device (error %d).", result);
     private_data->dev = NULL; // Ensure dev is NULL on failure
-    goto cleanup;
+    return false;
   }
 
   enum rtlsdr_tuner tuner_type = rtlsdr_get_tuner_type(private_data->dev);
@@ -250,7 +249,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
                                   (uint32_t)config->input_sample_rate_hz);
   if (result < 0) {
     log_fatal("Failed to set sample rate (error %d).", result);
-    goto cleanup;
+    return false;
   }
   uint32_t actual_rate = rtlsdr_get_sample_rate(private_data->dev);
   log_info(
@@ -262,7 +261,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
       rtlsdr_set_center_freq(private_data->dev, (uint32_t)config->rf_freq_hz);
   if (result < 0) {
     log_fatal("Failed to set center frequency (error %d).", result);
-    goto cleanup;
+    return false;
   }
 
   if (s_rtlsdr_config.gain_provided) {
@@ -275,7 +274,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
     result = rtlsdr_set_tuner_gain(private_data->dev, nearest);
     if (result < 0) {
       log_fatal("Failed to set tuner gain to %.1f dB.", nearest / 10.0f);
-      goto cleanup;
+      return false;
     }
 
     int actual = rtlsdr_get_tuner_gain(private_data->dev);
@@ -342,18 +341,7 @@ static bool input_rtlsdr_initialize(ModuleContext *context) {
       get_bytes_per_iq_sample(app->module.input_format);
   app->module.input_info.frames = -1;
 
-  // Force the process_chain into BUFFERED_INPUT mode.
-  // This ensures we use the Async callback (rtlsdr_read_async) and the large
-  // RingBuffer. This decouples the USB read timing from the output pipe
-  // backpressure, preventing sample drops when piping to downstream tools.
-
-  success = true; // All steps succeeded
-
-cleanup:
-  if (!success) {
-    // If we failed, the main cleanup routine will be called.
-  }
-  return success;
+  return true;
 }
 
 static void *input_rtlsdr_push_samples_to_queue(ModuleContext *context,

@@ -26,9 +26,6 @@
 #include <unistd.h>
 #endif
 
-extern pthread_mutex_t g_console_mutex;
-extern atomic_bool g_console_mutex_initialized;
-
 static pthread_mutex_t g_shutdown_ctx_mutex = PTHREAD_MUTEX_INITIALIZER;
 static AppContext *g_app_context_for_signal_handler = NULL;
 static bool g_context_signaled = false;

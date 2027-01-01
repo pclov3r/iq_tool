@@ -3195,17 +3195,7 @@ static const struct argparse_option *output_wfmhd_get_cli_options(int *count) {
   return output_wfmhd_cli_options;
 }
 
-static void output_wfmhd_get_pipeline_requirements(
-    const struct AppConfig *config, double *rate, SampleFormat *format,
-    float *gain, struct OutputAgcConfig *agc) {
-  *rate = config->baseband_sample_rate.rate_hz;
-  *format = config->baseband_sample_format.format;
-  *gain = config->dsp.baseband_gain;
-  *agc = config->dsp.baseband_agc;
-}
-
 static OutputModuleInterface s_output_wfmhd_api = {
-    .get_pipeline_requirements = output_wfmhd_get_pipeline_requirements,
     .validate_options = output_wfmhd_validate_options,
     .initialize = output_wfmhd_initialize,
     .write_chunk = output_wfmhd_write_chunk,

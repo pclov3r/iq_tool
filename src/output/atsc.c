@@ -278,11 +278,12 @@ static bool check_rate(double sample_rate) {
 static bool output_atsc_validate_options(AppContext *app) {
   AppConfig *config = (AppConfig *)app->config;
   config->baseband_sample_format.format = CF32;
+  // The sample rate stays at 0 if the user gave none, which means the input's
+  // native rate. The receiver wants that, as it resamples in its matched filter.
 
   // The file is only opened in initialize(), as a later check may still reject
   // the options.
-  return utility_verify_output_path(config,
-                                    config->output_module.resolved_path);
+  return utility_verify_output_path(config->output_module.resolved_path);
 }
 
 static bool output_atsc_initialize(ModuleContext *context) {
@@ -430,19 +431,7 @@ static const struct argparse_option *output_atsc_get_cli_options(int *count) {
   return output_atsc_cli_options;
 }
 
-// A rate of 0 means the input's native rate, which is what the receiver wants:
-// it resamples as part of its matched filter.
-static void output_atsc_get_pipeline_requirements(
-    const struct AppConfig *config, double *rate, SampleFormat *format,
-    float *gain, struct OutputAgcConfig *agc) {
-  *rate = config->baseband_sample_rate.rate_hz;
-  *format = config->baseband_sample_format.format;
-  *gain = config->dsp.baseband_gain;
-  *agc = config->dsp.baseband_agc;
-}
-
 static OutputModuleInterface s_output_atsc_api = {
-    .get_pipeline_requirements = output_atsc_get_pipeline_requirements,
     .validate_options = output_atsc_validate_options,
     .initialize = output_atsc_initialize,
     .reset = output_atsc_reset,

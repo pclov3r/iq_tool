@@ -22,6 +22,11 @@
 
 #define OPTIONS_COUNT(x) (int)(sizeof(x) / sizeof((x)[0]))
 
+static const char *const usages[] = {
+    "iq_tool -i <in_type> [in_file] -o <out_type> [out_file] [options]",
+    NULL,
+};
+
 // --- Helper: append a block of options into the flat options buffer ---
 static bool append_argparse_options(struct argparse_option *dest, int *total,
                                     int capacity,
@@ -72,10 +77,6 @@ void cli_print_usage(const char *prog_name, AppConfig *config,
                      MemoryArena *arena) {
   (void)prog_name;
   struct argparse argparse;
-  const char *const usages[] = {
-      "iq_tool -i <in_type> [in_file] -o <out_type> [out_file] [options]",
-      NULL,
-  };
 
   struct argparse_option *all_options =
       build_cli_options(config, arena, NULL, NULL);
@@ -324,10 +325,6 @@ bool cli_parse(int argc, char *argv[], AppContext *app) {
   }
 
   struct argparse argparse;
-  const char *const usages[] = {
-      "iq_tool -i <in_type> [in_file] -o <out_type> [out_file] [options]",
-      NULL,
-  };
   argparse_init(&argparse, all_options, usages, 0);
   argparse_describe(&argparse, NULL, NULL);
   int non_opt_argc = argparse_parse(&argparse, argc, (const char **)argv);
@@ -527,7 +524,7 @@ static bool validate_and_process_args(AppContext *app, int non_opt_argc,
 
   // --- Validate Audio Writer Early ---
   if (config->audio.resolved_path && config->audio.resolved_path[0] != '\0') {
-    if (!utility_verify_output_path(config, config->audio.resolved_path))
+    if (!utility_verify_output_path(config->audio.resolved_path))
       return false;
   }
 

@@ -28,7 +28,6 @@
 // --- Default Configuration ---
 #define HYDRASDR_DEFAULT_FILTER_ATTENUATION_DB 80.0f
 #define HYDRASDR_DEFAULT_SAMPLE_RATE 2500000.0
-#define HYDRASDR_DEFAULT_SAMPLE_FORMAT CS16
 #define HYDRASDR_DEFAULT_GAIN_VALUE 10
 #define HYDRASDR_DEFAULT_LNA_GAIN 5
 #define HYDRASDR_DEFAULT_MIXER_GAIN 5
@@ -435,7 +434,6 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
   int result;
-  bool success = false;
 
   HydraSDRContext *private_data = (HydraSDRContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(HydraSDRContext), true);
@@ -461,7 +459,7 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
     log_error("hydrasdr_open() failed: %s (%d)", hydrasdr_error_name(result),
               result);
     private_data->dev = NULL;
-    goto cleanup;
+    return false;
   }
 
   // --- STEP 1: Capability Query & Identify Board ---
@@ -484,20 +482,20 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
   if (result != HYDRASDR_SUCCESS) {
     log_error("Failed to get number of supported sample rates: %s (%d)",
               hydrasdr_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   uint32_t *rates = (uint32_t *)mem_arena_alloc(
       &app->process_chain.setup_arena, num_rates * sizeof(uint32_t), false);
   if (!rates) {
-    goto cleanup;
+    return false;
   }
 
   result = hydrasdr_get_samplerates(private_data->dev, rates, num_rates);
   if (result != HYDRASDR_SUCCESS) {
     log_error("Failed to get supported sample rates: %s (%d)",
               hydrasdr_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   bool rate_supported = false;
@@ -516,7 +514,7 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
     for (uint32_t rate_index = 0; rate_index < num_rates; rate_index++) {
       log_error("  %u Hz", rates[rate_index]);
     }
-    goto cleanup;
+    return false;
   }
 
   // Determine sample format and packing
@@ -556,7 +554,7 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
   }
 
   if (!input_hydrasdr_configure_device(private_data, config)) {
-    goto cleanup;
+    return false;
   }
 
   // Set Bias-T if requested
@@ -566,7 +564,7 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
     if (result != HYDRASDR_SUCCESS) {
       log_error("hydrasdr_set_rf_bias() failed: %s (%d)",
                 hydrasdr_error_name(result), result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -574,13 +572,7 @@ static bool input_hydrasdr_initialize(ModuleContext *context) {
       get_bytes_per_iq_sample(app->module.input_format);
   app->module.input_info.frames = -1;
 
-  success = true;
-
-cleanup:
-  if (!success) {
-    // Cleanup will be handled by input_hydrasdr_cleanup()
-  }
-  return success;
+  return true;
 }
 
 static void input_hydrasdr_stop_sample_queue_push(ModuleContext *context);

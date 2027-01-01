@@ -123,19 +123,7 @@ output_directpipe_get_cli_options(int *count) {
   return directpipe_cli_options;
 }
 
-static void directpipe_get_pipeline_requirements(const struct AppConfig *config,
-                                                 double *rate,
-                                                 SampleFormat *format,
-                                                 float *gain,
-                                                 struct OutputAgcConfig *agc) {
-  *rate = config->output_sample_rate.rate_hz;
-  *format = config->output_sample_format.format;
-  *gain = config->dsp.output_gain;
-  *agc = config->dsp.output_agc;
-}
-
 static OutputModuleInterface s_directpipe_api = {
-    .get_pipeline_requirements = directpipe_get_pipeline_requirements,
     .validate_options = NULL,
     .initialize = output_directpipe_initialize,
     .reset = NULL,

@@ -55,18 +55,17 @@ static bool resolve_process_chain_config(AppConfig *config, AppContext *app) {
   float target_gain = 0.0f;
   OutputAgcConfig target_agc = {0};
 
-  const Module *out_mod =
-      module_get(config->output_module.name, MODULE_TYPE_OUTPUT);
-  const struct OutputModuleInterface *out_api =
-      out_mod ? (const struct OutputModuleInterface *)out_mod->api : NULL;
-  if (out_api && out_api->get_pipeline_requirements) {
-    out_api->get_pipeline_requirements(config, &target_rate_hz, &target_format,
-                                       &target_gain, &target_agc);
-  } else {
+  // I/Q outputs take the output options, demodulators the baseband options
+  if (config->output_module.payload == PAYLOAD_IQ) {
     target_rate_hz = config->output_sample_rate.rate_hz;
     target_format = config->output_sample_format.format;
     target_gain = config->dsp.output_gain;
     target_agc = config->dsp.output_agc;
+  } else {
+    target_rate_hz = config->baseband_sample_rate.rate_hz;
+    target_format = config->baseband_sample_format.format;
+    target_gain = config->dsp.baseband_gain;
+    target_agc = config->dsp.baseband_agc;
   }
 
   // --- Step 2: Handle Smart Default (Missing Rate) ---

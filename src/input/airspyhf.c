@@ -222,7 +222,6 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
   int result;
-  bool success = false;
 
   AirspyHFContext *private_data = (AirspyHFContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(AirspyHFContext), true);
@@ -246,7 +245,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
   if (result != AIRSPYHF_SUCCESS) {
     log_error("airspyhf_open() failed: %d", result);
     private_data->dev = NULL;
-    goto cleanup;
+    return false;
   }
 
   // Read 128-bit Serial Number (4 chunks of 32-bits)
@@ -262,19 +261,19 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
   result = airspyhf_get_samplerates(private_data->dev, &num_rates, 0);
   if (result != AIRSPYHF_SUCCESS) {
     log_error("Failed to get number of supported sample rates: %d", result);
-    goto cleanup;
+    return false;
   }
 
   uint32_t *rates = (uint32_t *)mem_arena_alloc(
       &app->process_chain.setup_arena, num_rates * sizeof(uint32_t), false);
   if (!rates) {
-    goto cleanup;
+    return false;
   }
 
   result = airspyhf_get_samplerates(private_data->dev, rates, num_rates);
   if (result != AIRSPYHF_SUCCESS) {
     log_error("Failed to get supported sample rates: %d", result);
-    goto cleanup;
+    return false;
   }
 
   // Find if requested rate is supported
@@ -295,21 +294,21 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
     for (uint32_t rate_index = 0; rate_index < num_rates; rate_index++) {
       log_error("  %u Hz", rates[rate_index]);
     }
-    goto cleanup;
+    return false;
   }
 
   // Set sample rate
   result = airspyhf_set_samplerate(private_data->dev, requested_rate);
   if (result != AIRSPYHF_SUCCESS) {
     log_error("airspyhf_set_samplerate() failed: %d", result);
-    goto cleanup;
+    return false;
   }
 
   // Set frequency
   result = airspyhf_set_freq(private_data->dev, (uint32_t)config->rf_freq_hz);
   if (result != AIRSPYHF_SUCCESS) {
     log_error("airspyhf_set_freq() failed: %d", result);
-    goto cleanup;
+    return false;
   }
 
   // Airspy HF+ always outputs CF32
@@ -322,7 +321,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
       result = airspyhf_set_hf_agc(private_data->dev, 0);
       if (result != AIRSPYHF_SUCCESS) {
         log_error("airspyhf_set_hf_agc() failed: %d", result);
-        goto cleanup;
+        return false;
       }
       // Attenuation is set in 6 dB steps
       uint8_t attenuation_step =
@@ -333,7 +332,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
       result = airspyhf_set_hf_att(private_data->dev, attenuation_step);
       if (result != AIRSPYHF_SUCCESS) {
         log_error("airspyhf_set_hf_att() failed: %d", result);
-        goto cleanup;
+        return false;
       }
     } else {
       // Enable AGC
@@ -345,7 +344,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
       result = airspyhf_set_hf_agc(private_data->dev, 1);
       if (result != AIRSPYHF_SUCCESS) {
         log_error("airspyhf_set_hf_agc() failed: %d", result);
-        goto cleanup;
+        return false;
       }
       // Set AGC threshold
       uint8_t threshold =
@@ -353,7 +352,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
       result = airspyhf_set_hf_agc_threshold(private_data->dev, threshold);
       if (result != AIRSPYHF_SUCCESS) {
         log_error("airspyhf_set_hf_agc_threshold() failed: %d", result);
-        goto cleanup;
+        return false;
       }
     }
   } else {
@@ -362,12 +361,12 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
     result = airspyhf_set_hf_agc(private_data->dev, 1);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_hf_agc() failed: %d", result);
-      goto cleanup;
+      return false;
     }
     result = airspyhf_set_hf_agc_threshold(private_data->dev, 1);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_hf_agc_threshold() failed: %d", result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -377,13 +376,13 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
     result = airspyhf_set_hf_lna(private_data->dev, 1);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_hf_lna() failed: %d", result);
-      goto cleanup;
+      return false;
     }
   } else {
     result = airspyhf_set_hf_lna(private_data->dev, 0);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_hf_lna() failed: %d", result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -393,13 +392,13 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
     result = airspyhf_set_lib_dsp(private_data->dev, 0);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_lib_dsp() failed: %d", result);
-      goto cleanup;
+      return false;
     }
   } else {
     result = airspyhf_set_lib_dsp(private_data->dev, 1);
     if (result != AIRSPYHF_SUCCESS) {
       log_error("airspyhf_set_lib_dsp() failed: %d", result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -418,13 +417,7 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
   app->module.input_bytes_per_iq_sample = (get_bytes_per_iq_sample(CF32));
   app->module.input_info.frames = -1;
 
-  success = true;
-
-cleanup:
-  if (!success) {
-    // Cleanup will be handled by input_airspyhf_cleanup()
-  }
-  return success;
+  return true;
 }
 
 static void input_airspyhf_stop_sample_queue_push(ModuleContext *context);

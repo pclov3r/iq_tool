@@ -36,21 +36,16 @@
 
 // --- Struct to Define Split File Naming Suffixes ---
 typedef struct {
-  const char *detect_suffix; // Suffix pattern to detect (e.g., "_001.wav")
   const char *
       format_template; // Template to reconstruct the name (e.g., "%s_%0*d.wav")
   char separator;      // Separator character ('_', '.', etc.)
-  int default_width;   // Hardcoded digit padding width (e.g., 3)
 } SplitPattern;
 
 static const SplitPattern g_split_patterns[] = {
-    {"_%d.wav", "%s_%0*d.wav", '_',
-     3}, // capture_001.wav   (SDR Console, SDRuno, HDSDR, SDR#)
-    {" %d.wav", "%s %0*d.wav", ' ',
-     3}, // "capture 001.wav" (SDR Console space-separated)
-    {".%d.wav", "%s.%0*d.wav", '.',
-     3}, // capture.001.wav   (Alternative SDR# / Linux scripts)
-    {"-%d.wav", "%s-%0*d.wav", '-', 3}, // capture-001.wav   (HDSDR / Winrad)
+    {"%s_%0*d.wav", '_'}, // capture_001.wav (SDR Console, SDRuno, HDSDR, SDR#)
+    {"%s %0*d.wav", ' '}, // "capture 001.wav" (SDR Console space-separated)
+    {"%s.%0*d.wav", '.'}, // capture.001.wav (Alternative SDR# / Linux scripts)
+    {"%s-%0*d.wav", '-'}, // capture-001.wav (HDSDR / Winrad)
 };
 static const int g_num_patterns =
     sizeof(g_split_patterns) / sizeof(g_split_patterns[0]);
@@ -122,7 +117,7 @@ typedef struct {
   bool repeat_enabled;    // Loop state
 } WavInputContext;
 
-// --- Expat XML Metadata Handlers (Unmodified) ---
+// --- Expat XML Metadata Handlers ---
 
 static void XMLCALL expat_start_element_handler(void *userData,
                                                 const XML_Char *name,
@@ -527,9 +522,8 @@ static bool _parse_auxi_xml_expat(const unsigned char *chunk_data,
 
 static struct {
   double center_target_hz_arg;
-  bool wav_read_split; // Locally scoped boolean, bypassing any global
-                       // app_context edits
-  bool wav_repeat;     // Locally scoped boolean
+  bool wav_read_split;
+  bool wav_repeat;
 } s_wav_config = {
     .center_target_hz_arg = 0.0, .wav_read_split = false, .wav_repeat = false};
 
@@ -784,8 +778,7 @@ static bool input_wav_validate_options(AppContext *app) {
 
   char basename_buffer[APP_MAX_PATH_BUFFER];
   const char *base_filename = utility_get_basename_for_parsing(
-      config, basename_buffer, sizeof(basename_buffer),
-      &app->process_chain.setup_arena);
+      config, basename_buffer, sizeof(basename_buffer));
   if (base_filename) {
     bool filename_parsed = parse_sdr_metadata_from_filename(
         base_filename, &private_data->sdr_metadata);

@@ -35,7 +35,7 @@ static bool output_rawfile_validate_options(AppContext *app) {
 
   // The file is only opened in initialize(): opening it here would truncate an
   // existing file even if a later option check rejects the command line.
-  return utility_verify_output_path(config, path);
+  return utility_verify_output_path(path);
 }
 
 static bool output_rawfile_initialize(ModuleContext *context) {
@@ -109,17 +109,7 @@ output_rawfile_get_cli_options(int *count) {
 
 // --- The V-Table ---
 
-static void output_rawfile_get_pipeline_requirements(
-    const struct AppConfig *config, double *rate, SampleFormat *format,
-    float *gain, struct OutputAgcConfig *agc) {
-  *rate = config->output_sample_rate.rate_hz;
-  *format = config->output_sample_format.format;
-  *gain = config->dsp.output_gain;
-  *agc = config->dsp.output_agc;
-}
-
 static OutputModuleInterface s_output_rawfile_api = {
-    .get_pipeline_requirements = output_rawfile_get_pipeline_requirements,
     .validate_options = output_rawfile_validate_options,
     .initialize = output_rawfile_initialize,
     .reset = NULL,

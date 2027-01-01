@@ -7,7 +7,6 @@
 #include "app_context.h"
 #include "argparse.h"
 #include "log.h"
-#include "mem_arena.h"
 #include "platform.h"
 #include <ctype.h>
 #include <math.h>
@@ -41,9 +40,7 @@ const char *utility_format_size(long long size_bytes, char *buffer,
 }
 
 const char *utility_get_basename_for_parsing(const AppConfig *config,
-                                             char *buffer, size_t buffer_size,
-                                             MemoryArena *arena) {
-  (void)arena;
+                                             char *buffer, size_t buffer_size) {
   if (!config || !config->input_module.resolved_path || !buffer || buffer_size == 0) {
     return NULL;
   }
@@ -137,9 +134,7 @@ static bool utility_prompt_for_overwrite(const char *path_for_messages) {
   return true;
 }
 
-bool utility_verify_output_path(const AppConfig *config,
-                                const char *out_path_utf8) {
-  (void)config;
+bool utility_verify_output_path(const char *out_path_utf8) {
   if (!out_path_utf8)
     return true;
 

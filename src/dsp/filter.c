@@ -34,10 +34,8 @@ typedef struct FilterState {
   };
   FilterImplementationType type_actual;
   unsigned int block_size;
-  ComplexFloat *pre_fft_remainder_buffer;
-  unsigned int pre_fft_remainder_length;
-  ComplexFloat *post_fft_remainder_buffer;
-  unsigned int post_fft_remainder_length;
+  ComplexFloat *fft_remainder_buffer;
+  unsigned int fft_remainder_length;
   ComplexFloat *fft_scratch_buffer;
   bool apply_post_resample;
 } FilterState;
@@ -500,13 +498,11 @@ static unsigned int _execute_fft_filter_pass(FilterState *state,
                                              const ComplexFloat *input_buffer,
                                              unsigned int frames_in,
                                              ComplexFloat *output_buffer,
-                                             ComplexFloat *remainder_buffer,
-                                             unsigned int *remainder_length_ptr,
                                              SampleChunkState chunk_state) {
-  unsigned int old_remainder_length = *remainder_length_ptr;
+  unsigned int old_remainder_length = state->fft_remainder_length;
   unsigned int total_frames_to_process = old_remainder_length + frames_in;
 
-  memcpy(state->fft_scratch_buffer, remainder_buffer,
+  memcpy(state->fft_scratch_buffer, state->fft_remainder_buffer,
          old_remainder_length * sizeof(ComplexFloat));
   memcpy(state->fft_scratch_buffer + old_remainder_length, input_buffer,
          frames_in * sizeof(ComplexFloat));
@@ -564,10 +560,11 @@ static unsigned int _execute_fft_filter_pass(FilterState *state,
   unsigned int new_remainder_length =
       total_frames_to_process - processed_frames;
   if (new_remainder_length > 0) {
-    memmove(remainder_buffer, state->fft_scratch_buffer + processed_frames,
+    memmove(state->fft_remainder_buffer,
+            state->fft_scratch_buffer + processed_frames,
             new_remainder_length * sizeof(ComplexFloat));
   }
-  *remainder_length_ptr = new_remainder_length;
+  state->fft_remainder_length = new_remainder_length;
 
   return total_output_frames;
 }
@@ -859,8 +856,7 @@ static void dsp_filter_reset_api(void *state) {
   if (!fs)
     return;
 
-  fs->pre_fft_remainder_length = 0;
-  fs->post_fft_remainder_length = 0;
+  fs->fft_remainder_length = 0;
 
   switch (fs->type_actual) {
   case FILTER_IMPL_FIR_SYMMETRIC:
@@ -975,19 +971,11 @@ static void *dsp_filter_init(ModuleContext *context, double input_rate,
   }
 
   if (state->block_size > 0) {
-    if (config->dsp.filter.apply_post_resample) {
-      state->post_fft_remainder_buffer = (ComplexFloat *)mem_arena_alloc(
-          arena, state->block_size * sizeof(ComplexFloat), true);
-      if (!state->post_fft_remainder_buffer)
-        return NULL;
-      state->post_fft_remainder_length = 0;
-    } else {
-      state->pre_fft_remainder_buffer = (ComplexFloat *)mem_arena_alloc(
-          arena, state->block_size * sizeof(ComplexFloat), true);
-      if (!state->pre_fft_remainder_buffer)
-        return NULL;
-      state->pre_fft_remainder_length = 0;
-    }
+    state->fft_remainder_buffer = (ComplexFloat *)mem_arena_alloc(
+        arena, state->block_size * sizeof(ComplexFloat), true);
+    if (!state->fft_remainder_buffer)
+      return NULL;
+    state->fft_remainder_length = 0;
   }
 
   state->apply_post_resample = config->dsp.filter.apply_post_resample;
@@ -1030,16 +1018,8 @@ static SampleChunk *dsp_filter_process(void *state, SampleChunk *chunk) {
 
   case FILTER_IMPL_FFT_SYMMETRIC:
   case FILTER_IMPL_FFT_ASYMMETRIC: {
-    ComplexFloat *remainder_buffer = fs->apply_post_resample
-                                         ? fs->post_fft_remainder_buffer
-                                         : fs->pre_fft_remainder_buffer;
-    unsigned int *remainder_length_ptr = fs->apply_post_resample
-                                             ? &fs->post_fft_remainder_length
-                                             : &fs->pre_fft_remainder_length;
-
     unsigned int output_frames = _execute_fft_filter_pass(
-        fs, target_buffer, frames_in, target_buffer, remainder_buffer,
-        remainder_length_ptr, chunk->state);
+        fs, target_buffer, frames_in, target_buffer, chunk->state);
 
     if (fs->apply_post_resample) {
       chunk->frames_to_write = output_frames;

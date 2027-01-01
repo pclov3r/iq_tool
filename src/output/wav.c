@@ -53,19 +53,7 @@ static const struct argparse_option *output_wav_get_cli_options(int *count) {
  * and the shared functions from the common WAV module.
  */
 
-static void output_wav_get_pipeline_requirements(const struct AppConfig *config,
-                                                 double *rate,
-                                                 SampleFormat *format,
-                                                 float *gain,
-                                                 struct OutputAgcConfig *agc) {
-  *rate = config->output_sample_rate.rate_hz;
-  *format = config->output_sample_format.format;
-  *gain = config->dsp.output_gain;
-  *agc = config->dsp.output_agc;
-}
-
 static OutputModuleInterface s_output_wav_api = {
-    .get_pipeline_requirements = output_wav_get_pipeline_requirements,
     .validate_options = output_wav_common_validate_options,
     .initialize = output_wav_initialize,
     .reset = NULL,

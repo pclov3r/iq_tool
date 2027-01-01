@@ -62,12 +62,10 @@ const char *utility_format_size(long long size_bytes, char *buffer,
  * @param config The application configuration, containing the effective path.
  * @param buffer A character buffer to store the resulting basename.
  * @param buffer_size The size of the character buffer.
- * @param arena The memory arena, needed for temporary allocations on POSIX.
  * @return A pointer to the provided buffer containing the basename.
  */
 const char *utility_get_basename_for_parsing(const AppConfig *config,
-                                             char *buffer, size_t buffer_size,
-                                             MemoryArena *arena);
+                                             char *buffer, size_t buffer_size);
 
 /**
  * @brief A helper to safely add a new key-value pair to the summary info
@@ -163,8 +161,7 @@ static inline float utility_calculate_envelope_snr_db(double avg_power,
   return (float)snr_db;
 }
 
-bool utility_verify_output_path(const struct AppConfig *config,
-                                const char *out_path_utf8);
+bool utility_verify_output_path(const char *out_path_utf8);
 
 struct argparse;
 struct argparse_option;

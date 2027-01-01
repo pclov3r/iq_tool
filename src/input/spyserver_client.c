@@ -637,16 +637,16 @@ static bool input_spyserver_client_initialize(ModuleContext *context) {
       (double)actual_rate * (double)app->module.input_bytes_per_iq_sample;
 
   // Calculate total capacity based on the pre-buffer target and the headroom
-  // factor. e.g. 2.5s * 4.0 = 10.0s of total capacity.
+  // factor.
   size_t desired_buffer_size =
       (size_t)(bytes_per_sec * SPYSERVER_PREBUFFER_TARGET_SECONDS *
                SPYSERVER_BUFFER_HEADROOM_FACTOR);
 
-  // Sanity Clamp: Minimum 1MB
+  // Sanity Clamp: Never go below the minimum
   if (desired_buffer_size < SPYSERVER_RING_BUFFER_MIN_BYTES)
     desired_buffer_size = SPYSERVER_RING_BUFFER_MIN_BYTES;
 
-  // Hard Ceiling: Never exceed the absolute max defined in constants.h
+  // Hard Ceiling: Never exceed the absolute maximum
   if (desired_buffer_size > SPYSERVER_MAX_BUFFER_BYTES)
     desired_buffer_size = SPYSERVER_MAX_BUFFER_BYTES;
 

@@ -170,7 +170,6 @@ static bool input_hackrf_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
   int result;
-  bool success = false; // Assume failure until the very end
 
   HackrfContext *private_data = (HackrfContext *)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(HackrfContext), true);
@@ -186,7 +185,7 @@ static bool input_hackrf_initialize(ModuleContext *context) {
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_init() failed: %s (%d)", hackrf_error_name(result),
               result);
-    goto cleanup; // On error, jump to the single cleanup point
+    return false;
   }
 
   result = hackrf_open(&private_data->dev);
@@ -194,7 +193,7 @@ static bool input_hackrf_initialize(ModuleContext *context) {
     log_error("hackrf_open() failed: %s (%d)", hackrf_error_name(result),
               result);
     private_data->dev = NULL; // Ensure dev is NULL on failure
-    goto cleanup;
+    return false;
   }
   log_info("Found HackRF One.");
 
@@ -203,28 +202,28 @@ static bool input_hackrf_initialize(ModuleContext *context) {
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_set_sample_rate() failed: %s (%d)",
               hackrf_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   result = hackrf_set_freq(private_data->dev, (uint64_t)config->rf_freq_hz);
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_set_freq() failed: %s (%d)", hackrf_error_name(result),
               result);
-    goto cleanup;
+    return false;
   }
 
   result = hackrf_set_lna_gain(private_data->dev, s_hackrf_config.lna_gain);
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_set_lna_gain() failed: %s (%d)",
               hackrf_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   result = hackrf_set_vga_gain(private_data->dev, s_hackrf_config.vga_gain);
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_set_vga_gain() failed: %s (%d)",
               hackrf_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   result = hackrf_set_amp_enable(private_data->dev,
@@ -232,7 +231,7 @@ static bool input_hackrf_initialize(ModuleContext *context) {
   if (result != HACKRF_SUCCESS) {
     log_error("hackrf_set_amp_enable() failed: %s (%d)",
               hackrf_error_name(result), result);
-    goto cleanup;
+    return false;
   }
 
   if (config->sdr_general.bias_t_enable) {
@@ -240,7 +239,7 @@ static bool input_hackrf_initialize(ModuleContext *context) {
     if (result != HACKRF_SUCCESS) {
       log_error("hackrf_set_antenna_enable() failed: %s (%d)",
                 hackrf_error_name(result), result);
-      goto cleanup;
+      return false;
     }
   }
 
@@ -249,14 +248,7 @@ static bool input_hackrf_initialize(ModuleContext *context) {
       get_bytes_per_iq_sample(app->module.input_format);
   app->module.input_info.frames = -1;
 
-  success = true;
-
-cleanup:
-  if (!success) {
-    // The main application cleanup will call input_hackrf_cleanup(), which
-    // handles these.
-  }
-  return success;
+  return true;
 }
 
 static void input_hackrf_stop_sample_queue_push(ModuleContext *context);

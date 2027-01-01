@@ -196,8 +196,6 @@ static void sdrplay_unload_api(void) {
 }
 #endif
 
-extern pthread_mutex_t g_console_mutex;
-extern atomic_bool g_console_mutex_initialized;
 #define LINE_CLEAR_SEQUENCE "\r \r"
 
 // --- Private Module Configuration ---

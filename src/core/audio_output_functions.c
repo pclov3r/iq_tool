@@ -91,10 +91,7 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
 
   if (buffer_size_bytes == 0) {
     log_fatal("Invalid audio ring buffer size (0 bytes).");
-    if (context->wav_writer) {
-      sf_close(context->wav_writer);
-      context->wav_writer = NULL;
-    }
+    audio_output_destroy(context);
     return NULL;
   }
 
@@ -103,10 +100,7 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
       ring_buffer_create(buffer_size_bytes, &app->process_chain.setup_arena);
   if (!context->audio_ring_buffer) {
     log_fatal("Failed to create ring buffer.");
-    if (context->wav_writer) {
-      sf_close(context->wav_writer);
-      context->wav_writer = NULL;
-    }
+    audio_output_destroy(context);
     return NULL;
   }
   app->process_chain.audio_ring_buffer = context->audio_ring_buffer;
@@ -130,13 +124,7 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
   if (init_res != MA_SUCCESS) {
     log_fatal("Failed to initialize audio device: %s",
               ma_result_description(init_res));
-    app->process_chain.audio_ring_buffer = NULL;
-    ring_buffer_destroy(context->audio_ring_buffer);
-    context->audio_ring_buffer = NULL;
-    if (context->wav_writer) {
-      sf_close(context->wav_writer);
-      context->wav_writer = NULL;
-    }
+    audio_output_destroy(context);
     return NULL;
   }
   context->audio_device_initialized = true;
@@ -146,15 +134,7 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
   if (start_res != MA_SUCCESS) {
     log_fatal("Failed to open audio device: %s",
               ma_result_description(start_res));
-    ma_device_uninit(&context->audio_device);
-    context->audio_device_initialized = false;
-    app->process_chain.audio_ring_buffer = NULL;
-    ring_buffer_destroy(context->audio_ring_buffer);
-    context->audio_ring_buffer = NULL;
-    if (context->wav_writer) {
-      sf_close(context->wav_writer);
-      context->wav_writer = NULL;
-    }
+    audio_output_destroy(context);
     return NULL;
   }
 
