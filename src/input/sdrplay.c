@@ -224,6 +224,7 @@ typedef struct {
   sdrplay_api_DeviceParamsT *sdr_device_params;
   bool sdr_api_is_open;
   bool device_selected; // Tracks if SelectDevice was successful
+  bool hiz_port_selected;
   int16_t *interleave_buffer;
   atomic_int state;
   const char *bias_t_status; // Summary text; NULL when Bias-T wasn't requested
@@ -604,6 +605,249 @@ static void input_sdrplay_get_summary_info(const ModuleContext *context,
                                : "Disabled");
 }
 
+// Notches the hardware lacks are dropped with a warning so the log and the
+// summary only report what was actually enabled.
+static void configure_notch_filters(SdrplayContext *private_data) {
+  sdrplay_api_RxChannelParamsT *chParams =
+      private_data->sdr_device_params->rxChannelA;
+  sdrplay_api_DevParamsT *devParams =
+      private_data->sdr_device_params->devParams;
+  unsigned char hwVer = private_data->sdr_device->hwVer;
+  bool fm_notch_supported = false;
+  bool dab_notch_supported = false;
+  bool am_notch_supported = false;
+
+  if (hwVer == SDRPLAY_RSP1A_ID || hwVer == SDRPLAY_RSP1B_ID) {
+    fm_notch_supported = dab_notch_supported = true;
+    if (s_sdrplay_config.notch_fm)
+      devParams->rsp1aParams.rfNotchEnable = 1;
+    if (s_sdrplay_config.notch_dab)
+      devParams->rsp1aParams.rfDabNotchEnable = 1;
+  } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
+    fm_notch_supported = dab_notch_supported = true;
+    if (s_sdrplay_config.notch_fm)
+      devParams->rspDxParams.rfNotchEnable = 1;
+    if (s_sdrplay_config.notch_dab)
+      devParams->rspDxParams.rfDabNotchEnable = 1;
+  } else if (hwVer == SDRPLAY_RSPduo_ID) {
+    fm_notch_supported = dab_notch_supported = true;
+    // The AM notch sits on Tuner A's Hi-Z path
+    am_notch_supported = (private_data->sdr_device->tuner == sdrplay_api_Tuner_A);
+    if (s_sdrplay_config.notch_fm)
+      chParams->rspDuoTunerParams.rfNotchEnable = 1;
+    if (s_sdrplay_config.notch_dab)
+      chParams->rspDuoTunerParams.rfDabNotchEnable = 1;
+    if (s_sdrplay_config.notch_am && am_notch_supported)
+      chParams->rspDuoTunerParams.tuner1AmNotchEnable = 1;
+  } else if (hwVer == SDRPLAY_RSP2_ID) {
+    fm_notch_supported = true; // The RSP2 has a single broadband RF notch
+    if (s_sdrplay_config.notch_fm)
+      chParams->rsp2TunerParams.rfNotchEnable = 1;
+  }
+
+  if (s_sdrplay_config.notch_fm && !fm_notch_supported) {
+    log_warn("SDRplay: FM notch not supported on this device.");
+    s_sdrplay_config.notch_fm = false;
+  }
+  if (s_sdrplay_config.notch_dab && !dab_notch_supported) {
+    log_warn("SDRplay: DAB notch not supported on this device.");
+    s_sdrplay_config.notch_dab = false;
+  }
+  if (s_sdrplay_config.notch_am && !am_notch_supported) {
+    log_warn("SDRplay: AM notch is only available on RSPduo Tuner A.");
+    s_sdrplay_config.notch_am = false;
+  }
+  if (s_sdrplay_config.notch_fm)
+    log_info("SDRplay: FM Notch Enabled.");
+  if (s_sdrplay_config.notch_dab)
+    log_info("SDRplay: DAB Notch Enabled.");
+  if (s_sdrplay_config.notch_am)
+    log_info("SDRplay: AM Notch Enabled.");
+}
+
+static bool configure_antenna_and_bias_t(SdrplayContext *private_data,
+                                         const AppConfig *config) {
+  sdrplay_api_RxChannelParamsT *chParams =
+      private_data->sdr_device_params->rxChannelA;
+  sdrplay_api_DevParamsT *devParams =
+      private_data->sdr_device_params->devParams;
+  unsigned char hwVer = private_data->sdr_device->hwVer;
+  bool antenna_request_handled = false;
+  bool biast_request_handled = false;
+
+  if (s_sdrplay_config.antenna_port_name || config->sdr_general.bias_t_enable) {
+    switch (private_data->sdr_device->hwVer) {
+    case SDRPLAY_RSP1A_ID:
+    case SDRPLAY_RSP1B_ID:
+      if (config->sdr_general.bias_t_enable) {
+        chParams->rsp1aTunerParams.biasTEnable = 1;
+        biast_request_handled = true;
+      }
+      break;
+    case SDRPLAY_RSP2_ID:
+      if (config->sdr_general.bias_t_enable) {
+        chParams->rsp2TunerParams.biasTEnable = 1;
+        biast_request_handled = true;
+      }
+      if (s_sdrplay_config.antenna_port_name) {
+        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
+          chParams->rsp2TunerParams.antennaSel = sdrplay_api_Rsp2_ANTENNA_A;
+        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "B") == 0) {
+          chParams->rsp2TunerParams.antennaSel = sdrplay_api_Rsp2_ANTENNA_B;
+        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
+          chParams->rsp2TunerParams.amPortSel = sdrplay_api_Rsp2_AMPORT_1;
+          private_data->hiz_port_selected = true;
+        } else {
+          log_error("Invalid antenna port '%s' for RSP2. Use A, B, or HIZ.",
+                    s_sdrplay_config.antenna_port_name);
+          return false;
+        }
+        antenna_request_handled = true;
+      }
+      break;
+    case SDRPLAY_RSPduo_ID:
+      if (config->sdr_general.bias_t_enable) {
+        chParams->rspDuoTunerParams.biasTEnable = 1;
+        biast_request_handled = true;
+      }
+      if (s_sdrplay_config.antenna_port_name) {
+        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
+          // Port A is default, no change needed.
+        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
+          chParams->rspDuoTunerParams.tuner1AmPortSel =
+              sdrplay_api_RspDuo_AMPORT_1;
+          private_data->hiz_port_selected = true;
+        } else {
+          log_error("Invalid antenna port '%s' for RSPduo. Use A or HIZ.",
+                    s_sdrplay_config.antenna_port_name);
+          return false;
+        }
+        antenna_request_handled = true;
+      }
+      break;
+    case SDRPLAY_RSPdx_ID:
+    case SDRPLAY_RSPdxR2_ID:
+      if (config->sdr_general.bias_t_enable) {
+        devParams->rspDxParams.biasTEnable = 1;
+        biast_request_handled = true;
+      }
+      if (s_sdrplay_config.antenna_port_name) {
+        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
+          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_A;
+        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "B") == 0) {
+          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_B;
+        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "C") == 0) {
+          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_C;
+        } else {
+          log_error(
+              "Invalid antenna port '%s' for RSPdx/RSPdx-R2. Use A, B, or C.",
+              s_sdrplay_config.antenna_port_name);
+          return false;
+        }
+        antenna_request_handled = true;
+      }
+      break;
+    }
+  }
+
+  if (s_sdrplay_config.antenna_port_name && !antenna_request_handled) {
+    log_warn("Antenna selection not applicable for the detected device.");
+  }
+  if (config->sdr_general.bias_t_enable && !biast_request_handled) {
+    log_warn("Bias-T is not supported on the detected device.");
+    private_data->bias_t_status = "Not supported";
+  } else if (config->sdr_general.bias_t_enable) {
+    // The Bias-T only powers one connector: antenna port B on the RSP2 and
+    // RSPdx, the Tuner 2 port on the RSPduo. It stays enabled as requested;
+    // the warning explains why an active antenna elsewhere gets no power.
+    private_data->bias_t_status = "Enabled";
+    const char *receive_port = NULL;
+    if (hwVer == SDRPLAY_RSP2_ID) {
+      if (private_data->hiz_port_selected)
+        receive_port = "the Hi-Z port";
+      else if (chParams->rsp2TunerParams.antennaSel !=
+               sdrplay_api_Rsp2_ANTENNA_B)
+        receive_port = "port A";
+    } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
+      if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_A)
+        receive_port = "port A";
+      else if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_C)
+        receive_port = "port C";
+    }
+    if (receive_port) {
+      log_warn("SDRplay: Bias-T only powers antenna port B, but this run "
+               "receives on %s. Use --sdrplay-antenna B for an active antenna.",
+               receive_port);
+      private_data->bias_t_status = "Enabled (port B, not the port in use)";
+    } else if (hwVer == SDRPLAY_RSPduo_ID &&
+               private_data->sdr_device->tuner != sdrplay_api_Tuner_B) {
+      log_warn("SDRplay: RSPduo Bias-T only powers the Tuner 2 port, but this "
+               "tool receives on Tuner 1.");
+      private_data->bias_t_status = "Enabled (Tuner 2, not the tuner in use)";
+    }
+  }
+
+  return true;
+}
+
+static bool configure_gain(SdrplayContext *private_data,
+                           const AppConfig *config) {
+  sdrplay_api_RxChannelParamsT *chParams =
+      private_data->sdr_device_params->rxChannelA;
+
+  if (s_sdrplay_config.lna_state_provided ||
+      s_sdrplay_config.if_gain_db_provided) {
+    chParams->ctrlParams.agc.enable = sdrplay_api_AGC_DISABLE;
+    log_info("SDRplay: AGC disabled due to manual gain setting.");
+  }
+
+  if (s_sdrplay_config.if_gain_db_provided) {
+    chParams->tunerParams.gain.minGr = sdrplay_api_EXTENDED_MIN_GR;
+    chParams->tunerParams.gain.gRdB = -s_sdrplay_config.if_gain_db;
+  }
+
+  if (s_sdrplay_config.lna_state_provided) {
+    int num_lna_states = get_num_lna_states(
+        private_data->sdr_device->hwVer, config->rf_freq_hz,
+        private_data->hiz_port_selected);
+    if (s_sdrplay_config.lna_state_target >= 0.0f) {
+      float target = s_sdrplay_config.lna_state_target;
+      if (target > 100.0f)
+        target = 100.0f;
+      // In our CLI mapping, State 0 is minimum gain, and higher states provide
+      // more gain. By default, we use floor() to round down, inherently
+      // favoring slightly LESS gain on ties to protect the SDRplay's ADC from
+      // clipping. If the user explicitly asks to round up, we use ceil().
+      if (s_sdrplay_config.lna_round_up) {
+        s_sdrplay_config.lna_state =
+            (int)ceil((target / 100.0f) * (num_lna_states - 1));
+      } else {
+        s_sdrplay_config.lna_state =
+            (int)floor((target / 100.0f) * (num_lna_states - 1));
+      }
+      log_info("SDRplay: LNA target %.1f%% mapped to LNA state %d (%d states "
+               "available).",
+               target, s_sdrplay_config.lna_state, num_lna_states);
+    }
+    if (s_sdrplay_config.lna_state < 0 ||
+        s_sdrplay_config.lna_state >= num_lna_states) {
+      log_error("Invalid LNA state '%d'. Valid range for this device/frequency "
+                "is 0 (min gain) to %d (max gain).",
+                s_sdrplay_config.lna_state, num_lna_states - 1);
+      return false;
+    }
+    // Invert the user's gain level to map to the API's LNAstate.
+    // The user provides a level where 0 = min gain and (num_lna_states - 1) =
+    // max gain. The API expects an LNAstate where 0 = max gain (min reduction)
+    // and (num_lna_states - 1) = min gain (max reduction). Therefore, we apply
+    // the formula: LNAstate = (Total States - 1) - User Level.
+    int lna_state_for_api = (num_lna_states - 1) - s_sdrplay_config.lna_state;
+    chParams->tunerParams.gain.LNAstate = lna_state_for_api;
+  }
+
+  return true;
+}
+
 static bool input_sdrplay_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
@@ -756,225 +1000,11 @@ static bool input_sdrplay_initialize(ModuleContext *context) {
   // undocumented and extremely brittle LO-to-filter mappings that crash the
   // process_chain without warning. It is currently disabled. Good luck!
 
-  bool antenna_request_handled = false;
-  bool biast_request_handled = false;
-  bool hiz_port_selected = false;
-
-  // --- NOTCH FILTER LOGIC ---
-  // Notches the hardware lacks are dropped with a warning so the log and the
-  // summary only report what was actually enabled.
-  unsigned char hwVer = private_data->sdr_device->hwVer;
-  bool fm_notch_supported = false;
-  bool dab_notch_supported = false;
-  bool am_notch_supported = false;
-
-  if (hwVer == SDRPLAY_RSP1A_ID || hwVer == SDRPLAY_RSP1B_ID) {
-    fm_notch_supported = dab_notch_supported = true;
-    if (s_sdrplay_config.notch_fm)
-      devParams->rsp1aParams.rfNotchEnable = 1;
-    if (s_sdrplay_config.notch_dab)
-      devParams->rsp1aParams.rfDabNotchEnable = 1;
-  } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
-    fm_notch_supported = dab_notch_supported = true;
-    if (s_sdrplay_config.notch_fm)
-      devParams->rspDxParams.rfNotchEnable = 1;
-    if (s_sdrplay_config.notch_dab)
-      devParams->rspDxParams.rfDabNotchEnable = 1;
-  } else if (hwVer == SDRPLAY_RSPduo_ID) {
-    fm_notch_supported = dab_notch_supported = true;
-    // The AM notch sits on Tuner A's Hi-Z path
-    am_notch_supported = (private_data->sdr_device->tuner == sdrplay_api_Tuner_A);
-    if (s_sdrplay_config.notch_fm)
-      chParams->rspDuoTunerParams.rfNotchEnable = 1;
-    if (s_sdrplay_config.notch_dab)
-      chParams->rspDuoTunerParams.rfDabNotchEnable = 1;
-    if (s_sdrplay_config.notch_am && am_notch_supported)
-      chParams->rspDuoTunerParams.tuner1AmNotchEnable = 1;
-  } else if (hwVer == SDRPLAY_RSP2_ID) {
-    fm_notch_supported = true; // The RSP2 has a single broadband RF notch
-    if (s_sdrplay_config.notch_fm)
-      chParams->rsp2TunerParams.rfNotchEnable = 1;
-  }
-
-  if (s_sdrplay_config.notch_fm && !fm_notch_supported) {
-    log_warn("SDRplay: FM notch not supported on this device.");
-    s_sdrplay_config.notch_fm = false;
-  }
-  if (s_sdrplay_config.notch_dab && !dab_notch_supported) {
-    log_warn("SDRplay: DAB notch not supported on this device.");
-    s_sdrplay_config.notch_dab = false;
-  }
-  if (s_sdrplay_config.notch_am && !am_notch_supported) {
-    log_warn("SDRplay: AM notch is only available on RSPduo Tuner A.");
-    s_sdrplay_config.notch_am = false;
-  }
-  if (s_sdrplay_config.notch_fm)
-    log_info("SDRplay: FM Notch Enabled.");
-  if (s_sdrplay_config.notch_dab)
-    log_info("SDRplay: DAB Notch Enabled.");
-  if (s_sdrplay_config.notch_am)
-    log_info("SDRplay: AM Notch Enabled.");
-
-  if (s_sdrplay_config.antenna_port_name || config->sdr_general.bias_t_enable) {
-    switch (private_data->sdr_device->hwVer) {
-    case SDRPLAY_RSP1A_ID:
-    case SDRPLAY_RSP1B_ID:
-      if (config->sdr_general.bias_t_enable) {
-        chParams->rsp1aTunerParams.biasTEnable = 1;
-        biast_request_handled = true;
-      }
-      break;
-    case SDRPLAY_RSP2_ID:
-      if (config->sdr_general.bias_t_enable) {
-        chParams->rsp2TunerParams.biasTEnable = 1;
-        biast_request_handled = true;
-      }
-      if (s_sdrplay_config.antenna_port_name) {
-        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
-          chParams->rsp2TunerParams.antennaSel = sdrplay_api_Rsp2_ANTENNA_A;
-        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "B") == 0) {
-          chParams->rsp2TunerParams.antennaSel = sdrplay_api_Rsp2_ANTENNA_B;
-        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
-          chParams->rsp2TunerParams.amPortSel = sdrplay_api_Rsp2_AMPORT_1;
-          hiz_port_selected = true;
-        } else {
-          log_error("Invalid antenna port '%s' for RSP2. Use A, B, or HIZ.",
-                    s_sdrplay_config.antenna_port_name);
-          goto cleanup;
-        }
-        antenna_request_handled = true;
-      }
-      break;
-    case SDRPLAY_RSPduo_ID:
-      if (config->sdr_general.bias_t_enable) {
-        chParams->rspDuoTunerParams.biasTEnable = 1;
-        biast_request_handled = true;
-      }
-      if (s_sdrplay_config.antenna_port_name) {
-        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
-          // Port A is default, no change needed.
-        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "HIZ") == 0) {
-          chParams->rspDuoTunerParams.tuner1AmPortSel =
-              sdrplay_api_RspDuo_AMPORT_1;
-          hiz_port_selected = true;
-        } else {
-          log_error("Invalid antenna port '%s' for RSPduo. Use A or HIZ.",
-                    s_sdrplay_config.antenna_port_name);
-          goto cleanup;
-        }
-        antenna_request_handled = true;
-      }
-      break;
-    case SDRPLAY_RSPdx_ID:
-    case SDRPLAY_RSPdxR2_ID:
-      if (config->sdr_general.bias_t_enable) {
-        devParams->rspDxParams.biasTEnable = 1;
-        biast_request_handled = true;
-      }
-      if (s_sdrplay_config.antenna_port_name) {
-        if (strcasecmp(s_sdrplay_config.antenna_port_name, "A") == 0) {
-          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_A;
-        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "B") == 0) {
-          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_B;
-        } else if (strcasecmp(s_sdrplay_config.antenna_port_name, "C") == 0) {
-          devParams->rspDxParams.antennaSel = sdrplay_api_RspDx_ANTENNA_C;
-        } else {
-          log_error(
-              "Invalid antenna port '%s' for RSPdx/RSPdx-R2. Use A, B, or C.",
-              s_sdrplay_config.antenna_port_name);
-          goto cleanup;
-        }
-        antenna_request_handled = true;
-      }
-      break;
-    }
-  }
-
-  if (s_sdrplay_config.antenna_port_name && !antenna_request_handled) {
-    log_warn("Antenna selection not applicable for the detected device.");
-  }
-  if (config->sdr_general.bias_t_enable && !biast_request_handled) {
-    log_warn("Bias-T is not supported on the detected device.");
-    private_data->bias_t_status = "Not supported";
-  } else if (config->sdr_general.bias_t_enable) {
-    // The Bias-T only powers one connector: antenna port B on the RSP2 and
-    // RSPdx, the Tuner 2 port on the RSPduo. It stays enabled as requested;
-    // the warning explains why an active antenna elsewhere gets no power.
-    private_data->bias_t_status = "Enabled";
-    const char *receive_port = NULL;
-    if (hwVer == SDRPLAY_RSP2_ID) {
-      if (hiz_port_selected)
-        receive_port = "the Hi-Z port";
-      else if (chParams->rsp2TunerParams.antennaSel !=
-               sdrplay_api_Rsp2_ANTENNA_B)
-        receive_port = "port A";
-    } else if (hwVer == SDRPLAY_RSPdx_ID || hwVer == SDRPLAY_RSPdxR2_ID) {
-      if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_A)
-        receive_port = "port A";
-      else if (devParams->rspDxParams.antennaSel == sdrplay_api_RspDx_ANTENNA_C)
-        receive_port = "port C";
-    }
-    if (receive_port) {
-      log_warn("SDRplay: Bias-T only powers antenna port B, but this run "
-               "receives on %s. Use --sdrplay-antenna B for an active antenna.",
-               receive_port);
-      private_data->bias_t_status = "Enabled (port B, not the port in use)";
-    } else if (hwVer == SDRPLAY_RSPduo_ID &&
-               private_data->sdr_device->tuner != sdrplay_api_Tuner_B) {
-      log_warn("SDRplay: RSPduo Bias-T only powers the Tuner 2 port, but this "
-               "tool receives on Tuner 1.");
-      private_data->bias_t_status = "Enabled (Tuner 2, not the tuner in use)";
-    }
-  }
-
-  if (s_sdrplay_config.lna_state_provided ||
-      s_sdrplay_config.if_gain_db_provided) {
-    chParams->ctrlParams.agc.enable = sdrplay_api_AGC_DISABLE;
-    log_info("SDRplay: AGC disabled due to manual gain setting.");
-  }
-
-  if (s_sdrplay_config.if_gain_db_provided) {
-    chParams->tunerParams.gain.minGr = sdrplay_api_EXTENDED_MIN_GR;
-    chParams->tunerParams.gain.gRdB = -s_sdrplay_config.if_gain_db;
-  }
-
-  if (s_sdrplay_config.lna_state_provided) {
-    int num_lna_states = get_num_lna_states(
-        private_data->sdr_device->hwVer, config->rf_freq_hz, hiz_port_selected);
-    if (s_sdrplay_config.lna_state_target >= 0.0f) {
-      float target = s_sdrplay_config.lna_state_target;
-      if (target > 100.0f)
-        target = 100.0f;
-      // In our CLI mapping, State 0 is minimum gain, and higher states provide
-      // more gain. By default, we use floor() to round down, inherently
-      // favoring slightly LESS gain on ties to protect the SDRplay's ADC from
-      // clipping. If the user explicitly asks to round up, we use ceil().
-      if (s_sdrplay_config.lna_round_up) {
-        s_sdrplay_config.lna_state =
-            (int)ceil((target / 100.0f) * (num_lna_states - 1));
-      } else {
-        s_sdrplay_config.lna_state =
-            (int)floor((target / 100.0f) * (num_lna_states - 1));
-      }
-      log_info("SDRplay: LNA target %.1f%% mapped to LNA state %d (%d states "
-               "available).",
-               target, s_sdrplay_config.lna_state, num_lna_states);
-    }
-    if (s_sdrplay_config.lna_state < 0 ||
-        s_sdrplay_config.lna_state >= num_lna_states) {
-      log_error("Invalid LNA state '%d'. Valid range for this device/frequency "
-                "is 0 (min gain) to %d (max gain).",
-                s_sdrplay_config.lna_state, num_lna_states - 1);
-      goto cleanup;
-    }
-    // Invert the user's gain level to map to the API's LNAstate.
-    // The user provides a level where 0 = min gain and (num_lna_states - 1) =
-    // max gain. The API expects an LNAstate where 0 = max gain (min reduction)
-    // and (num_lna_states - 1) = min gain (max reduction). Therefore, we apply
-    // the formula: LNAstate = (Total States - 1) - User Level.
-    int lna_state_for_api = (num_lna_states - 1) - s_sdrplay_config.lna_state;
-    chParams->tunerParams.gain.LNAstate = lna_state_for_api;
-  }
+  configure_notch_filters(private_data);
+  if (!configure_antenna_and_bias_t(private_data, config))
+    goto cleanup;
+  if (!configure_gain(private_data, config))
+    goto cleanup;
 
   app->module.input_format = CS16;
   app->module.input_bytes_per_iq_sample =
