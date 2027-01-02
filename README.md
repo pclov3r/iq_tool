@@ -31,6 +31,7 @@ Second, it's worth knowing that this was a learning project for me. I chose to u
 *   **Flexible Inputs:**
     *   **WAV Files:** Reads standard 8-bit and 16-bit complex (I/Q) WAV files.
     *   **Raw I/Q Files:** Just point it at a headerless file, but you have to tell it the sample rate and format.
+    *   **Jumping in a Recording:** With a WAV or raw I/Q file as the input, press `+` or `-` to jump 10 seconds forward or back, whatever the output is. When `mpv` plays from the same terminal, start it with `--no-input-terminal`, or it takes the keys.
     *   **SDR Hardware:** Streams directly from **RTL-SDR**, **SDRplay**, **HackRF**, **Airspy**, **Airspy HF+**, **BladeRF**, and **HydraSDR** devices.
     *   **SpyServer Support:** Connect to networked SpyServer instances.
 *   **WAV Metadata Parsing:** Automatically reads metadata from SDR I/Q captures for automatic frequency correction.
@@ -464,7 +465,7 @@ The sequence of threads and their responsibilities are as follows:
 2.  **Chunker Thread:**
     The bridge between raw data and the DSP chain. 
     *   **In Live Mode:** It "sips" data from the lock-free input ring buffer, parses packet headers, performs format conversion to complex float (`cf32`), and populates `SampleChunk` structures.
-    *   **In File Mode:** It reads raw data directly from the disk and formats chunks.
+    *   **In File Mode:** It reads raw data directly from the disk and formats chunks. It also carries out jumps in the recording: it takes back the chunks still waiting in the chain, moves to the new position and sends a reset ahead of the new samples.
     Once a `SampleChunk` is filled, the Chunker thread pushes it into the DSP queue (`chunker_output_queue`).
 
 3.  **Dynamic DSP Thread(s):**

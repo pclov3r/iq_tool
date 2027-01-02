@@ -712,6 +712,7 @@ static OutputModuleInterface s_output_am_api = {
     .initialize = output_am_initialize,
     .write_chunk = output_am_write_chunk,
     .reset = output_am_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_am_flush,
     .cleanup = output_am_cleanup,
     .get_summary_info = output_am_get_summary_info,

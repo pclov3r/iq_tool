@@ -3200,6 +3200,7 @@ static OutputModuleInterface s_output_wfmhd_api = {
     .initialize = output_wfmhd_initialize,
     .write_chunk = output_wfmhd_write_chunk,
     .reset = output_wfmhd_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_wfmhd_flush,
     .cleanup = output_wfmhd_cleanup,
     .get_summary_info = output_wfmhd_get_summary_info,

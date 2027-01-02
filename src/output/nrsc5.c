@@ -878,6 +878,7 @@ static OutputModuleInterface s_output_nrsc5_api = {
     .initialize = output_nrsc5_initialize,
     .write_chunk = output_nrsc5_write_chunk,
     .reset = output_nrsc5_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_nrsc5_flush,
     .cleanup = output_nrsc5_cleanup,
     .get_summary_info = output_nrsc5_get_summary_info,

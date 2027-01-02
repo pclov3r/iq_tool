@@ -215,6 +215,13 @@ void *queue_try_dequeue(Queue *queue) {
   return item;
 }
 
+size_t queue_get_count(Queue *queue) {
+  pthread_mutex_lock(&queue->mutex);
+  size_t count = queue->count;
+  pthread_mutex_unlock(&queue->mutex);
+  return count;
+}
+
 void queue_drain(Queue *queue) {
   if (!queue ||
       !queue_state_is_live(

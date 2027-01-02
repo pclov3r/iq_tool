@@ -115,6 +115,8 @@ typedef struct {
   int total_files;        // Total number of files found in sequence
   int current_file_index; // Index of the currently open file in file_list
   bool repeat_enabled;    // Loop state
+  // Where each file starts in the sequence
+  sf_count_t *file_start_frames;
 } WavInputContext;
 
 // --- Expat XML Metadata Handlers ---
@@ -628,6 +630,12 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
     log_fatal("Failed to allocate memory for split WAV file list in arena.");
     return false;
   }
+  wav_input->file_start_frames = (sf_count_t *)mem_arena_alloc(
+      arena, sizeof(sf_count_t) * file_count, true);
+  if (!wav_input->file_start_frames) {
+    log_fatal("Failed to allocate memory for split WAV positions in arena.");
+    return false;
+  }
   sf_count_t cumulative_frames = 0;
 
   for (int file_index = 0; file_index < file_count; file_index++) {
@@ -661,6 +669,7 @@ static bool _probe_split_sequence(WavInputContext *wav_input,
         sf_close(temp_file);
         return false;
       }
+      wav_input->file_start_frames[file_index] = cumulative_frames;
       cumulative_frames += temp_file_info.frames;
       sf_close(temp_file);
     } else {
@@ -717,6 +726,10 @@ static bool input_wav_validate_options(AppContext *app) {
   private_data->file_list = (char **)mem_arena_alloc(
       &app->process_chain.setup_arena, sizeof(char *) * 1, true);
   if (!private_data->file_list)
+    return false;
+  private_data->file_start_frames = (sf_count_t *)mem_arena_alloc(
+      &app->process_chain.setup_arena, sizeof(sf_count_t) * 1, true);
+  if (!private_data->file_start_frames)
     return false;
   private_data->file_list[0] =
       mem_arena_strdup(&app->process_chain.setup_arena, input_path);
@@ -879,6 +892,43 @@ static bool input_wav_initialize(ModuleContext *context) {
   return true;
 }
 
+// Opens a file of the list in place of the current one
+static bool switch_to_file(ModuleContext *context, int file_index) {
+  AppContext *app = context->app;
+  WavInputContext *wav_input =
+      (WavInputContext *)app->module.input_private_data;
+
+  SF_INFO new_sfinfo;
+  memset(&new_sfinfo, 0, sizeof(SF_INFO));
+  sf_close(wav_input->infile);
+  wav_input->current_file_index = file_index;
+  wav_input->infile =
+      sf_open(wav_input->file_list[file_index], SFM_READ, &new_sfinfo);
+
+  if (!wav_input->infile) {
+    log_fatal("Failed to open WAV file: %s", wav_input->file_list[file_index]);
+    request_forceful_shutdown("WAV file failed to open.", app);
+    return false;
+  }
+
+  // Strict format validation across boundaries
+  if (!is_supported_wav_container(new_sfinfo.format) ||
+      (new_sfinfo.format & SF_FORMAT_SUBMASK) !=
+          (wav_input->sfinfo.format & SF_FORMAT_SUBMASK) ||
+      (double)new_sfinfo.samplerate != context->config->input_sample_rate_hz ||
+      new_sfinfo.channels != wav_input->sfinfo.channels) {
+    log_fatal("WAV file format mismatch! (Expected Rate: %.15g, Chans: %d, "
+              "Subtype: 0x%04X)",
+              context->config->input_sample_rate_hz, wav_input->sfinfo.channels,
+              wav_input->sfinfo.format & SF_FORMAT_SUBMASK);
+    sf_close(wav_input->infile);
+    wav_input->infile = NULL;
+    request_forceful_shutdown("WAV file format mismatch.", app);
+    return false;
+  }
+  return true;
+}
+
 static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
                                    size_t bytes_to_read) {
   AppContext *app = context->app;
@@ -910,78 +960,17 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
       // list
       if (wav_input->split_enabled &&
           (wav_input->current_file_index < wav_input->total_files - 1)) {
-        sf_close(wav_input->infile);
-        wav_input->current_file_index++;
-
+        int next_file_index = wav_input->current_file_index + 1;
         log_info("Transitioning to split file: %s",
-                 wav_input->file_list[wav_input->current_file_index]);
-
-        SF_INFO new_sfinfo;
-        memset(&new_sfinfo, 0, sizeof(SF_INFO));
-        wav_input->infile =
-            sf_open(wav_input->file_list[wav_input->current_file_index],
-                    SFM_READ, &new_sfinfo);
-
-        if (!wav_input->infile) {
-          log_fatal("Failed to open next split file: %s",
-                    wav_input->file_list[wav_input->current_file_index]);
-          request_forceful_shutdown("Next split file failed to open.", app);
+                 wav_input->file_list[next_file_index]);
+        if (!switch_to_file(context, next_file_index))
           return 0;
-        }
-
-        // Strict format validation across boundaries
-        if (!is_supported_wav_container(new_sfinfo.format) ||
-            (new_sfinfo.format & SF_FORMAT_SUBMASK) !=
-                (wav_input->sfinfo.format & SF_FORMAT_SUBMASK) ||
-            (double)new_sfinfo.samplerate !=
-                context->config->input_sample_rate_hz ||
-            new_sfinfo.channels != wav_input->sfinfo.channels) {
-          log_fatal("Next split file format mismatch! (Expected Rate: %.15g, "
-                    "Chans: %d, Subtype: 0x%04X)",
-                    context->config->input_sample_rate_hz,
-                    wav_input->sfinfo.channels,
-                    wav_input->sfinfo.format & SF_FORMAT_SUBMASK);
-          sf_close(wav_input->infile);
-          wav_input->infile = NULL;
-          request_forceful_shutdown("Format mismatch during rollover.", app);
-          return 0;
-        }
       } else if (wav_input->repeat_enabled) {
         // Loop back to the very first file in the list (works for both single
         // and split-WAV!)
-        sf_close(wav_input->infile);
-        wav_input->current_file_index = 0;
-
         log_info("Looping WAV input back to start.");
-
-        SF_INFO new_sfinfo;
-        memset(&new_sfinfo, 0, sizeof(SF_INFO));
-        wav_input->infile =
-            sf_open(wav_input->file_list[0], SFM_READ, &new_sfinfo);
-
-        if (!wav_input->infile) {
-          log_fatal("Failed to reopen first WAV file during loop.");
-          request_forceful_shutdown("WAV loop reopen failed.", app);
+        if (!switch_to_file(context, 0))
           return 0;
-        }
-
-        // Strict format validation across boundaries
-        if (!is_supported_wav_container(new_sfinfo.format) ||
-            (new_sfinfo.format & SF_FORMAT_SUBMASK) !=
-                (wav_input->sfinfo.format & SF_FORMAT_SUBMASK) ||
-            (double)new_sfinfo.samplerate !=
-                context->config->input_sample_rate_hz ||
-            new_sfinfo.channels != wav_input->sfinfo.channels) {
-          log_fatal("Format mismatch on loop reopen! (Expected Rate: %.15g, "
-                    "Chans: %d, Subtype: 0x%04X)",
-                    context->config->input_sample_rate_hz,
-                    wav_input->sfinfo.channels,
-                    wav_input->sfinfo.format & SF_FORMAT_SUBMASK);
-          sf_close(wav_input->infile);
-          wav_input->infile = NULL;
-          request_forceful_shutdown("Format mismatch during loop.", app);
-          return 0;
-        }
       } else {
         // True EOF reached (no more files left in sequence)
         break;
@@ -990,6 +979,22 @@ static size_t input_wav_read_chunk(ModuleContext *context, void *buffer,
   }
 
   return bytes_read_total;
+}
+
+static bool input_wav_seek(ModuleContext *context, int64_t frame) {
+  WavInputContext *wav_input =
+      (WavInputContext *)context->app->module.input_private_data;
+
+  int file_index = wav_input->total_files - 1;
+  while (file_index > 0 && wav_input->file_start_frames[file_index] > frame)
+    file_index--;
+  if (file_index != wav_input->current_file_index &&
+      !switch_to_file(context, file_index))
+    return false;
+
+  return sf_seek(wav_input->infile,
+                 frame - wav_input->file_start_frames[file_index],
+                 SEEK_SET) >= 0;
 }
 
 static void input_wav_cleanup(ModuleContext *context) {
@@ -1133,6 +1138,7 @@ static void input_wav_get_summary_info(const ModuleContext *context,
 static InputModuleInterface s_input_wav_api = {
     .initialize = input_wav_initialize,
     .read_chunk = input_wav_read_chunk,
+    .seek = input_wav_seek,
     .cleanup = input_wav_cleanup,
     .get_summary_info = input_wav_get_summary_info,
     .validate_options = input_wav_validate_options,

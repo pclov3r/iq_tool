@@ -94,6 +94,13 @@ void *queue_dequeue(Queue *queue);
 void *queue_try_dequeue(Queue *queue);
 
 /**
+ * @brief Counts the items in the queue.
+ * @param queue Pointer to the queue.
+ * @return The number of items.
+ */
+size_t queue_get_count(Queue *queue);
+
+/**
  * @brief Transitions queue to DRAINING state (rejects new enqueues, wakes
  * workers to drain).
  *

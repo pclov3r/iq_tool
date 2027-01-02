@@ -165,6 +165,14 @@ static size_t input_rawfile_read_chunk(ModuleContext *context, void *buffer,
   return bytes_read_total;
 }
 
+static bool input_rawfile_seek(ModuleContext *context, int64_t frame) {
+  const ModuleState *module = &context->app->module;
+  RawfileInputContext *private_data =
+      (RawfileInputContext *)module->input_private_data;
+  return platform_file_seek(private_data->infile,
+                            frame * (int64_t)module->input_bytes_per_iq_sample);
+}
+
 static void input_rawfile_cleanup(ModuleContext *context) {
   AppContext *app = context->app;
   if (app->module.input_private_data) {
@@ -228,6 +236,7 @@ static bool input_rawfile_pre_stream_iq_correction(ModuleContext *context) {
 static InputModuleInterface s_input_rawfile_api = {
     .initialize = input_rawfile_initialize,
     .read_chunk = input_rawfile_read_chunk,
+    .seek = input_rawfile_seek,
     .cleanup = input_rawfile_cleanup,
     .get_summary_info = input_rawfile_get_summary_info,
     .validate_options = input_rawfile_validate_options,

@@ -9,9 +9,33 @@
 
 #include <stdbool.h>
 
+struct AppContext;
+
 void *process_chain_thread_input(void *arg);
 void *process_chain_thread_chunker(void *arg);
 void *process_chain_thread_output(void *arg);
+
+/**
+ * @brief Tells whether jumps in the input are possible: in every recording of
+ * known length, whatever the output is.
+ * @param app The application context.
+ * @return true if process_chain_request_seek() may be called.
+ */
+bool process_chain_can_seek(const struct AppContext *app);
+
+typedef enum {
+  SEEK_BACKWARD = -1,
+  SEEK_FORWARD = 1,
+} SeekDirection;
+
+/**
+ * @brief Asks for a jump of SEEK_STEP_SECONDS in the input file, which the
+ * chunker thread then carries out. Jumps asked for in quick succession add up.
+ * @param app The application context.
+ * @param direction Which way to jump.
+ */
+void process_chain_request_seek(struct AppContext *app,
+                                SeekDirection direction);
 
 // --- DSP Pipeline Stage Interface ---
 struct ThreadManager;

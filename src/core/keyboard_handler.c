@@ -8,6 +8,7 @@
 #include "log.h"
 #include "module.h"
 #include "platform.h"
+#include "process_chain_io.h"
 #include "signal_handler.h"
 #include "thread_manager.h"
 #include "wait_event.h"
@@ -67,7 +68,12 @@ static void *keyboard_listener_thread(void *arg) {
   }
   new_term = old_term;
   new_term.c_lflag &= ~(ICANON | ECHO); // Disable buffering and echo
-  bool term_modified = (tcsetattr(tty_fd, TCSANOW, &new_term) == 0);
+  // Leave the terminal alone in the background, where no keys arrive, and if a
+  // program in the same pipe has changed it already and so will restore it
+  bool in_foreground = (tcgetpgrp(tty_fd) == getpgrp());
+  bool already_changed = (new_term.c_lflag == old_term.c_lflag);
+  bool term_modified = in_foreground && !already_changed &&
+                       (tcsetattr(tty_fd, TCSANOW, &new_term) == 0);
 #endif
 
 #ifndef _WIN32
@@ -75,6 +81,10 @@ static void *keyboard_listener_thread(void *arg) {
   // are dropped so keys like Home (ESC [ H) don't reach modules as letters.
   enum { KEY_NORMAL, KEY_AFTER_ESC, KEY_IN_SEQUENCE } escape_state = KEY_NORMAL;
 #endif
+
+  if (process_chain_can_seek(app))
+    log_info("Press + or - to jump %d seconds forward or back.",
+             SEEK_STEP_SECONDS);
 
   while (!is_shutdown_requested()) {
     int key = -1;
@@ -110,6 +120,13 @@ static void *keyboard_listener_thread(void *arg) {
 
     if (key > 0 && key != EOF) {
       log_debug("Keyboard command received: '%c' (0x%02X)", key, key);
+      if (process_chain_can_seek(app)) {
+        // = and _ sit on the same keys as + and -
+        if (key == '+' || key == '=')
+          process_chain_request_seek(app, SEEK_FORWARD);
+        else if (key == '-' || key == '_')
+          process_chain_request_seek(app, SEEK_BACKWARD);
+      }
       // Broadcast keystroke to active modules
       if (app->module.output_api && app->module.output_api->on_keypress) {
         app->module.output_api->on_keypress(&context, key);
@@ -137,7 +154,8 @@ void setup_keyboard_handler(AppContext *app) {
   if (!app)
     return;
   bool wants_keyboard =
-      app->module.output_api && app->module.output_api->on_keypress;
+      process_chain_can_seek(app) ||
+      (app->module.output_api && app->module.output_api->on_keypress);
 
   if (!wants_keyboard) {
     return; // Don't steal terminal focus or trigger SIGTTOU if no modules care

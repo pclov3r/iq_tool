@@ -284,6 +284,14 @@ FILE *platform_file_open_write(const char *path) {
   return platform_fopen(path, "wb");
 }
 
+bool platform_file_seek(FILE *file, int64_t offset) {
+#ifdef _WIN32
+  return _fseeki64(file, offset, SEEK_SET) == 0;
+#else
+  return fseeko(file, (off_t)offset, SEEK_SET) == 0;
+#endif
+}
+
 FILE *platform_open_tty(void) {
 #ifdef _WIN32
   return fopen("CONIN$", "r");

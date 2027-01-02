@@ -4454,6 +4454,7 @@ static OutputModuleInterface s_output_noaawx_api = {
     .initialize = output_noaawx_initialize,
     .write_chunk = output_noaawx_write_chunk,
     .reset = output_noaawx_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_noaawx_flush,
     .cleanup = output_noaawx_cleanup,
     .get_summary_info = output_noaawx_get_summary_info,

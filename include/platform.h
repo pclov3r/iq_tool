@@ -240,6 +240,15 @@ FILE *platform_file_open_read(const char *path);
 FILE *platform_file_open_write(const char *path);
 
 /**
+ * @brief Moves to a position in an open file, also beyond 2 GB.
+ *
+ * @param file An open FILE handle.
+ * @param offset Position in bytes from the start of the file.
+ * @return true on success, false on failure.
+ */
+bool platform_file_seek(FILE *file, int64_t offset);
+
+/**
  * @brief Opens the controlling terminal for interactive user input.
  *
  * Opens "CONIN$" on Windows and "/dev/tty" on POSIX so interactive prompts

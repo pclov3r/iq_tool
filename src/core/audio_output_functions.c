@@ -104,6 +104,7 @@ AudioOutputContext *audio_output_create(AppContext *app, int sample_rate,
     return NULL;
   }
   app->process_chain.audio_ring_buffer = context->audio_ring_buffer;
+  app->process_chain.audio_output = context;
 
   double bytes_per_sec = (double)sample_rate * channels * sizeof(int16_t);
   double duration = (double)buffer_size_bytes / bytes_per_sec;
@@ -255,6 +256,10 @@ void audio_output_clear(AudioOutputContext *context) {
   ring_buffer_clear(context->audio_ring_buffer);
 }
 
+void audio_output_clear_active(ModuleContext *context) {
+  audio_output_clear(context->app->process_chain.audio_output);
+}
+
 void audio_output_destroy(AudioOutputContext *context) {
   if (!context)
     return;
@@ -271,6 +276,7 @@ void audio_output_destroy(AudioOutputContext *context) {
         context->app->process_chain.audio_ring_buffer ==
             context->audio_ring_buffer) {
       context->app->process_chain.audio_ring_buffer = NULL;
+      context->app->process_chain.audio_output = NULL;
     }
     ring_buffer_destroy(context->audio_ring_buffer);
     context->audio_ring_buffer = NULL;

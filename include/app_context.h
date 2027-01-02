@@ -20,6 +20,7 @@
 
 // --- Forward Declarations ---
 struct RingBuffer;
+struct AudioOutputContext;
 
 // =========================================================
 // == PART 1: CONFIGURATION (Static Settings)
@@ -169,6 +170,7 @@ typedef struct ProcessChainInfrastructure {
 
   struct RingBuffer *input_ring_buffer;
   struct RingBuffer *audio_ring_buffer;
+  struct AudioOutputContext *audio_output; // NULL if no audio is played
 
   WaitEvent *shutdown_event;
 } ProcessChainInfrastructure;
@@ -180,6 +182,7 @@ typedef struct ModuleState {
   InputInfo input_info;
   SampleFormat input_format;
   size_t input_bytes_per_iq_sample;
+  atomic_int requested_seek_seconds; // Jumps not yet carried out
 
   OutputModuleInterface *output_api;
   void *output_private_data;

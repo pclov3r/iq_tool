@@ -389,6 +389,7 @@ static OutputModuleInterface s_output_nfm_api = {
     .initialize = output_nfm_initialize,
     .write_chunk = output_nfm_write_chunk,
     .reset = output_nfm_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_nfm_flush,
     .cleanup = output_nfm_cleanup,
     .get_summary_info = output_nfm_get_summary_info,

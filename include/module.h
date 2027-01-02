@@ -95,6 +95,15 @@ typedef struct InputModuleInterface {
                        size_t bytes_to_read);
 
   /**
+   * @brief Optional, for file-based inputs: moves to another place in the
+   * recording. Runs in the thread that calls read_chunk().
+   * @param context The application context.
+   * @param frame The I/Q frame to read next, counted from the start.
+   * @return true on success, false on failure.
+   */
+  bool (*seek)(struct ModuleContext *context, int64_t frame);
+
+  /**
    * @brief Gracefully stops the data stream (e.g., cancels an async SDR read).
    * @param context The application context.
    */
@@ -161,6 +170,9 @@ typedef struct OutputModuleInterface {
 
   void (*reset)(struct ModuleContext *context);
   void (*flush)(struct ModuleContext *context);
+
+  // Optional: drops what was written but not played yet, for jumps in a file
+  void (*clear_output_buffer)(struct ModuleContext *context);
 
   /**
    * @brief Writes a single chunk of data to the output.

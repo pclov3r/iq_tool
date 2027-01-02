@@ -23,6 +23,9 @@
 // throttles to the console.
 #define CONSOLE_UPDATE_INTERVAL_SEC 1.0
 
+// How far the + and - keys jump in a recording that is being played.
+#define SEEK_STEP_SECONDS 10
+
 // The megabyte in which sizes and write speeds are shown to the user.
 #define BYTES_PER_MEGABYTE 1000000.0
 

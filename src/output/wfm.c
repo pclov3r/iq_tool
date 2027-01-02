@@ -2046,6 +2046,7 @@ static OutputModuleInterface s_output_wfm_api = {
     .initialize = output_wfm_initialize,
     .write_chunk = output_wfm_write_chunk,
     .reset = output_wfm_reset,
+    .clear_output_buffer = audio_output_clear_active,
     .flush = output_wfm_flush,
     .cleanup = output_wfm_cleanup,
     .get_summary_info = output_wfm_get_summary_info,

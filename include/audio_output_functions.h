@@ -59,6 +59,13 @@ void audio_output_drain(AudioOutputContext *context);
 void audio_output_clear(AudioOutputContext *context);
 
 /**
+ * @brief Clears the audio buffer of the running output module. All modules that
+ * play audio share this as their clear_output_buffer().
+ * @param context The module context.
+ */
+void audio_output_clear_active(ModuleContext *context);
+
+/**
  * @brief Stops the audio driver and frees internal buffers.
  */
 void audio_output_destroy(AudioOutputContext *context);
