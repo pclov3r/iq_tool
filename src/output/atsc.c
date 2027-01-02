@@ -57,21 +57,6 @@ typedef struct {
 
 // --- Helper Functions ---
 
-// The number of the US broadcast channel centred on a frequency, or 0.
-static int rf_channel(double hz) {
-  static const struct {
-    int first, last;
-    double first_mhz; // centre
-  } bands[] = {{2, 4, 57}, {5, 6, 79}, {7, 13, 177}, {14, 36, 473}};
-  for (size_t band = 0; band < sizeof bands / sizeof bands[0]; band++) {
-    long offset = lround((hz / 1e6 - bands[band].first_mhz) / 6);
-    if (offset >= 0 && offset <= bands[band].last - bands[band].first &&
-        fabs(hz / 1e6 - bands[band].first_mhz - 6.0 * (double)offset) < 1)
-      return bands[band].first + (int)offset;
-  }
-  return 0;
-}
-
 static void *writer_thread(void *arg) {
   AtscOutputContext *data = (AtscOutputContext *)arg;
   uint8_t packets[STREAM_WRITE_BYTES];
@@ -409,13 +394,8 @@ static void output_atsc_cleanup(ModuleContext *context) {
 
 static void output_atsc_get_summary_info(const ModuleContext *context,
                                          SummaryInfo *info) {
-  const AppConfig *config = context->config;
-  utility_add_summary_item(info, "Output Type", "ATSC 1.0 TV (MPEG-TS to %s)",
-                           config->output_module.path_arg ? "file" : "stdout");
-  int channel =
-      rf_channel(config->rf_freq_hz - config->sdr_general.frequency_offset_hz);
-  if (channel)
-    utility_add_summary_item(info, "RF Channel", "%d", channel);
+  (void)context;
+  utility_add_summary_item(info, "Output Type", "ATSC");
 }
 
 // clang-format off
