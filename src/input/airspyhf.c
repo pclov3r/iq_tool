@@ -26,6 +26,12 @@
 // Module-specific includes
 #include <airspyhf.h>
 
+// --- Model Numbers ---
+// As in AIRSPYHF_BOARD_ID_... of airspyhf.h, which lacks these two in the older
+// version that Linux distributions still have
+#define AIRSPYHF_MODEL_DISCOVERY 2
+#define AIRSPYHF_MODEL_RANGER 3
+
 // --- Default Configuration ---
 #define AIRSPYHF_DEFAULT_FILTER_ATTENUATION_DB 100.0f
 #define AIRSPYHF_DEFAULT_SAMPLE_RATE 768000
@@ -47,6 +53,7 @@ static struct {
 // --- Private Module State ---
 typedef struct {
   struct airspyhf_device *dev;
+  const char *model_name;
   atomic_int state;
 } AirspyHFContext;
 
@@ -184,8 +191,11 @@ input_airspyhf_buffered_stream_callback(airspyhf_transfer_t *transfer) {
 static void input_airspyhf_get_summary_info(const ModuleContext *context,
                                             SummaryInfo *info) {
   const AppConfig *config = context->config;
+  const AirspyHFContext *private_data =
+      (const AirspyHFContext *)context->app->module.input_private_data;
 
-  utility_add_summary_item(info, "Input Source", "Airspy HF+");
+  utility_add_summary_item(info, "Input Source", "%s",
+                           private_data->model_name);
   utility_add_summary_item(info, "Input Format", "32-bit Float Complex (cf32)");
   utility_add_summary_item(info, "Input Sample Rate", "%.15g Hz",
                            config->input_sample_rate_hz);
@@ -218,6 +228,17 @@ static void input_airspyhf_get_summary_info(const ModuleContext *context,
                                                              : "Disabled");
 }
 
+static const char *get_model_name(uint32_t model_number) {
+  switch (model_number) {
+  case AIRSPYHF_MODEL_DISCOVERY:
+    return "Airspy HF+ Discovery";
+  case AIRSPYHF_MODEL_RANGER:
+    return "Airspy Ranger";
+  default:
+    return "Airspy HF+";
+  }
+}
+
 static bool input_airspyhf_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
@@ -248,13 +269,16 @@ static bool input_airspyhf_initialize(ModuleContext *context) {
     return false;
   }
 
-  // Read 128-bit Serial Number (4 chunks of 32-bits)
+  // Read Model Number and 128-bit Serial Number (4 chunks of 32-bits)
   airspyhf_read_partid_serialno_t part_serial = {0};
   airspyhf_board_partid_serialno_read(private_data->dev, &part_serial);
 
-  log_info("Using Airspy HF+ device (S/N: 0x%08X%08X%08X%08X)",
-           part_serial.serial_no[0], part_serial.serial_no[1],
-           part_serial.serial_no[2], part_serial.serial_no[3]);
+  private_data->model_name = get_model_name(part_serial.part_id);
+
+  log_info("Using Airspy HF+ device: %s (S/N: 0x%08X%08X%08X%08X)",
+           private_data->model_name, part_serial.serial_no[0],
+           part_serial.serial_no[1], part_serial.serial_no[2],
+           part_serial.serial_no[3]);
 
   // Get and validate supported sample rates
   uint32_t num_rates = 0;
