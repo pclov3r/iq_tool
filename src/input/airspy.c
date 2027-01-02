@@ -25,27 +25,16 @@
 // Module-specific includes
 #include <airspy.h>
 
-// --- Fix for Missing Board IDs ---
-// The official airspy.h only defines AIRSPY_BOARD_ID_PROTO_AIRSPY (0).
-// We map the hardware IDs locally to allow identifying R2 vs Mini.
-#ifndef AIRSPY_BOARD_ID_AIRSPY_R2
-#define AIRSPY_BOARD_ID_AIRSPY_R2 0
-#endif
-
-#ifndef AIRSPY_BOARD_ID_AIRSPY_MINI
-#define AIRSPY_BOARD_ID_AIRSPY_MINI 1
-#endif
-
 #include "platform.h"
 
 // --- Default Configuration ---
 #define AIRSPY_DEFAULT_FILTER_ATTENUATION_DB 80.0f
-#define AIRSPY_DEFAULT_SAMPLE_RATE 2500000.0
 #define AIRSPY_DEFAULT_GAIN_VALUE 10
 #define AIRSPY_DEFAULT_LNA_GAIN 5
 #define AIRSPY_DEFAULT_MIXER_GAIN 5
 #define AIRSPY_DEFAULT_VGA_GAIN 5
 #define AIRSPY_DEMOD_AUDIO_BUFFER_SIZE (128 * 1024)
+#define AIRSPY_FIRMWARE_TEXT_BYTES 128
 
 
 // --- Private Module Configuration ---
@@ -76,7 +65,7 @@ typedef struct {
 } AirspyContext;
 
 static void input_airspy_set_default_config(AppConfig *config) {
-  config->input_sample_rate_hz = AIRSPY_DEFAULT_SAMPLE_RATE;
+  (void)config; // The default sample rate comes from the device
   s_airspy_config.gain_value = AIRSPY_DEFAULT_GAIN_VALUE;
   s_airspy_config.lna_gain = AIRSPY_DEFAULT_LNA_GAIN;
   s_airspy_config.mixer_gain = AIRSPY_DEFAULT_MIXER_GAIN;
@@ -119,7 +108,7 @@ static bool input_airspy_validate_generic_options(const AppConfig *config) {
 }
 
 static bool input_airspy_validate_options(AppContext *app) {
-  AppConfig *config = app ? (AppConfig *)app->config : NULL;
+  (void)app;
   // Gain Mode Validation
   if (s_airspy_config.gain_mode) {
     s_airspy_config.gain_mode_provided = true;
@@ -207,34 +196,6 @@ static bool input_airspy_validate_options(AppContext *app) {
       return false;
     }
     s_airspy_config.serial_number = (uint64_t)parsed_serial;
-  }
-
-  // Sample Rate Validation
-  static const uint32_t VALID_AIRSPY_RATES[] = {
-      2500000, // R2
-      3000000, // Mini
-      6000000, // Mini
-      10000000 // R2 & Mini
-  };
-  const size_t NUM_RATES =
-      sizeof(VALID_AIRSPY_RATES) / sizeof(VALID_AIRSPY_RATES[0]);
-
-  bool rate_found = false;
-  uint32_t requested_rate_hz = (uint32_t)config->input_sample_rate_hz;
-
-  for (size_t rate_index = 0; rate_index < NUM_RATES; rate_index++) {
-    if (requested_rate_hz == VALID_AIRSPY_RATES[rate_index]) {
-      rate_found = true;
-      break;
-    }
-  }
-
-  if (!rate_found) {
-    log_error("Invalid Airspy sample rate %u Hz.", requested_rate_hz);
-    log_error(
-        "Valid sample rates for Airspy Mini: 3000000, 6000000, 10000000");
-    log_error("Valid sample rates for Airspy R2: 2500000, 10000000");
-    return false;
   }
 
   // Validate that manual gain options are only used with manual mode
@@ -371,6 +332,16 @@ static void input_airspy_get_summary_info(const ModuleContext *context,
                                                              : "Disabled");
 }
 
+// Every model reports the same board ID. The firmware text tells them apart: it
+// starts with "AirSpy MINI" on a Mini and with "AirSpy NOS" on an R2.
+static const char *read_board_name(struct airspy_device *dev) {
+  char firmware[AIRSPY_FIRMWARE_TEXT_BYTES];
+  if (airspy_version_string_read(dev, firmware, sizeof(firmware)) !=
+      AIRSPY_SUCCESS)
+    return "Airspy";
+  return strstr(firmware, "MINI") ? "Airspy Mini" : "Airspy R2";
+}
+
 static bool input_airspy_initialize(ModuleContext *context) {
   const AppConfig *config = context->config;
   AppContext *app = context->app;
@@ -384,7 +355,6 @@ static bool input_airspy_initialize(ModuleContext *context) {
   private_data->dev = NULL;
 
   driver_state_init(&private_data->state);
-  private_data->board_name = "Airspy Unknown"; // Default
 
   app->module.input_private_data = private_data;
 
@@ -409,23 +379,8 @@ static bool input_airspy_initialize(ModuleContext *context) {
     return false;
   }
 
-  // --- Identify Board ---
-  // Note: Board ID logic relies on the compatibility defines at top of file
-  uint8_t board_id = 0;
-  result = airspy_board_id_read(private_data->dev, &board_id);
-  if (result == AIRSPY_SUCCESS) {
-    switch (board_id) {
-    case AIRSPY_BOARD_ID_AIRSPY_R2:
-      private_data->board_name = "Airspy R2";
-      break;
-    case AIRSPY_BOARD_ID_AIRSPY_MINI:
-      private_data->board_name = "Airspy Mini";
-      break;
-    default:
-      private_data->board_name = "Unknown Airspy";
-      break;
-    }
-  }
+  private_data->board_name = read_board_name(private_data->dev);
+
   // Read 128-bit Serial Number (4 chunks of 32-bits)
   airspy_read_partid_serialno_t part_serial = {0};
   airspy_board_partid_serialno_read(private_data->dev, &part_serial);
@@ -455,6 +410,16 @@ static bool input_airspy_initialize(ModuleContext *context) {
     log_error("Failed to get supported sample rates: %s (%d)",
               airspy_error_name(result), result);
     return false;
+  }
+
+  // Use the lowest rate if the user gave none: the models differ in their rates
+  if (config->input_sample_rate_hz == 0.0) {
+    uint32_t lowest_rate = UINT32_MAX;
+    for (uint32_t rate_index = 0; rate_index < num_rates; rate_index++) {
+      if (rates[rate_index] < lowest_rate)
+        lowest_rate = rates[rate_index];
+    }
+    ((AppConfig *)config)->input_sample_rate_hz = lowest_rate;
   }
 
   // Find if requested rate is supported
