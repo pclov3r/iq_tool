@@ -197,7 +197,7 @@
 // =============================================================================
 
 #define PROCESS_CHAIN_MIN_RATE_SCALAR 0.001f
-#define PROCESS_CHAIN_MAX_RATE_SCALAR 250.0f // The most resamp_crcf can do
+#define PROCESS_CHAIN_MAX_RATE_SCALAR 1000.0f
 #define FILTER_MAX_CHAIN 5
 #define PRESETS_MAX_COUNT 128
 #define PRESETS_MAX_LINE_LENGTH 1024

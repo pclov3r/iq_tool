@@ -3,6 +3,7 @@
  * @brief Implements the user-defined FIR/FFT filter chain.
  */
 
+#include "dsp/filter.h"
 #include "app_context.h"
 #include "config/constants.h"
 #include "log.h"
@@ -24,6 +25,7 @@
 #define FILTER_SAFETY_DEFAULT_TAPS FILTER_MAXIMUM_AUTO_TAPS
 #define FILTER_GAIN_ZERO_THRESHOLD 1e-9f
 #define FILTER_FREQ_RESPONSE_POINTS 2048
+#define FILTER_WINDOW_PRECISION 1e-9
 
 typedef struct FilterState {
   union {
@@ -148,6 +150,37 @@ static inline void _normalize_filter_dc_gain(float *taps, unsigned int length) {
   }
 }
 
+// Modified Bessel function of the first kind, order zero, as a power series.
+static double calculate_bessel_i0(double x) {
+  double sum = 1.0;
+  double term = 1.0;
+  for (int k = 1; term > FILTER_WINDOW_PRECISION * sum; k++) {
+    term *= (x / (2.0 * k)) * (x / (2.0 * k));
+    sum += term;
+  }
+  return sum;
+}
+
+float *filter_design_lowpass(MemoryArena *arena, unsigned int filter_length,
+                             float cutoff, float attenuation_db) {
+  float *filter_taps =
+      (float *)mem_arena_alloc(arena, filter_length * sizeof(float), false);
+  if (!filter_taps)
+    return NULL;
+
+  double kaiser_beta = kaiser_beta_As(attenuation_db);
+  double last_tap = filter_length - 1;
+  double center = last_tap / 2.0;
+  for (unsigned int i = 0; i < filter_length; i++) {
+    double window =
+        calculate_bessel_i0(kaiser_beta * sqrt(i * (last_tap - i)) / center);
+    filter_taps[i] =
+        sincf((float)(2.0 * cutoff * (i - center))) * (float)window;
+  }
+  _normalize_filter_dc_gain(filter_taps, filter_length);
+  return filter_taps;
+}
+
 static liquid_float_complex *
 convolve_complex_taps(const liquid_float_complex *h1, int length1,
                       const liquid_float_complex *h2, int length2,
@@ -176,17 +209,9 @@ static liquid_float_complex *
 _generate_base_lowpass_taps(unsigned int taps_length, float half_bw_norm,
                             float attenuation_db, MemoryArena *arena) {
   float *real_taps =
-      (float *)mem_arena_alloc(arena, taps_length * sizeof(float), false);
+      filter_design_lowpass(arena, taps_length, half_bw_norm, attenuation_db);
   if (!real_taps)
     return NULL;
-  memset(real_taps, 0, taps_length * sizeof(float));
-  if (liquid_firdes_kaiser(taps_length, half_bw_norm, attenuation_db, 0.0f,
-                           real_taps) != LIQUID_OK) {
-    log_error("liquid_firdes_kaiser failed (taps=%u, fc=%.6f, atten=%.1f dB).",
-              taps_length, half_bw_norm, attenuation_db);
-    return NULL;
-  }
-  _normalize_filter_dc_gain(real_taps, taps_length);
 
   liquid_float_complex *complex_taps = (liquid_float_complex *)mem_arena_alloc(
       arena, taps_length * sizeof(liquid_float_complex), false);

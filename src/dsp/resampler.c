@@ -1,9 +1,10 @@
 /**
  * @file resampler.c
- * @brief Rational sample rate conversion and interpolation/decimation module.
+ * @brief Arbitrary sample rate conversion with a decimator and an interpolator.
  */
 
 #include "app_context.h"
+#include "dsp/filter.h"
 #include "log.h"
 #include "mem_arena.h"
 #include "module.h"
@@ -15,28 +16,27 @@
 // The share of the bandwidth that passes unchanged, the rest is the filter edge
 #define RESAMPLER_USABLE_BANDWIDTH 0.8f
 
-// The decimator leaves at least this many times the output rate
-#define RESAMPLER_MIN_OVERSAMPLING 3
+// More filters mean weaker spurious signals, if the rates do not fit exactly
+#define RESAMPLER_MAX_FILTERS 1024
 
-// More filters mean weaker spurious signals, but a longer start. liquid-dsp
-// designs them on the stack, which is only 2 MB on Windows.
-#define RESAMPLER_FILTER_BANK_SIZE 256
-
-// liquid-dsp needs a cutoff below half the sample rate
-#define RESAMPLER_MAX_CUTOFF 0.499f
+// How far from a filter an output sample may be to count as an exact fit
+#define RESAMPLER_EXACT_FIT 1e-9
 
 // liquid-dsp cannot estimate a filter length much below this
 #define RESAMPLER_MIN_ATTENUATION_DB 20.0f
 
-// A decimator does most of the rate reduction, then an arbitrary resampler does
-// the rest. msresamp_crcf works in a similar way, but the filter of its last
-// stage is too short to keep adjacent channels from aliasing into the output.
+// A decimator does most of the rate reduction, then an interpolator does the
+// rest. msresamp_crcf works in a similar way, but the filter of its last stage
+// is too short to keep adjacent channels from aliasing into the output.
 typedef struct ResamplerState {
-  firdecim_crcf decimator; // NULL if the arbitrary resampler does it alone
-  resamp_crcf arbitrary_resampler;
+  firdecim_crcf decimator; // NULL if the interpolator does it alone
   unsigned int decimation_factor;
   liquid_float_complex *pending_samples; // Input for the next decimated sample
   unsigned int pending_count;
+  firpfb_crcf interpolator; // One filter for each position between two samples
+  unsigned int filter_count;
+  double filters_per_output;  // Steps from one output sample to the next
+  double filter_position;     // Where the next output sample falls
   unsigned int delay_samples; // At the input rate
   unsigned int max_outputs_per_input;
   size_t max_output_samples;
@@ -50,53 +50,95 @@ static void dsp_resampler_cleanup(void *state) {
     firdecim_crcf_destroy(resampler->decimator);
     resampler->decimator = NULL;
   }
-  if (resampler->arbitrary_resampler) {
-    resamp_crcf_destroy(resampler->arbitrary_resampler);
-    resampler->arbitrary_resampler = NULL;
+  if (resampler->interpolator) {
+    firpfb_crcf_destroy(resampler->interpolator);
+    resampler->interpolator = NULL;
   }
 }
 
+// The factor that needs the fewest filter taps in two stages: Lyons,
+// "Understanding Digital Signal Processing", Eq. 10-2, rearranged so that it
+// cannot divide by zero.
+static unsigned int choose_decimation_factor(double resample_ratio) {
+  double total_factor = 1.0 / resample_ratio;
+  double passband_edge = RESAMPLER_USABLE_BANDWIDTH / 2.0;
+  double stopband_edge = 1.0 - passband_edge;
+  double relative_transition_width =
+      (stopband_edge - passband_edge) / stopband_edge;
+  double factor = 2.0 * total_factor /
+                  (2.0 - relative_transition_width +
+                   sqrt(total_factor * relative_transition_width *
+                        (2.0 - relative_transition_width)));
+  return (unsigned int)fmax(1.0, round(factor));
+}
+
+// Looks for a number of filters with which every output sample falls exactly on
+// one of them. Not all pairs of rates have one.
+static void choose_filter_count(ResamplerState *resampler,
+                                double remaining_ratio) {
+  for (unsigned int count = RESAMPLER_MAX_FILTERS;
+       count > RESAMPLER_MAX_FILTERS / 2; count--) {
+    double filters_per_output = round(count / remaining_ratio);
+    if (fabs(count / remaining_ratio - filters_per_output) <
+        RESAMPLER_EXACT_FIT) {
+      resampler->filter_count = count;
+      resampler->filters_per_output = filters_per_output;
+      return;
+    }
+  }
+  resampler->filter_count = RESAMPLER_MAX_FILTERS;
+  resampler->filters_per_output = RESAMPLER_MAX_FILTERS / remaining_ratio;
+}
+
 static bool create_decimator(ResamplerState *resampler, MemoryArena *arena,
-                             float remaining_ratio, float attenuation_db) {
+                             double remaining_ratio, float attenuation_db) {
   unsigned int factor = resampler->decimation_factor;
   float transition_width =
-      (1.0f - RESAMPLER_USABLE_BANDWIDTH * remaining_ratio) / (float)factor;
+      (1.0f - RESAMPLER_USABLE_BANDWIDTH * (float)remaining_ratio) /
+      (float)factor;
   unsigned int filter_length =
       estimate_req_filter_len(transition_width, attenuation_db);
 
-  float *filter_taps =
-      (float *)mem_arena_alloc(arena, filter_length * sizeof(float), false);
+  float *filter_taps = filter_design_lowpass(
+      arena, filter_length, 0.5f / (float)factor, attenuation_db);
   resampler->pending_samples = (liquid_float_complex *)mem_arena_alloc(
       arena, factor * sizeof(liquid_float_complex), false);
   if (!filter_taps || !resampler->pending_samples)
     return false;
 
-  liquid_firdes_kaiser(filter_length, 0.5f / (float)factor, attenuation_db,
-                       0.0f, filter_taps);
   resampler->decimator =
       firdecim_crcf_create(factor, filter_taps, filter_length);
-  if (!resampler->decimator)
-    return false;
-
-  firdecim_crcf_set_scale(resampler->decimator, 1.0f / (float)factor);
   resampler->delay_samples += filter_length / 2;
-  return true;
+  return resampler->decimator != NULL;
 }
 
-static bool create_arbitrary_resampler(ResamplerState *resampler, float ratio,
-                                       float attenuation_db) {
-  float bandwidth = fminf(ratio, 1.0f);
+static bool create_interpolator(ResamplerState *resampler, MemoryArena *arena,
+                                double remaining_ratio, float attenuation_db) {
+  float bandwidth = fminf((float)remaining_ratio, 1.0f);
   float transition_width = (1.0f - RESAMPLER_USABLE_BANDWIDTH) * bandwidth;
-  unsigned int filter_length =
-      estimate_req_filter_len(transition_width, attenuation_db);
-  unsigned int semi_length = filter_length / 2 + 1;
+  unsigned int semi_length =
+      estimate_req_filter_len(transition_width, attenuation_db) / 2 + 1;
+  choose_filter_count(resampler, remaining_ratio);
+  unsigned int tap_count = 2 * semi_length * resampler->filter_count;
 
-  resampler->arbitrary_resampler = resamp_crcf_create(
-      ratio, semi_length, fminf(0.5f * bandwidth, RESAMPLER_MAX_CUTOFF),
-      attenuation_db, RESAMPLER_FILTER_BANK_SIZE);
+  // A symmetric filter has one more tap, which the interpolator leaves out
+  float *filter_taps = filter_design_lowpass(
+      arena, tap_count + 1, 0.5f * bandwidth / (float)resampler->filter_count,
+      attenuation_db);
+  if (!filter_taps)
+    return false;
+
+  resampler->interpolator =
+      firpfb_crcf_create(resampler->filter_count, filter_taps, tap_count);
+  if (!resampler->interpolator)
+    return false;
+
+  // Each filter has only its share of the taps, this makes up for the gain
+  firpfb_crcf_set_scale(resampler->interpolator,
+                        (float)resampler->filter_count);
   resampler->delay_samples += semi_length * resampler->decimation_factor;
-  resampler->max_outputs_per_input = (unsigned int)ceilf(ratio);
-  return resampler->arbitrary_resampler != NULL;
+  resampler->max_outputs_per_input = (unsigned int)remaining_ratio + 1;
+  return true;
 }
 
 // Decimates in place, the output never gets ahead of the input.
@@ -115,6 +157,26 @@ static unsigned int decimate(ResamplerState *resampler,
   return decimated_count;
 }
 
+// Calculates the output samples at their positions between the input samples.
+static unsigned int interpolate(ResamplerState *resampler,
+                                const liquid_float_complex *input,
+                                unsigned int input_count,
+                                liquid_float_complex *output) {
+  unsigned int output_count = 0;
+  for (unsigned int i = 0; i < input_count; i++) {
+    firpfb_crcf_push(resampler->interpolator, input[i]);
+    while (resampler->filter_position < resampler->filter_count - 0.5) {
+      unsigned int nearest_filter =
+          (unsigned int)(resampler->filter_position + 0.5);
+      firpfb_crcf_execute(resampler->interpolator, nearest_filter,
+                          &output[output_count++]);
+      resampler->filter_position += resampler->filters_per_output;
+    }
+    resampler->filter_position -= resampler->filter_count;
+  }
+  return output_count;
+}
+
 // Overwrites the input if it has to be decimated.
 static unsigned int resample(ResamplerState *resampler,
                              liquid_float_complex *input,
@@ -122,11 +184,7 @@ static unsigned int resample(ResamplerState *resampler,
                              liquid_float_complex *output) {
   if (resampler->decimator)
     input_count = decimate(resampler, input, input_count);
-
-  unsigned int output_count = 0;
-  resamp_crcf_execute_block(resampler->arbitrary_resampler, input, input_count,
-                            output, &output_count);
-  return output_count;
+  return interpolate(resampler, input, input_count, output);
 }
 
 // === DSP Module Interface Implementation ===
@@ -147,15 +205,13 @@ static void *dsp_resampler_init(ModuleContext *ctx, double input_rate,
     return NULL;
   }
   resampler->max_output_samples = ctx->app->process_chain.alloc_size_samples;
-  resampler->decimation_factor = (unsigned int)fmax(
-      1.0, 1.0 / (RESAMPLER_MIN_OVERSAMPLING * resample_ratio));
+  resampler->decimation_factor = choose_decimation_factor(resample_ratio);
 
   float attenuation_db = fmaxf(ctx->config->dsp.filter.args.attenuation,
                                RESAMPLER_MIN_ATTENUATION_DB);
-  float remaining_ratio =
-      (float)(resample_ratio * resampler->decimation_factor);
+  double remaining_ratio = resample_ratio * resampler->decimation_factor;
   bool created =
-      create_arbitrary_resampler(resampler, remaining_ratio, attenuation_db);
+      create_interpolator(resampler, arena, remaining_ratio, attenuation_db);
   if (created && resampler->decimation_factor > 1) {
     created =
         create_decimator(resampler, arena, remaining_ratio, attenuation_db);
@@ -176,7 +232,8 @@ static SampleChunk *dsp_resampler_process(void *state, SampleChunk *chunk) {
   if (chunk->state == CHUNK_STATE_STREAM_RESET) {
     if (resampler->decimator)
       firdecim_crcf_reset(resampler->decimator);
-    resamp_crcf_reset(resampler->arbitrary_resampler);
+    firpfb_crcf_reset(resampler->interpolator);
+    resampler->filter_position = 0.0;
     resampler->pending_count = 0;
   }
 
