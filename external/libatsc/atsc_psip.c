@@ -554,7 +554,7 @@ static float match_common(const SoftPacket *packet, int byte,
         float one = KNOWN_CONFIDENCE * packet->confidence[(byte + k) * 8 + bit];
         product *= 1 + (bit_at(&common[k].value, bit) ? one : -one);
       }
-    sum += logf(product);
+    sum += fast_logf(product);
   }
   return sum;
 }
