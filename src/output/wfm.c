@@ -48,6 +48,7 @@
 #include "app_context.h"
 #include "audio_output_functions.h"
 #include "config/constants.h"
+#include "dsp/filter.h"
 #include "interleave_functions.h"
 #include "log.h"
 #include "module.h"
@@ -361,28 +362,6 @@ static struct {
 
 static float angular_freq(float hertz, float sample_rate) {
   return hertz * 2.0f * (float)M_PI / sample_rate;
-}
-
-/**
- * @brief Normalizes FIR filter tap coefficients to exact unity (0 dB) DC gain.
- *
- * Per Richard G. Lyons, "Understanding Digital Signal Processing", 3rd ed.,
- * Section 5.10.1 (Eq. 5-34) and Section 6.9 (p. 276), the DC gain of an FIR
- * filter equals the sum of its impulse response coefficients. Dividing each
- * coefficient by that sum enforces exact unity passband gain at 0 Hz.
- */
-static void normalize_fir_filter_dc_gain(float *coefficients,
-                                         unsigned int filter_length) {
-  double coefficient_sum = 0.0;
-  for (unsigned int tap_index = 0; tap_index < filter_length; tap_index++) {
-    coefficient_sum += (double)coefficients[tap_index];
-  }
-  if (fabs(coefficient_sum) > 1e-12) {
-    float normalization_scale = (float)(1.0 / coefficient_sum);
-    for (unsigned int tap_index = 0; tap_index < filter_length; tap_index++) {
-      coefficients[tap_index] *= normalization_scale;
-    }
-  }
 }
 
 static void running_average_init(RunningAverage *running_average) {
@@ -1244,14 +1223,12 @@ static bool output_wfm_initialize(ModuleContext *context) {
   unsigned int pilot_fir_half_length =
       (unsigned int)(mpx_rate * 1e-6f * WFM_PILOT_FIR_USEC);
   unsigned int pilot_fir_length = pilot_fir_half_length * 2U + 1U;
-  float *pilot_fir_coefficients = (float *)mem_arena_alloc(
-      &app->process_chain.setup_arena, pilot_fir_length * sizeof(float), false);
+  float *pilot_fir_coefficients =
+      filter_design_lowpass(&app->process_chain.setup_arena, pilot_fir_length,
+                            WFM_PILOT_FIR_HALFBAND / mpx_rate,
+                            context->config->dsp.filter.args.attenuation);
   if (!pilot_fir_coefficients)
     return false;
-  liquid_firdes_kaiser(pilot_fir_length, WFM_PILOT_FIR_HALFBAND / mpx_rate,
-                       context->config->dsp.filter.args.attenuation, 0.0f,
-                       pilot_fir_coefficients);
-  normalize_fir_filter_dc_gain(pilot_fir_coefficients, pilot_fir_length);
   wfm_demod->fir_pilot =
       firfilt_crcf_create(pilot_fir_coefficients, pilot_fir_length);
 
@@ -1259,15 +1236,12 @@ static bool output_wfm_initialize(ModuleContext *context) {
       (unsigned int)(WFM_AUDIO_FIR_LEN_USEC * 1e-6f * mpx_rate);
   if (audio_fir_length % 2U == 0U)
     audio_fir_length++;
-  float audio_cutoff_normalized = WFM_AUDIO_FIR_CUTOFF / mpx_rate;
-  float *audio_fir_coefficients = (float *)mem_arena_alloc(
-      &app->process_chain.setup_arena, audio_fir_length * sizeof(float), false);
+  float *audio_fir_coefficients =
+      filter_design_lowpass(&app->process_chain.setup_arena, audio_fir_length,
+                            WFM_AUDIO_FIR_CUTOFF / mpx_rate,
+                            context->config->dsp.filter.args.attenuation);
   if (!audio_fir_coefficients)
     return false;
-  liquid_firdes_kaiser(audio_fir_length, audio_cutoff_normalized,
-                       context->config->dsp.filter.args.attenuation, 0.0f,
-                       audio_fir_coefficients);
-  normalize_fir_filter_dc_gain(audio_fir_coefficients, audio_fir_length);
 
   wfm_demod->fir_sum =
       firfilt_rrrf_create(audio_fir_coefficients, audio_fir_length);

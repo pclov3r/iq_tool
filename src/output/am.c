@@ -30,6 +30,7 @@
 #include "app_context.h"
 #include "audio_output_functions.h"
 #include "config/constants.h"
+#include "dsp/filter.h"
 #include "log.h"
 #include "module.h"
 #include "module_registry.h"
@@ -47,6 +48,8 @@
 #define MAX_AUDIO_CUTOFF_HZ 20000.0f
 #define CHANNEL_FILTER_TRANSITION_MARGIN_HZ 1000.0f
 #define FIR_FILTER_TAP_LENGTH 63U
+// Just below half the sample rate, the highest cutoff a filter can have
+#define MAX_NORMALIZED_CUTOFF 0.49f
 
 // --- Baseband Rate Constraints ---
 #define AM_MIN_INPUT_RATE 12000.0
@@ -130,28 +133,6 @@ static struct {
   bool force_envelope;
 } s_am_config = {
     .audio_gain = 1.0f, .audio_cutoff_hz = 5000.0f, .force_envelope = false};
-
-/**
- * @brief Normalizes FIR filter tap coefficients to exact unity (0 dB) DC gain.
- *
- * Per Richard G. Lyons, "Understanding Digital Signal Processing", 3rd ed.,
- * Section 5.10.1 (Eq. 5-34) and Section 6.9 (p. 276), the DC gain of an FIR
- * filter equals the sum of its impulse response coefficients. Dividing each
- * coefficient by that sum enforces exact unity passband gain at 0 Hz.
- */
-static void normalize_fir_filter_dc_gain(float *coefficients,
-                                         unsigned int filter_length) {
-  double coefficient_sum = 0.0;
-  for (unsigned int tap_index = 0; tap_index < filter_length; tap_index++) {
-    coefficient_sum += (double)coefficients[tap_index];
-  }
-  if (fabs(coefficient_sum) > 1e-12) {
-    float normalization_scale = (float)(1.0 / coefficient_sum);
-    for (unsigned int tap_index = 0; tap_index < filter_length; tap_index++) {
-      coefficients[tap_index] *= normalization_scale;
-    }
-  }
-}
 
 // --- Module Interface Implementation ---
 
@@ -251,18 +232,17 @@ static bool output_am_initialize(ModuleContext *context) {
                : "Synchronous (PLL)");
 
   // 2. A. Baseband Channel Filter (Normalized to Unity Passband Gain)
-  float channel_filter_coefficients[FIR_FILTER_TAP_LENGTH];
   float normalized_channel_cutoff =
       (s_am_config.audio_cutoff_hz + CHANNEL_FILTER_TRANSITION_MARGIN_HZ) /
       input_sample_rate;
-  if (normalized_channel_cutoff > 0.49f) {
-    normalized_channel_cutoff = 0.49f;
+  if (normalized_channel_cutoff > MAX_NORMALIZED_CUTOFF) {
+    normalized_channel_cutoff = MAX_NORMALIZED_CUTOFF;
   }
-  liquid_firdes_kaiser(FIR_FILTER_TAP_LENGTH, normalized_channel_cutoff,
-                       context->config->dsp.filter.args.attenuation, 0.0f,
-                       channel_filter_coefficients);
-  normalize_fir_filter_dc_gain(channel_filter_coefficients,
-                               FIR_FILTER_TAP_LENGTH);
+  float *channel_filter_coefficients = filter_design_lowpass(
+      &app->process_chain.setup_arena, FIR_FILTER_TAP_LENGTH,
+      normalized_channel_cutoff, context->config->dsp.filter.args.attenuation);
+  if (!channel_filter_coefficients)
+    return false;
   am_context->channel_filter =
       firfilt_crcf_create(channel_filter_coefficients, FIR_FILTER_TAP_LENGTH);
 
@@ -306,17 +286,16 @@ static bool output_am_initialize(ModuleContext *context) {
       output_resample_ratio, context->config->dsp.filter.args.attenuation);
 
   // 2. F. Audio Lowpass Filter (Normalized to Unity Passband Gain)
-  float audio_filter_coefficients[FIR_FILTER_TAP_LENGTH];
   float normalized_audio_cutoff =
       s_am_config.audio_cutoff_hz / (float)AUDIO_SAMPLE_RATE;
-  if (normalized_audio_cutoff > 0.49f) {
-    normalized_audio_cutoff = 0.49f;
+  if (normalized_audio_cutoff > MAX_NORMALIZED_CUTOFF) {
+    normalized_audio_cutoff = MAX_NORMALIZED_CUTOFF;
   }
-  liquid_firdes_kaiser(FIR_FILTER_TAP_LENGTH, normalized_audio_cutoff,
-                       context->config->dsp.filter.args.attenuation, 0.0f,
-                       audio_filter_coefficients);
-  normalize_fir_filter_dc_gain(audio_filter_coefficients,
-                               FIR_FILTER_TAP_LENGTH);
+  float *audio_filter_coefficients = filter_design_lowpass(
+      &app->process_chain.setup_arena, FIR_FILTER_TAP_LENGTH,
+      normalized_audio_cutoff, context->config->dsp.filter.args.attenuation);
+  if (!audio_filter_coefficients)
+    return false;
   am_context->audio_lowpass_filter =
       firfilt_rrrf_create(audio_filter_coefficients, FIR_FILTER_TAP_LENGTH);
 

@@ -1,6 +1,6 @@
 /**
  * @file dsp/filter.h
- * @brief Lowpass filter design, shared by the filter and the resampler.
+ * @brief Lowpass filter design, shared by all modules.
  */
 
 #ifndef DSP_FILTER_H_

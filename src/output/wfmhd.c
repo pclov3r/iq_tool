@@ -70,6 +70,7 @@
 #include "app_context.h"
 #include "audio_output_functions.h"
 #include "config/constants.h"
+#include "dsp/filter.h"
 #include "interleave_functions.h"
 #include "log.h"
 #include "mem_arena.h"
@@ -567,34 +568,6 @@ static size_t wfmhd_ms_to_samples(double duration_ms) {
 
 static float wfmhd_angular_frequency(float hertz, float sample_rate) {
   return hertz * 2.0f * (float)M_PI / sample_rate;
-}
-
-static void wfmhd_normalize_fir_dc_gain(float *coefficients,
-                                        unsigned int filter_length) {
-  double coefficient_sum = 0.0;
-  for (unsigned int index = 0; index < filter_length; index++) {
-    coefficient_sum += (double)coefficients[index];
-  }
-  if (fabs(coefficient_sum) > 1e-12) {
-    float scale = (float)(1.0 / coefficient_sum);
-    for (unsigned int index = 0; index < filter_length; index++) {
-      coefficients[index] *= scale;
-    }
-  }
-}
-
-static float *wfmhd_design_normalized_kaiser_fir(MemoryArena *arena,
-                                                 unsigned int filter_length,
-                                                 float normalized_cutoff,
-                                                 float attenuation_db) {
-  float *taps = (float *)mem_arena_alloc(
-      arena, filter_length * sizeof(float), false);
-  if (!taps)
-    return NULL;
-  liquid_firdes_kaiser(filter_length, normalized_cutoff, attenuation_db, 0.0f,
-                       taps);
-  wfmhd_normalize_fir_dc_gain(taps, filter_length);
-  return taps;
 }
 
 static void wfmhd_running_average_init(WfmHdRunningAverage *average) {
@@ -2617,7 +2590,7 @@ static bool wfmhd_init_wfm_dsp(WfmHdContext *wfmhd, ModuleContext *context) {
   float filter_attenuation = context->config->dsp.filter.args.attenuation;
 
   // 3:1 anti-aliasing + IBOC-rejecting FIR decimator
-  float *decimation_taps = wfmhd_design_normalized_kaiser_fir(
+  float *decimation_taps = filter_design_lowpass(
       arena, WFMHD_DECIMATION_FIR_TAPS,
       WFMHD_DECIMATION_CUTOFF_HZ / (float)WFMHD_INPUT_RATE_HZ,
       WFMHD_DECIMATION_ATTEN_DB);
@@ -2650,7 +2623,7 @@ static bool wfmhd_init_wfm_dsp(WfmHdContext *wfmhd, ModuleContext *context) {
   unsigned int pilot_fir_half =
       (unsigned int)(mpx_rate * 1e-6f * WFMHD_PILOT_FIR_USEC);
   unsigned int pilot_fir_length = pilot_fir_half * 2U + 1U;
-  float *pilot_taps = wfmhd_design_normalized_kaiser_fir(
+  float *pilot_taps = filter_design_lowpass(
       arena, pilot_fir_length, WFMHD_PILOT_FIR_HALFBAND_HZ / mpx_rate,
       filter_attenuation);
   if (!pilot_taps)
@@ -2661,7 +2634,7 @@ static bool wfmhd_init_wfm_dsp(WfmHdContext *wfmhd, ModuleContext *context) {
       (unsigned int)(WFMHD_AUDIO_FIR_LENGTH_USEC * 1e-6f * mpx_rate);
   if ((audio_fir_length & 1U) == 0U)
     audio_fir_length++;
-  float *audio_taps = wfmhd_design_normalized_kaiser_fir(
+  float *audio_taps = filter_design_lowpass(
       arena, audio_fir_length, WFMHD_AUDIO_FIR_CUTOFF_HZ / mpx_rate,
       filter_attenuation);
   if (!audio_taps)

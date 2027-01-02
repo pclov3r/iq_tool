@@ -137,6 +137,14 @@ static bool _configure_filter_stage(AppConfig *config, AppContext *app) {
   return true;
 }
 
+/**
+ * @brief Normalizes FIR filter tap coefficients to exact unity (0 dB) DC gain.
+ *
+ * Per Richard G. Lyons, "Understanding Digital Signal Processing", 3rd ed.,
+ * Section 5.10.1 (Eq. 5-34) and Section 6.9 (p. 276), the DC gain of an FIR
+ * filter equals the sum of its impulse response coefficients. Dividing each
+ * coefficient by that sum enforces exact unity passband gain at 0 Hz.
+ */
 static inline void _normalize_filter_dc_gain(float *taps, unsigned int length) {
   double sum = 0.0;
   for (unsigned int tap_index = 0; tap_index < length; tap_index++) {
