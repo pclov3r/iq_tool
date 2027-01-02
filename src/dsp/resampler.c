@@ -1,6 +1,7 @@
 /**
  * @file resampler.c
- * @brief Arbitrary sample rate conversion with a decimator and an interpolator.
+ * @brief Arbitrary sample rate conversion with half-band filters and an
+ * interpolator.
  */
 
 #include "app_context.h"
@@ -12,12 +13,14 @@
 #include "process_chain_types.h"
 #include <liquid.h>
 #include <math.h>
+#include <string.h>
 
 // The share of the bandwidth that passes unchanged, the rest is the filter edge
 #define RESAMPLER_USABLE_BANDWIDTH 0.8f
 
-// More filters mean weaker spurious signals, if the rates do not fit exactly
-#define RESAMPLER_MAX_FILTERS 1024
+// Enough for an exact fit at all common SDR rates, of which HD Radio needs the
+// most, 11907. Without an exact fit, more filters mean weaker spurious signals.
+#define RESAMPLER_MAX_FILTERS 16384
 
 // How far from a filter an output sample may be to count as an exact fit
 #define RESAMPLER_EXACT_FIT 1e-9
@@ -25,14 +28,46 @@
 // liquid-dsp cannot estimate a filter length much below this
 #define RESAMPLER_MIN_ATTENUATION_DB 20.0f
 
-// A decimator does most of the rate reduction, then an interpolator does the
-// rest. msresamp_crcf works in a similar way, but the filter of its last stage
+// Extra attenuation the half-band filters are designed for, as in
+// msresamp2_crcf
+#define RESAMPLER_HALFBAND_MARGIN_DB 5.0f
+
+// The same for the interpolator. Halving the rate puts unwanted copies of the
+// signal close to the edge of its filter, where that is at its weakest.
+#define RESAMPLER_INTERPOLATOR_MARGIN_DB 10.0f
+
+// How much longer than estimated a half-band filter may get. Above 150 dB, the
+// precision of the taps is the limit, so more of them would not help.
+#define RESAMPLER_MAX_LENGTH_FACTOR 2
+
+// Points at which the response of a half-band filter is measured, enough for
+// several on each of its ripples
+#define RESAMPLER_RESPONSE_POINTS_PER_SEMI_LENGTH 8
+
+// Samples that pass through all stages together, few enough for the CPU cache
+#define RESAMPLER_BLOCK_SAMPLES 2048
+
+// Halves the sample rate like resamp2_crcf, but for many samples at once, which
+// the compiler can vectorize. In a half-band filter, every other tap is zero
+// except for the one in the center: Lyons, "Understanding Digital Signal
+// Processing", Sections 5.7 and 10.12.
+typedef struct HalfbandStage {
+  unsigned int semi_length;
+  float *filter_taps; // 4 * semi_length - 1
+  const float *center_tap;
+  liquid_float_complex *filter_branch; // The first sample of each pair
+  liquid_float_complex *delay_branch;  // The second one, for the center tap
+  unsigned int filter_history; // Earlier samples at the start of the branch
+  unsigned int delay_history;
+  bool has_unpaired_sample; // The last one in the filter branch
+} HalfbandStage;
+
+// Half-band stages do most of the rate reduction, then an interpolator does the
+// rest. msresamp_crcf works in the same way, but the filter of its last stage
 // is too short to keep adjacent channels from aliasing into the output.
 typedef struct ResamplerState {
-  firdecim_crcf decimator; // NULL if the interpolator does it alone
-  unsigned int decimation_factor;
-  liquid_float_complex *pending_samples; // Input for the next decimated sample
-  unsigned int pending_count;
+  HalfbandStage *halfband_stages;
+  unsigned int halfband_stage_count; // 0 if the interpolator does it alone
   firpfb_crcf interpolator; // One filter for each position between two samples
   unsigned int filter_count;
   double filters_per_output;  // Steps from one output sample to the next
@@ -46,38 +81,17 @@ static void dsp_resampler_cleanup(void *state) {
   ResamplerState *resampler = (ResamplerState *)state;
   if (!resampler)
     return;
-  if (resampler->decimator) {
-    firdecim_crcf_destroy(resampler->decimator);
-    resampler->decimator = NULL;
-  }
   if (resampler->interpolator) {
     firpfb_crcf_destroy(resampler->interpolator);
     resampler->interpolator = NULL;
   }
 }
 
-// The factor that needs the fewest filter taps in two stages: Lyons,
-// "Understanding Digital Signal Processing", Eq. 10-2, rearranged so that it
-// cannot divide by zero.
-static unsigned int choose_decimation_factor(double resample_ratio) {
-  double total_factor = 1.0 / resample_ratio;
-  double passband_edge = RESAMPLER_USABLE_BANDWIDTH / 2.0;
-  double stopband_edge = 1.0 - passband_edge;
-  double relative_transition_width =
-      (stopband_edge - passband_edge) / stopband_edge;
-  double factor = 2.0 * total_factor /
-                  (2.0 - relative_transition_width +
-                   sqrt(total_factor * relative_transition_width *
-                        (2.0 - relative_transition_width)));
-  return (unsigned int)fmax(1.0, round(factor));
-}
-
-// Looks for a number of filters with which every output sample falls exactly on
-// one of them. Not all pairs of rates have one.
+// Looks for the smallest number of filters with which every output sample falls
+// exactly on one of them: Lyons, Section 10.11. Some pairs of rates have none.
 static void choose_filter_count(ResamplerState *resampler,
                                 double remaining_ratio) {
-  for (unsigned int count = RESAMPLER_MAX_FILTERS;
-       count > RESAMPLER_MAX_FILTERS / 2; count--) {
+  for (unsigned int count = 1; count <= RESAMPLER_MAX_FILTERS; count++) {
     double filters_per_output = round(count / remaining_ratio);
     if (fabs(count / remaining_ratio - filters_per_output) <
         RESAMPLER_EXACT_FIT) {
@@ -90,41 +104,101 @@ static void choose_filter_count(ResamplerState *resampler,
   resampler->filters_per_output = RESAMPLER_MAX_FILTERS / remaining_ratio;
 }
 
-static bool create_decimator(ResamplerState *resampler, MemoryArena *arena,
-                             double remaining_ratio, float attenuation_db) {
-  unsigned int factor = resampler->decimation_factor;
-  float transition_width =
-      (1.0f - RESAMPLER_USABLE_BANDWIDTH * (float)remaining_ratio) /
-      (float)factor;
-  unsigned int filter_length =
-      estimate_req_filter_len(transition_width, attenuation_db);
+// Halving the rate folds the upper half of the band onto the lower one. This
+// measures what would land in the passband, as the length estimate can be far
+// off for short filters. The response of a symmetric filter is a sum of
+// cosines.
+static bool halfband_filter_is_sufficient(const HalfbandStage *stage,
+                                          double passband_edge,
+                                          double attenuation_db) {
+  double max_gain = pow(10.0, -attenuation_db / 20.0);
+  unsigned int point_count =
+      RESAMPLER_RESPONSE_POINTS_PER_SEMI_LENGTH * stage->semi_length;
+  for (unsigned int point = 0; point <= point_count; point++) {
+    double frequency = 0.5 - passband_edge * point / point_count;
+    double gain = stage->center_tap[0];
+    for (unsigned int i = 1; i < 2 * stage->semi_length; i += 2)
+      gain += 2.0 * stage->center_tap[i] * cos(2.0 * M_PI * frequency * i);
+    if (fabs(gain) > max_gain)
+      return false;
+  }
+  return true;
+}
 
-  float *filter_taps = filter_design_lowpass(
-      arena, filter_length, 0.5f / (float)factor, attenuation_db);
-  resampler->pending_samples = (liquid_float_complex *)mem_arena_alloc(
-      arena, factor * sizeof(liquid_float_complex), false);
-  if (!filter_taps || !resampler->pending_samples)
+static bool create_halfband_stage(HalfbandStage *stage, MemoryArena *arena,
+                                  double passband_edge, float attenuation_db) {
+  float transition_width = (float)(0.5 - 2.0 * passband_edge);
+  float design_attenuation_db = attenuation_db + RESAMPLER_HALFBAND_MARGIN_DB;
+
+  // The length plus one has to be a multiple of four: Lyons, Section 5.7
+  unsigned int estimated_semi_length =
+      estimate_req_filter_len(transition_width, design_attenuation_db) / 4 + 1;
+  unsigned int max_semi_length =
+      RESAMPLER_MAX_LENGTH_FACTOR * estimated_semi_length;
+  for (unsigned int semi_length = estimated_semi_length;
+       semi_length <= max_semi_length; semi_length++) {
+    stage->semi_length = semi_length;
+    stage->filter_taps = filter_design_lowpass(arena, 4 * semi_length - 1,
+                                               0.25f, design_attenuation_db);
+    if (!stage->filter_taps)
+      return false;
+    stage->center_tap = &stage->filter_taps[2 * semi_length - 1];
+    if (halfband_filter_is_sufficient(stage, passband_edge, attenuation_db))
+      break;
+  }
+
+  size_t max_pair_count = RESAMPLER_BLOCK_SAMPLES / 2 + 1;
+  stage->filter_history = 2 * stage->semi_length - 1;
+  stage->delay_history = stage->semi_length;
+  stage->filter_branch = (liquid_float_complex *)mem_arena_alloc(
+      arena,
+      (stage->filter_history + max_pair_count) * sizeof(liquid_float_complex),
+      true);
+  stage->delay_branch = (liquid_float_complex *)mem_arena_alloc(
+      arena,
+      (stage->delay_history + max_pair_count) * sizeof(liquid_float_complex),
+      true);
+  return stage->filter_branch && stage->delay_branch;
+}
+
+static bool create_halfband_stages(ResamplerState *resampler,
+                                   MemoryArena *arena, double resample_ratio,
+                                   float attenuation_db) {
+  if (resampler->halfband_stage_count == 0)
+    return true;
+  resampler->halfband_stages = (HalfbandStage *)mem_arena_alloc(
+      arena, resampler->halfband_stage_count * sizeof(HalfbandStage), true);
+  if (!resampler->halfband_stages)
     return false;
 
-  resampler->decimator =
-      firdecim_crcf_create(factor, filter_taps, filter_length);
-  resampler->delay_samples += filter_length / 2;
-  return resampler->decimator != NULL;
+  // Only the usable bandwidth has to stay clean, so the first stages, where
+  // that is a small part of the band, get by with short filters
+  double passband_edge = 0.5 * RESAMPLER_USABLE_BANDWIDTH * resample_ratio;
+  for (unsigned int i = 0; i < resampler->halfband_stage_count; i++) {
+    HalfbandStage *stage = &resampler->halfband_stages[i];
+    if (!create_halfband_stage(stage, arena, passband_edge, attenuation_db))
+      return false;
+    resampler->delay_samples += (2 * stage->semi_length) << i;
+    passband_edge *= 2.0;
+  }
+  return true;
 }
 
 static bool create_interpolator(ResamplerState *resampler, MemoryArena *arena,
                                 double remaining_ratio, float attenuation_db) {
   float bandwidth = fminf((float)remaining_ratio, 1.0f);
   float transition_width = (1.0f - RESAMPLER_USABLE_BANDWIDTH) * bandwidth;
+  float design_attenuation_db =
+      attenuation_db + RESAMPLER_INTERPOLATOR_MARGIN_DB;
   unsigned int semi_length =
-      estimate_req_filter_len(transition_width, attenuation_db) / 2 + 1;
+      estimate_req_filter_len(transition_width, design_attenuation_db) / 2 + 1;
   choose_filter_count(resampler, remaining_ratio);
   unsigned int tap_count = 2 * semi_length * resampler->filter_count;
 
   // A symmetric filter has one more tap, which the interpolator leaves out
   float *filter_taps = filter_design_lowpass(
       arena, tap_count + 1, 0.5f * bandwidth / (float)resampler->filter_count,
-      attenuation_db);
+      design_attenuation_db);
   if (!filter_taps)
     return false;
 
@@ -136,25 +210,86 @@ static bool create_interpolator(ResamplerState *resampler, MemoryArena *arena,
   // Each filter has only its share of the taps, this makes up for the gain
   firpfb_crcf_set_scale(resampler->interpolator,
                         (float)resampler->filter_count);
-  resampler->delay_samples += semi_length * resampler->decimation_factor;
+  resampler->delay_samples += semi_length << resampler->halfband_stage_count;
   resampler->max_outputs_per_input = (unsigned int)remaining_ratio + 1;
   return true;
 }
 
-// Decimates in place, the output never gets ahead of the input.
-static unsigned int decimate(ResamplerState *resampler,
-                             liquid_float_complex *samples,
-                             unsigned int sample_count) {
-  unsigned int decimated_count = 0;
-  for (unsigned int i = 0; i < sample_count; i++) {
-    resampler->pending_samples[resampler->pending_count++] = samples[i];
-    if (resampler->pending_count == resampler->decimation_factor) {
-      firdecim_crcf_execute(resampler->decimator, resampler->pending_samples,
-                            &samples[decimated_count++]);
-      resampler->pending_count = 0;
-    }
+// Puts the first sample of each pair into the filter branch and the second one
+// into the delay branch. The compiler can vectorize this, as there is a single
+// counter and the buffers do not overlap.
+static void split_into_branches(const liquid_float_complex *restrict input,
+                                liquid_float_complex *restrict filter_input,
+                                liquid_float_complex *restrict delay_input,
+                                size_t pair_count) {
+  for (size_t i = 0; i < pair_count; i++) {
+    filter_input[i] = input[2 * i];
+    delay_input[i] = input[2 * i + 1];
   }
-  return decimated_count;
+}
+
+// Calculates an output sample from each pair. Two samples share each tap, as
+// the filter is symmetric: Lyons, Section 13.7. I and Q are filtered alike, so
+// they can be treated as twice as many floats.
+static void filter_branches(const HalfbandStage *stage, float *restrict output,
+                            size_t pair_count) {
+  const float *delayed = (const float *)stage->delay_branch;
+  for (size_t i = 0; i < 2 * pair_count; i++)
+    output[i] = stage->center_tap[0] * delayed[i];
+  for (unsigned int tap = 0; tap < stage->semi_length; tap++) {
+    const float *older = (const float *)&stage->filter_branch[tap];
+    const float *newer =
+        (const float *)&stage->filter_branch[stage->filter_history - tap];
+    float filter_tap = stage->filter_taps[2 * tap];
+    for (size_t i = 0; i < 2 * pair_count; i++)
+      output[i] += filter_tap * (older[i] + newer[i]);
+  }
+}
+
+// Halves the sample rate in place.
+static unsigned int halve_sample_rate(HalfbandStage *stage,
+                                      liquid_float_complex *samples,
+                                      unsigned int sample_count) {
+  if (sample_count == 0)
+    return 0;
+
+  liquid_float_complex *filter_input =
+      &stage->filter_branch[stage->filter_history];
+  liquid_float_complex *delay_input =
+      &stage->delay_branch[stage->delay_history];
+
+  // The first sample completes the pair that the last block has left open
+  const liquid_float_complex *input = samples;
+  unsigned int pair_count = 0;
+  if (stage->has_unpaired_sample) {
+    delay_input[pair_count++] = *input++;
+    sample_count--;
+  }
+  unsigned int new_pair_count = sample_count / 2;
+  split_into_branches(input, &filter_input[pair_count],
+                      &delay_input[pair_count], new_pair_count);
+  pair_count += new_pair_count;
+  stage->has_unpaired_sample = sample_count % 2 != 0;
+  if (stage->has_unpaired_sample)
+    filter_input[pair_count] = input[sample_count - 1];
+
+  filter_branches(stage, (float *)samples, pair_count);
+
+  // Keep the samples that the next block still needs
+  memmove(stage->filter_branch, &stage->filter_branch[pair_count],
+          (stage->filter_history + stage->has_unpaired_sample) *
+              sizeof(liquid_float_complex));
+  memmove(stage->delay_branch, &stage->delay_branch[pair_count],
+          stage->delay_history * sizeof(liquid_float_complex));
+  return pair_count;
+}
+
+static void reset_halfband_stage(HalfbandStage *stage) {
+  memset(stage->filter_branch, 0,
+         stage->filter_history * sizeof(liquid_float_complex));
+  memset(stage->delay_branch, 0,
+         stage->delay_history * sizeof(liquid_float_complex));
+  stage->has_unpaired_sample = false;
 }
 
 // Calculates the output samples at their positions between the input samples.
@@ -177,14 +312,26 @@ static unsigned int interpolate(ResamplerState *resampler,
   return output_count;
 }
 
-// Overwrites the input if it has to be decimated.
+// Overwrites the input if its rate has to be halved.
 static unsigned int resample(ResamplerState *resampler,
                              liquid_float_complex *input,
                              unsigned int input_count,
                              liquid_float_complex *output) {
-  if (resampler->decimator)
-    input_count = decimate(resampler, input, input_count);
-  return interpolate(resampler, input, input_count, output);
+  unsigned int output_count = 0;
+  while (input_count > 0) {
+    unsigned int block_count = input_count < RESAMPLER_BLOCK_SAMPLES
+                                   ? input_count
+                                   : RESAMPLER_BLOCK_SAMPLES;
+    unsigned int sample_count = block_count;
+    for (unsigned int i = 0; i < resampler->halfband_stage_count; i++)
+      sample_count = halve_sample_rate(&resampler->halfband_stages[i], input,
+                                       sample_count);
+    output_count +=
+        interpolate(resampler, input, sample_count, &output[output_count]);
+    input += block_count;
+    input_count -= block_count;
+  }
+  return output_count;
 }
 
 // === DSP Module Interface Implementation ===
@@ -205,22 +352,25 @@ static void *dsp_resampler_init(ModuleContext *ctx, double input_rate,
     return NULL;
   }
   resampler->max_output_samples = ctx->app->process_chain.alloc_size_samples;
-  resampler->decimation_factor = choose_decimation_factor(resample_ratio);
+
+  // Halve the rate until it is at most twice the output rate, as msresamp_crcf
+  double remaining_ratio = resample_ratio;
+  while (remaining_ratio < 0.5) {
+    remaining_ratio *= 2.0;
+    resampler->halfband_stage_count++;
+  }
 
   float attenuation_db = fmaxf(ctx->config->dsp.filter.args.attenuation,
                                RESAMPLER_MIN_ATTENUATION_DB);
-  double remaining_ratio = resample_ratio * resampler->decimation_factor;
-  bool created =
-      create_interpolator(resampler, arena, remaining_ratio, attenuation_db);
-  if (created && resampler->decimation_factor > 1) {
-    created =
-        create_decimator(resampler, arena, remaining_ratio, attenuation_db);
-  }
-  if (!created) {
-    log_fatal("Failed to create liquid-dsp resampler objects.");
+  if (!create_halfband_stages(resampler, arena, resample_ratio,
+                              attenuation_db) ||
+      !create_interpolator(resampler, arena, remaining_ratio, attenuation_db)) {
+    log_fatal("Failed to create the filters of the resampler.");
     dsp_resampler_cleanup(resampler);
     return NULL;
   }
+  log_info("Half-band stages: %u, interpolator filters: %u",
+           resampler->halfband_stage_count, resampler->filter_count);
   return resampler;
 }
 
@@ -230,11 +380,10 @@ static SampleChunk *dsp_resampler_process(void *state, SampleChunk *chunk) {
     return chunk;
 
   if (chunk->state == CHUNK_STATE_STREAM_RESET) {
-    if (resampler->decimator)
-      firdecim_crcf_reset(resampler->decimator);
+    for (unsigned int i = 0; i < resampler->halfband_stage_count; i++)
+      reset_halfband_stage(&resampler->halfband_stages[i]);
     firpfb_crcf_reset(resampler->interpolator);
     resampler->filter_position = 0.0;
-    resampler->pending_count = 0;
   }
 
   ComplexFloat *out_buffer = (chunk->current_buffer == chunk->ping_buffer)
